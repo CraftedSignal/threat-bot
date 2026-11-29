@@ -93,6 +93,11 @@ type batchRunner interface {
 	run(ctx context.Context, reqs []Request) (map[string]string, error)
 }
 
+type prefetchedAnswer struct {
+	text    string
+	batchID uint64 // zero means the durable cache, not a returned batch result
+}
+
 // PrefetchClient wraps a live Client with an in-memory cache of answers
 // fetched through a batch job. It sits outside any health tracking wrapper, so
 // cache hits are not counted as live calls.
@@ -106,10 +111,12 @@ type PrefetchClient struct {
 	store      CacheStore
 	pending    map[string]error
 
-	mu        sync.Mutex
-	answers   map[string]string
-	served    map[string]struct{}
-	requested int
+	mu           sync.Mutex
+	answers      map[string]prefetchedAnswer
+	batchResults map[uint64]struct{}
+	served       map[uint64]struct{}
+	nextBatchID  uint64
+	requested    int
 }
 
 var _ Prefetcher = (*PrefetchClient)(nil)
@@ -137,13 +144,14 @@ func (c *PrefetchClient) WithMinPrompts(n int) *PrefetchClient {
 
 func newPrefetchClient(live Client, runner batchRunner, maxPrompts int, logger *slog.Logger) *PrefetchClient {
 	return &PrefetchClient{
-		live:       live,
-		runner:     runner,
-		maxPrompts: maxPrompts,
-		logger:     loggerOrDefault(logger),
-		pending:    make(map[string]error),
-		answers:    make(map[string]string),
-		served:     make(map[string]struct{}),
+		live:         live,
+		runner:       runner,
+		maxPrompts:   maxPrompts,
+		logger:       loggerOrDefault(logger),
+		pending:      make(map[string]error),
+		answers:      make(map[string]prefetchedAnswer),
+		batchResults: make(map[uint64]struct{}),
+		served:       make(map[uint64]struct{}),
 	}
 }
 
@@ -177,7 +185,7 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 		if r.JSON {
 			if text, ok := readPersistent(rctx, c.store, c.logger, c.model, persistentRequestKey(c.model, r)); ok {
 				c.mu.Lock()
-				c.answers[key] = text
+				c.answers[key] = prefetchedAnswer{text: text}
 				c.mu.Unlock()
 				continue
 			}
@@ -208,7 +216,9 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	}
 	c.mu.Lock()
 	for key, text := range answers {
-		c.answers[key] = text
+		c.nextBatchID++
+		c.answers[key] = prefetchedAnswer{text: text, batchID: c.nextBatchID}
+		c.batchResults[c.nextBatchID] = struct{}{}
 		delete(c.pending, key)
 	}
 	var pending *PendingBatchError
@@ -239,33 +249,42 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	c.logger.Info("batch prefetch finished", "requests", len(missing), "answered", len(answers), "duration", time.Since(start).Round(time.Second))
 }
 
-// answer returns the prefetched text for req and notes that it was used.
-func (c *PrefetchClient) answer(req Request) (string, bool) {
+// answer returns a prefetched or persistently cached text for req.
+func (c *PrefetchClient) answer(req Request) (prefetchedAnswer, bool) {
 	key := requestKey(req.vertexRequest())
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	text, ok := c.answers[key]
-	if ok {
-		c.served[key] = struct{}{}
-	}
 	return text, ok
 }
 
+func (c *PrefetchClient) markServed(answer prefetchedAnswer) {
+	if answer.batchID == 0 {
+		return
+	}
+	c.mu.Lock()
+	if _, ok := c.batchResults[answer.batchID]; ok {
+		c.served[answer.batchID] = struct{}{}
+	}
+	c.mu.Unlock()
+}
+
 func (c *PrefetchClient) Cached(req Request, out any) bool {
-	text, ok := c.answer(req)
+	answer, ok := c.answer(req)
 	if !ok && req.JSON {
-		text, ok = readPersistent(WithCallMetadata(context.Background(), req.Metadata), c.store, c.logger, c.model, persistentRequestKey(c.model, req))
+		text, ok := readPersistent(WithCallMetadata(context.Background(), req.Metadata), c.store, c.logger, c.model, persistentRequestKey(c.model, req))
 		if ok && decodeInto(text, out) == nil {
 			c.mu.Lock()
-			c.answers[requestKey(req.vertexRequest())] = text
+			c.answers[requestKey(req.vertexRequest())] = prefetchedAnswer{text: text}
 			c.mu.Unlock()
 			return true
 		}
 		return false
 	}
-	if !ok || decodeInto(text, out) != nil {
+	if !ok || decodeInto(answer.text, out) != nil {
 		return false
 	}
+	c.markServed(answer)
 	c.persistDecoded(context.Background(), req, out)
 	return true
 }
@@ -277,8 +296,9 @@ func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (s
 	if err := c.pendingError(Request{Prompt: prompt, System: system}); err != nil {
 		return "", err
 	}
-	if text, ok := c.answer(Request{Prompt: prompt, System: system}); ok {
-		return text, nil
+	if answer, ok := c.answer(Request{Prompt: prompt, System: system}); ok {
+		c.markServed(answer)
+		return answer.text, nil
 	}
 	return c.live.Generate(ctx, prompt, system)
 }
@@ -289,9 +309,10 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	}
 	req := Request{Prompt: prompt, System: system, JSON: true, Schema: jsonResponseSchema(out)}
 	unusableCompletedAnswer := false
-	if text, ok := c.answer(req); ok {
-		err := decodeInto(text, out)
+	if answer, ok := c.answer(req); ok {
+		err := decodeInto(answer.text, out)
 		if err == nil {
+			c.markServed(answer)
 			c.persistDecoded(ctx, req, out)
 			return nil
 		}
@@ -324,18 +345,25 @@ func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system 
 	return c.live.GenerateStructured(ctx, prompt, system, schema, out)
 }
 
-// Release drops the cache and reports how much of what was paid for got used.
+// Release drops the cache and reports batch results consumed during this round.
+// Results may be recovered from older jobs or remain in durable cache for later.
 func (c *PrefetchClient) Release() {
 	c.mu.Lock()
-	requested, answered, served := c.requested, len(c.answers), len(c.served)
+	requested, answered, served := c.requested, len(c.batchResults), 0
+	for id := range c.batchResults {
+		if _, ok := c.served[id]; ok {
+			served++
+		}
+	}
 	c.pending = make(map[string]error)
-	c.answers = make(map[string]string)
-	c.served = make(map[string]struct{})
+	c.answers = make(map[string]prefetchedAnswer)
+	c.batchResults = make(map[uint64]struct{})
+	c.served = make(map[uint64]struct{})
 	c.requested = 0
 	c.mu.Unlock()
 
 	if requested > 0 {
-		c.logger.Info("batch prefetch released", "requested", requested, "answered", answered, "served", served, "unused", answered-served)
+		c.logger.Info("batch prefetch released", "lookups", requested, "batch_results", answered, "batch_results_used", served, "batch_results_unused_in_round", answered-served)
 	}
 }
 

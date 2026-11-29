@@ -55,7 +55,9 @@ func TestPrefetchReleaseDoesNotCreditLiveFallbackToMalformedBatchResult(t *testi
 	if err := c.GenerateJSON(context.Background(), r.Prompt, "", &out); err != nil || out.Score != 4 {
 		t.Fatalf("live fallback: %+v, %v", out, err)
 	}
-	if !c.Cached(r, &out) || !c.Cached(r, &out) {
+	firstHit := c.Cached(r, &out)
+	secondHit := c.Cached(r, &out)
+	if !firstHit || !secondHit {
 		t.Fatal("live fallback was not cached")
 	}
 	c.Release()

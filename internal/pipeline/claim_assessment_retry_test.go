@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -256,6 +260,81 @@ func TestDiscoveryClaimSearchQueryChangeDoesNotRepeatInference(t *testing.T) {
 	}
 	if client.checks != 2 {
 		t.Fatalf("changed post evidence was not reassessed: checks=%d", client.checks)
+	}
+}
+
+func TestDiscoveryClaimSocialViewCounterDoesNotRepeatInference(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	item := claimRetryItem()
+	item.URL = "https://x.com/research/status/1"
+	item.Discovery.OriginalURL = item.URL
+	item.Enriched = false
+	item.Content = "Initial discovery snippet."
+	views := "4,190"
+	report := strings.Repeat("Researcher reports uncertain impact. ", 12)
+	client := &claimRetryLLM{}
+	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, Logger: quietLogger()})
+	p.enricher.client.Transport = enrichRoundTrip(func(req *http.Request) (*http.Response, error) {
+		body := fmt.Sprintf(`<html><body><p>%s</p><div>1:42 PM · Nov 25, 2026·<a href="/research/status/1" data-status="active" aria-current="page"><div>%s</div><div>Views</div></a></div></body></html>`, report, views)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	views = "4,192"
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if client.checks != 1 || client.qualities != 1 || client.extractions != 1 {
+		t.Fatalf("view counter change repeated paid work: checks=%d quality=%d extraction=%d", client.checks, client.qualities, client.extractions)
+	}
+	report += " Correction: the affected version is 2.1."
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if client.checks != 2 || client.qualities != 2 || client.extractions != 2 {
+		t.Fatalf("actual correction was not assessed: checks=%d quality=%d extraction=%d", client.checks, client.qualities, client.extractions)
+	}
+}
+
+func TestDiscoveryClaimExistingSocialCheckpointMigratesOnce(t *testing.T) {
+	for _, snippet := range []string{"", "short discovery snippet"} {
+		t.Run(fmt.Sprintf("snippet_length_%d", len(snippet)), func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			item := claimRetryItem()
+			item.URL = "https://x.com/research/status/1"
+			item.Discovery.OriginalURL = item.URL
+			item.Enriched = false
+			item.Content = snippet
+			views := "4,190"
+			legacy := true
+			client := &claimRetryLLM{}
+			p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, Logger: quietLogger()})
+			p.enricher.client.Transport = enrichRoundTrip(func(req *http.Request) (*http.Response, error) {
+				body := fmt.Sprintf(`<p>%s</p><a href="/research/status/1" data-status="active" aria-current="page"><div>%s</div><div>Views</div></a>`, strings.Repeat("Source research observation. ", 20), views)
+				final := req
+				if legacy {
+					final = &http.Request{URL: &url.URL{Scheme: "https", Host: "example.com", Path: "/article"}}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(body)), Request: final}, nil
+			})
+			if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+				t.Fatal(err)
+			}
+			legacy = false
+			if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+				t.Fatal(err)
+			}
+			views = "4,192"
+			if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+				t.Fatal(err)
+			}
+			if client.checks != 2 || client.extractions != 2 || client.qualities != 2 {
+				t.Fatalf("migration should re-evaluate once, then hold: checks=%d extraction=%d quality=%d", client.checks, client.extractions, client.qualities)
+			}
+		})
 	}
 }
 

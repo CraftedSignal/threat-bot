@@ -89,7 +89,11 @@ func (e *ContentEnricher) Enrich(ctx context.Context, item *scraper.RawItem) []e
 		return nil
 	}
 
-	text, err := e.fetchText(ctx, item.URL)
+	var socialID string
+	if item.Source == "public-web-social-search" && item.Discovery != nil && item.Discovery.Platform == "x" {
+		socialID, _, _ = scraper.ParseXStatusURL(item.URL)
+	}
+	text, sourceTextLength, err := e.fetchTextForSocial(ctx, item.URL, socialID)
 	if err != nil {
 		return []error{fmt.Errorf("fetching source article: %w", err)}
 	}
@@ -99,7 +103,7 @@ func (e *ContentEnricher) Enrich(ctx context.Context, item *scraper.RawItem) []e
 	// Optional enrichment can legitimately yield less evidence than the feed
 	// already supplies. Preserve the richer input without reporting a successful
 	// fetch as an outage. Required refreshes still append their evidence.
-	if !required && len(text) < len(item.Content) {
+	if !required && sourceTextLength < len(item.Content) {
 		return nil
 	}
 	item.NeedsFullArticle = false
@@ -151,48 +155,63 @@ func shouldEnrich(item scraper.RawItem) bool {
 }
 
 func (e *ContentEnricher) fetchText(ctx context.Context, url string) (string, error) {
-	text, status, err := e.fetchTextWithUA(ctx, url, enrichUserAgent)
-	if err == nil {
-		return text, nil
-	}
-	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
-		text, _, err = e.fetchTextWithUA(ctx, url, enrichBrowserUserAgent)
-		return text, err
-	}
-	return "", err
+	text, _, err := e.fetchTextForSocial(ctx, url, "")
+	return text, err
 }
 
-func (e *ContentEnricher) fetchTextWithUA(ctx context.Context, url, userAgent string) (string, int, error) {
+func (e *ContentEnricher) fetchTextForSocial(ctx context.Context, url, socialID string) (string, int, error) {
+	text, sourceLength, status, err := e.fetchTextWithUA(ctx, url, enrichUserAgent, socialID)
+	if err == nil {
+		return text, sourceLength, nil
+	}
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+		text, sourceLength, _, err = e.fetchTextWithUA(ctx, url, enrichBrowserUserAgent, socialID)
+		return text, sourceLength, err
+	}
+	return "", 0, err
+}
+
+func (e *ContentEnricher) fetchTextWithUA(ctx context.Context, url, userAgent, socialID string) (string, int, int, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html")
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	// Closing a response body only releases the connection after its result is handled.
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", 0, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	// Only process HTML responses.
 	ct := resp.Header.Get("Content-Type")
 	if !strings.Contains(ct, "text/html") && !strings.Contains(ct, "text/xml") && ct != "" {
-		return "", resp.StatusCode, fmt.Errorf("not HTML: %s", ct)
+		return "", 0, resp.StatusCode, fmt.Errorf("not HTML: %s", ct)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
 	if err != nil {
-		return "", resp.StatusCode, err
+		return "", 0, resp.StatusCode, err
 	}
 
-	return htmlToText(string(body)), resp.StatusCode, nil
+	// Preserve the original acceptance decision even if UI filtering shortens
+	// the text: a counter must not cause other source evidence to be discarded.
+	sourceText := htmlToText(string(body))
+	if socialID != "" && resp.Request != nil {
+		finalID, _, ok := scraper.ParseXStatusURL(resp.Request.URL.String())
+		if ok && finalID == socialID {
+			body = stripSocialViewCounter(body, socialID)
+			return htmlToText(string(body)), len(sourceText), resp.StatusCode, nil
+		}
+	}
+	return sourceText, len(sourceText), resp.StatusCode, nil
 }
 
 func htmlToText(html string) string {

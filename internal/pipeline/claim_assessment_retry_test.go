@@ -230,6 +230,74 @@ func TestDiscoveryClaimRefreshesActualEvidenceAndPreservesHoldDuringOutage(t *te
 	}
 }
 
+func TestDiscoveryClaimSearchQueryChangeDoesNotRepeatInference(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	item := claimRetryItem()
+	item.URL = "https://x.com/research/status/1"
+	item.Discovery.OriginalURL = item.URL
+	item.Discovery.DiscoveryURL = "https://search.example/search?q=first"
+	provider := &claimRetrySocialProvider{content: "Initial researcher source observations."}
+	client := &claimRetryLLM{}
+	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, SocialProvider: provider, Logger: quietLogger()})
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	item.Discovery.DiscoveryURL = "https://search.example/search?q=second"
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if client.checks != 1 || client.qualities != 1 || client.extractions != 1 || client.assemblies != 0 {
+		t.Fatalf("search provenance change repeated paid work: checks=%d quality=%d extraction=%d assembly=%d", client.checks, client.qualities, client.extractions, client.assemblies)
+	}
+	provider.content = "Researcher corrects the actual source evidence and scope."
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if client.checks != 2 {
+		t.Fatalf("changed post evidence was not reassessed: checks=%d", client.checks)
+	}
+}
+
+func TestDiscoveryClaimSearchQueryChangeDoesNotTrustMismatchedCheckpoint(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	item := claimRetryItem()
+	item.URL = "https://x.com/research/status/1"
+	item.Discovery.OriginalURL = item.URL
+	item.Discovery.DiscoveryURL = "https://search.example/search?q=first"
+	provider := &claimRetrySocialProvider{content: "Initial researcher source observations."}
+	client := &claimRetryLLM{}
+	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, SocialProvider: provider, Logger: quietLogger()})
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := db.GetProcessingCheckpoint(item.SourceID)
+	if err != nil || cp == nil {
+		t.Fatalf("missing checkpoint: %v", err)
+	}
+	var state processingCandidate
+	if err := yaml.Unmarshal([]byte(cp.Payload), &state); err != nil {
+		t.Fatal(err)
+	}
+	state.EvidenceKey = "mismatched"
+	raw, err := yaml.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.Payload = string(raw)
+	if err := db.PutProcessingCheckpoint(*cp); err != nil {
+		t.Fatal(err)
+	}
+	item.Discovery.DiscoveryURL = "https://search.example/search?q=second"
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if client.checks != 2 {
+		t.Fatalf("mismatched saved evidence reused a verdict: checks=%d", client.checks)
+	}
+}
+
 func expireClaimRetry(t *testing.T, db *storage.DB, id string) *storage.ProcessingCheckpoint {
 	t.Helper()
 	cp, err := db.GetProcessingCheckpoint(id)

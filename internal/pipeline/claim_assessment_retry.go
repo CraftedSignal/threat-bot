@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -93,7 +94,18 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 	if err != nil {
 		return fmt.Errorf("claim source refresh unavailable; retaining assessment: %w", err)
 	}
-	if state.PolicyKey != p.processingPolicyKey() || state.EvidenceKey != p.processingKey(refreshed) {
+	sameEvidence := state.EvidenceKey == p.processingKey(refreshed)
+	// A rotating search query is provenance, not a change to the post. Keep
+	// the original assessment and its request identity only when every other
+	// part of the saved and freshly fetched evidence is identical.
+	queryOnlyChange := !sameEvidence && sameDiscoveryEvidenceExceptSearch(state.Item, refreshed)
+	if queryOnlyChange {
+		refreshed = restoreDiscoverySearch(refreshed, state.Item)
+		// The checkpoint must also attest to the saved evidence; do not reuse
+		// a verdict from a stale, incomplete or corrupted checkpoint.
+		queryOnlyChange = state.EvidenceKey == p.processingKey(refreshed)
+	}
+	if state.PolicyKey != p.processingPolicyKey() || (!sameEvidence && !queryOnlyChange) {
 		if err := p.db.DeleteProcessingCheckpoint(item.SourceID); err != nil {
 			return err
 		}
@@ -101,8 +113,9 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		// enrichment prepends fetched context and is not idempotent.
 		return p.processItem(ctx, item)
 	}
-	state.Item, state.AttemptID = refreshed, attemptID
-	digest, err := p.discoveryClaimRequestDigest(refreshed, state.Extraction)
+	state.Item = refreshed
+	state.AttemptID = attemptID
+	digest, err := p.discoveryClaimRequestDigest(state.Item, state.Extraction)
 	if err != nil {
 		return err
 	}
@@ -129,6 +142,51 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 	}
 	state.PreCVEs, state.RebuildDraftID = routing.PreCVEs, routing.RebuildDraftID
 	return p.finishExtractedItem(ctx, key, state, routing.Decision, routing.Entries)
+}
+
+// Reconstruct from freshly fetched evidence to avoid YAML's nil/empty
+// collection conversions changing the old request identity.
+func restoreDiscoverySearch(refreshed, saved scraper.RawItem) scraper.RawItem {
+	discovery := *refreshed.Discovery
+	discovery.DiscoveryURL = saved.Discovery.DiscoveryURL
+	refreshed.Discovery = &discovery
+	if refreshed.Metadata != nil {
+		metadata := make(map[string]string, len(refreshed.Metadata))
+		for k, v := range refreshed.Metadata {
+			metadata[k] = v
+		}
+		if old, ok := saved.Metadata["reference_url_social_001"]; ok {
+			metadata["reference_url_social_001"] = old
+		} else {
+			delete(metadata, "reference_url_social_001")
+		}
+		refreshed.Metadata = metadata
+	}
+	return refreshed
+}
+
+func sameDiscoveryEvidenceExceptSearch(a, b scraper.RawItem) bool {
+	if a.Source != "public-web-social-search" || b.Source != a.Source || a.Discovery == nil || b.Discovery == nil {
+		return false
+	}
+	normalize := func(item scraper.RawItem) scraper.RawItem {
+		discovery := *item.Discovery
+		discovery.DiscoveryURL = ""
+		item.Discovery = &discovery
+		if item.Metadata != nil {
+			metadata := make(map[string]string, len(item.Metadata))
+			for key, value := range item.Metadata {
+				if key != "reference_url_social_001" {
+					metadata[key] = value
+				}
+			}
+			item.Metadata = metadata
+		}
+		// Checkpoints are YAML and can turn nil collections into empty ones.
+		nilEmptyCollections(reflect.ValueOf(&item).Elem())
+		return item
+	}
+	return normalize(a).EvidenceRevision() == normalize(b).EvidenceRevision()
 }
 
 func (p *Pipeline) discoveryClaimRetryDelay(attempt int) time.Duration {

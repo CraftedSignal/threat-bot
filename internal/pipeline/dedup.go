@@ -565,20 +565,48 @@ func sourceURLHashesForRawItem(item scraper.RawItem) []string {
 // prior seen baseline is required: a new item cannot claim revision precedence.
 // The route does not consume the revision; the caller must validate and save it.
 func (d *Deduplicator) sourceRevisionMatch(item scraper.RawItem) (DedupDecision, []storage.ContentIndexEntry, bool) {
+	decision, entries, matched, _ := d.sourceRevisionMatchChecked(item)
+	return decision, entries, matched
+}
+
+func (d *Deduplicator) sourceRevisionMatchChecked(item scraper.RawItem) (DedupDecision, []storage.ContentIndexEntry, bool, error) {
 	if item.SourceID == "" || item.Revision == "" {
-		return DedupNew, nil, false
+		return DedupNew, nil, false, nil
 	}
 	known, err := d.db.HasSeen(item.SourceID)
-	if err != nil || !known {
-		return DedupNew, nil, false
+	if err != nil {
+		return DedupNew, nil, false, err
 	}
 	seen, err := d.db.HasSeenRevision(item.SourceID, item.Revision)
 	if err != nil {
-		return DedupNew, nil, false
+		return DedupNew, nil, false, err
 	}
 	entries, err := d.db.FindBySourceID(item.SourceID)
 	if err != nil {
-		return DedupNew, nil, false
+		return DedupNew, nil, false, err
+	}
+	if path, valid := splunkDetectionSourcePath(item.Source, item.SourceID); valid {
+		previous, err := d.db.FindSplunkDetectionPath(path)
+		if err != nil {
+			return DedupNew, nil, false, err
+		}
+		for _, entry := range previous {
+			oldPath, valid := splunkDetectionSourcePath(entry.Source, entry.SourceID)
+			if !valid || oldPath != path || entry.SourceID == item.SourceID {
+				continue
+			}
+			oldSeen, err := d.db.HasSeen(entry.SourceID)
+			if err != nil {
+				return DedupNew, nil, false, err
+			}
+			if oldSeen {
+				known = true
+				entries = append(entries, entry)
+			}
+		}
+	}
+	if !known {
+		return DedupNew, nil, false, nil
 	}
 	var target *storage.ContentIndexEntry
 	for i := range entries {
@@ -587,7 +615,10 @@ func (d *Deduplicator) sourceRevisionMatch(item scraper.RawItem) (DedupDecision,
 			continue
 		}
 		draft, err := d.db.GetDraft(entry.DraftID)
-		if err != nil || draft == nil || draft.Status == storage.StatusRejected {
+		if err != nil {
+			return DedupNew, nil, false, err
+		}
+		if draft == nil || draft.Status == storage.StatusRejected {
 			continue
 		}
 		if target == nil {
@@ -600,13 +631,13 @@ func (d *Deduplicator) sourceRevisionMatch(item scraper.RawItem) (DedupDecision,
 		}
 	}
 	if target == nil {
-		return DedupNew, nil, false
+		return DedupNew, nil, false, nil
 	}
 	decision := DedupMerge
 	if seen {
 		decision = DedupSkip
 	}
-	return decision, []storage.ContentIndexEntry{*target}, true
+	return decision, []storage.ContentIndexEntry{*target}, true, nil
 }
 
 // isDraftThin reports whether the stored brief lacks the body, response,

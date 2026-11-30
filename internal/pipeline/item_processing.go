@@ -31,6 +31,16 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 	if seen {
 		return nil
 	}
+	var splunkRevisionTarget *storage.ContentIndexEntry
+	if _, valid := splunkDetectionSourcePath(item.Source, item.SourceID); valid {
+		target, found, err := p.sourceRevisionTargetChecked(item)
+		if err != nil {
+			return fmt.Errorf("checking Splunk source revision: %w", err)
+		}
+		if found {
+			splunkRevisionTarget = &target
+		}
+	}
 
 	workStarted := false
 	var mergeExtraction *ExtractionResult
@@ -74,6 +84,31 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 		}
 		if state.Item.SourceID != item.SourceID {
 			return fmt.Errorf("checkpoint source identity mismatch")
+		}
+		// Old Splunk checkpoints may already contain paid assembly from before
+		// commit-independent source matching. Hold those before policy or input
+		// invalidation can discard the candidate or start another model call.
+		if splunkRevisionTarget != nil {
+			if target := *splunkRevisionTarget; target.DraftID != "" {
+				if state.ReviewHold && state.RebuildDraftID == target.DraftID && cp.InputKey == key && state.PolicyKey == p.processingPolicyKey() {
+					return p.ensureSplunkRevisionVisible(key, state)
+				}
+				candidate := state.BriefYAML
+				if cp.InputKey != key || state.PolicyKey != p.processingPolicyKey() || state.Stage != "" || state.ClaimAssessment != nil || state.MergeDraftID != "" || candidate == "" {
+					previous := state.PreviousReviewCheckpoint
+					superseded := append([]scraper.RawItem(nil), state.SupersededReviewInputs...)
+					if previous == "" {
+						previous = cp.Payload
+					} else if cp.InputKey != key {
+						superseded = append(superseded, state.Item)
+					}
+					state = processingCandidate{Item: item, AttemptID: attemptID, PreviousReviewCheckpoint: previous, SupersededReviewInputs: superseded}
+					candidate = item.Content
+				}
+				state.RebuildDraftID = target.DraftID
+				state.Item.Revision = item.Revision
+				return p.holdSplunkRevision(key, state, candidate)
+			}
 		}
 		if state.Stage != "" || state.ClaimAssessment != nil {
 			return p.resumeDiscoveryClaim(ctx, key, item, attemptID, *cp, state)
@@ -138,6 +173,9 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 					if state.MergeDraftID != "" {
 						return p.ensureMergeReviewVisible(key, state, strings.Join(state.Issues, "; "))
 					}
+					if state.RebuildDraftID != "" {
+						return p.ensureDraftRebuildVisible(state)
+					}
 					return nil
 				}
 				if p.groundingFailureHeld(state) || time.Now().Before(cp.RetryAt) {
@@ -182,6 +220,11 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				return err
 			}
 		}
+	}
+
+	if splunkRevisionTarget != nil {
+		state := processingCandidate{Item: item, AttemptID: attemptID, RebuildDraftID: splunkRevisionTarget.DraftID}
+		return p.holdSplunkRevision(key, state, item.Content)
 	}
 
 	if mergeExtraction == nil {

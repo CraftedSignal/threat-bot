@@ -55,6 +55,10 @@ type processingCandidate struct {
 	// quality score. It carries no paid work; it only holds a retry deadline.
 	QualityRetry         bool `yaml:",omitempty"`
 	QualityRetryAttempts int  `yaml:",omitempty"`
+	// An older paid candidate is preserved for editorial inspection when a
+	// newer input or policy supersedes it before a revision hold is created.
+	PreviousReviewCheckpoint string            `yaml:",omitempty"`
+	SupersededReviewInputs   []scraper.RawItem `yaml:",omitempty"`
 }
 
 // trackGroundingIssueCycle records stable identities for rejected grounding

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"time"
@@ -47,6 +48,39 @@ func (p *Pipeline) holdDraftRebuild(key string, state processingCandidate, candi
 	}
 	p.logger.Warn("canonical rebuild held for editorial correction review", "draft_id", state.RebuildDraftID, "source_id", state.Item.SourceID, "reason", reason)
 	return p.db.RecordProcessingEvent(state.Item.SourceID, key, state.AttemptID, "editorial", "held")
+}
+
+func (p *Pipeline) holdSplunkRevision(key string, state processingCandidate, candidate string) error {
+	state.BriefYAML, state.ReviewHold = candidate, true
+	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
+		return err
+	}
+	return p.ensureSplunkRevisionVisible(key, state)
+}
+
+func (p *Pipeline) ensureSplunkRevisionVisible(key string, state processingCandidate) error {
+	cp, err := p.db.GetProcessingCheckpoint(state.Item.SourceID)
+	if err != nil {
+		return fmt.Errorf("reading source review checkpoint: %w", err)
+	}
+	if cp == nil {
+		return fmt.Errorf("source review checkpoint is missing")
+	}
+	identity := fmt.Sprintf("splunk-source-review:%x", sha256.Sum256([]byte(key+"\x00"+state.RebuildDraftID)))
+	reason := fmt.Sprintf("canonical draft %s requires editorial correction review: %s", state.RebuildDraftID, sourceRevisionHoldReason)
+	_, err = p.db.EnsureSourceReviewHold(storage.MergeReviewHold{SourceID: state.Item.SourceID, Source: state.Item.Source, Title: state.Item.Title, RawOutput: cp.Payload, Reason: reason, InputKey: key, AttemptID: identity}, cp.Payload)
+	return err
+}
+
+// Repair review visibility if a process stopped after saving its checkpoint
+// but before recording the quarantine entry.
+func (p *Pipeline) ensureDraftRebuildVisible(state processingCandidate) error {
+	_, present, err := p.db.PipelineQuarantineReason(state.Item.SourceID)
+	if err != nil || present {
+		return err
+	}
+	reason := fmt.Sprintf("canonical draft %s requires editorial correction review: saved candidate requires review", state.RebuildDraftID)
+	return p.db.QuarantinePipelineItem(state.Item.SourceID, state.Item.Source, state.Item.Title, state.BriefYAML, reason)
 }
 
 // finishDraftRebuild is reached only after the fresh candidate passed the full

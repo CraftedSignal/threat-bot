@@ -19,14 +19,22 @@ const sourceRevisionHoldReason = "source revision changes the evidence of a cano
 // sourceRevisionTarget returns the canonical brief that a new revision of an
 // already-processed source item would rebuild.
 func (p *Pipeline) sourceRevisionTarget(item scraper.RawItem) (storage.ContentIndexEntry, bool) {
+	target, found, _ := p.sourceRevisionTargetChecked(item)
+	return target, found
+}
+
+func (p *Pipeline) sourceRevisionTargetChecked(item scraper.RawItem) (storage.ContentIndexEntry, bool, error) {
 	if item.Revision == "" {
 		item.Revision = item.ContentRevision()
 	}
-	decision, entries, ok := p.dedup.sourceRevisionMatch(item)
-	if !ok || decision != DedupMerge || len(entries) == 0 {
-		return storage.ContentIndexEntry{}, false
+	decision, entries, ok, err := p.dedup.sourceRevisionMatchChecked(item)
+	if err != nil {
+		return storage.ContentIndexEntry{}, false, err
 	}
-	return entries[0], true
+	if !ok || decision != DedupMerge || len(entries) == 0 {
+		return storage.ContentIndexEntry{}, false, nil
+	}
+	return entries[0], true, nil
 }
 
 // sourceRevisionUnchanged reports whether a revision keeps the title and text

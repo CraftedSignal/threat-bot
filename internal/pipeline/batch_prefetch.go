@@ -108,7 +108,7 @@ func (p *Pipeline) batchItemReady(ctx context.Context, item scraper.RawItem) (re
 		}
 		return true, false, state.Extraction
 	}
-	if _, ok := p.sourceRevisionTarget(item); ok {
+	if _, ok, err := p.sourceRevisionTargetChecked(item); err != nil || ok {
 		return true, true, nil
 	}
 	item, _ = p.refreshSourceEvidence(ctx, item)
@@ -294,7 +294,7 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 		}
 		// Revisions of an existing brief's source complete or are held
 		// without model work.
-		if _, ok := p.sourceRevisionTarget(*item); ok {
+		if _, ok, err := p.sourceRevisionTargetChecked(*item); err != nil || ok {
 			continue
 		}
 		refreshed, _ := p.refreshSourceEvidence(ctx, *item)

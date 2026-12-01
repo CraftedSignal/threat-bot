@@ -68,7 +68,7 @@ func applyEPSSUpdate(old BundleCVE, newEPSS, newPct float64, kev kevMembership, 
 // one branch update. The CVE metadata index is rebuilt from every segment.
 // kev is the CISA KEV catalog; while it has not loaded, KEV fields are kept.
 func (p *Publisher) RefreshEPSS(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger) error {
-	if err := epssCache.Refresh(); err != nil {
+	if err := epssCache.RefreshIfOlderThan(cfg.Interval); err != nil {
 		return fmt.Errorf("refreshing EPSS cache: %w", err)
 	}
 	return p.withAtomicPublication("chore: publish EPSS refresh", func() error {
@@ -79,8 +79,7 @@ func (p *Publisher) RefreshEPSS(epssCache *scraper.EPSSCache, kev *scraper.KEVCa
 func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger) error {
 	manifest, manifestSHA, err := p.fetchManifest()
 	if err != nil {
-		logger.Info("no existing manifest, nothing to refresh")
-		return nil
+		return fmt.Errorf("fetching manifest: %w", err)
 	}
 
 	changelog, changelogSHA, err := p.fetchChangelog()
@@ -93,10 +92,9 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	now := bundleTimestamp()
 	for i := range manifest.Segments {
 		seg := &manifest.Segments[i]
-		segContent, segSHA, fetchErr := p.fetchSegment("output/" + seg.Path)
+		segContent, segSHA, fetchErr := p.fetchManifestSegment(*seg)
 		if fetchErr != nil {
-			logger.Warn("failed to fetch segment", "path", seg.Path, "error", fetchErr)
-			continue
+			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
 		if refreshSegmentEPSS(segContent, epssCache, kev, cfg.MinScoreDelta, changelog) {

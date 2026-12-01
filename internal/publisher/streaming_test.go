@@ -488,6 +488,10 @@ func TestPublishedBriefExistsReadsCanonicalSegmentIdentity(t *testing.T) {
 
 // epssCacheServing returns an EPSS cache whose refresh downloads csv.
 func epssCacheServing(t *testing.T, csv string) *scraper.EPSSCache {
+	return epssCacheServingWithCounter(t, csv, nil)
+}
+
+func epssCacheServingWithCounter(t *testing.T, csv string, calls *int) *scraper.EPSSCache {
 	t.Helper()
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
@@ -503,8 +507,127 @@ func epssCacheServing(t *testing.T, csv string) *scraper.EPSSCache {
 	}
 	t.Cleanup(func() { db.Close() })
 	return scraper.NewEPSSCache(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls != nil {
+			*calls++
+		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(gz.Bytes())), Header: http.Header{}, Request: req}, nil
 	})}, db)
+}
+
+func TestRefreshEPSSRetriesPublicationWithoutRedownloadingFreshScores(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	repo.putSegment(t, "2026-10", BundleBrief{ID: "a", PublishedAt: "2026-10-03T10:00:00Z", CVEs: []BundleCVE{{ID: "CVE-2026-0001", EPSS: 0.1, CVSS: 9.8}}})
+	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-10.json", BriefCount: 1}}})
+	calls := 0
+	cache := epssCacheServingWithCounter(t, "cve,epss,percentile\nCVE-2026-0001,0.9,0.99\n", &calls)
+	if err := cache.Refresh(); err != nil {
+		t.Fatal(err)
+	} // startup
+	cfg := EPSSRefreshConfig{Interval: 24 * time.Hour, MinScoreDelta: 0.01}
+	repo.failPut = manifestPath
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err == nil {
+		t.Fatal("expected publication failure")
+	}
+	if repo.refUpdates != 0 {
+		t.Fatal("failed publication advanced branch")
+	}
+	repo.failPut = ""
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("EPSS downloads = %d, want startup download only", calls)
+	}
+	if repo.refUpdates != 1 {
+		t.Fatalf("successful retry advanced branch %d times, want 1", repo.refUpdates)
+	}
+	if got := repo.segment(t, "2026-10").Briefs[0].CVEs[0].EPSS; got != 0.9 {
+		t.Fatalf("published score = %v", got)
+	}
+}
+
+func TestRefreshEPSSRetriesFailedManifestRead(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	repo.putSegment(t, "2026-10", BundleBrief{ID: "a", PublishedAt: "2026-10-03T10:00:00Z", CVEs: []BundleCVE{{ID: "CVE-2026-0001", EPSS: 0.1, CVSS: 9.8}}})
+	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-10.json", BriefCount: 1}}})
+	before := cloneFakeFiles(repo.files)
+	calls := 0
+	cache := epssCacheServingWithCounter(t, "cve,epss,percentile\nCVE-2026-0001,0.9,0.99\n", &calls)
+	cfg := EPSSRefreshConfig{Interval: 24 * time.Hour, MinScoreDelta: 0.01}
+	repo.failRead = manifestPath
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err == nil {
+		t.Fatal("manifest read failure must be returned")
+	}
+	if repo.refUpdates != 0 || !maps.EqualFunc(repo.files, before, bytes.Equal) {
+		t.Fatal("failed manifest read changed publication")
+	}
+	repo.failRead = ""
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err != nil {
+		t.Fatal(err)
+	}
+	if repo.refUpdates != 1 || calls != 1 {
+		t.Fatalf("successful retry: branch updates=%d downloads=%d, want 1 each", repo.refUpdates, calls)
+	}
+}
+
+func TestRefreshEPSSMissingManifestIsNoop(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	cache := epssCacheServing(t, "cve,epss,percentile\nCVE-2026-0001,0.9,0.99\n")
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), EPSSRefreshConfig{Interval: 24 * time.Hour}, p.logger); err != nil {
+		t.Fatal(err)
+	}
+	if repo.refUpdates != 0 {
+		t.Fatal("missing manifest must not publish")
+	}
+}
+
+func TestRefreshEPSSAbortsOnUnavailableManifestSegment(t *testing.T) {
+	for _, failure := range []string{"read", "missing", "invalid", "checksum", "count"} {
+		t.Run(failure, func(t *testing.T) {
+			repo, p := newFakeFeedRepo(t)
+			repo.putSegment(t, "2026-09", BundleBrief{ID: "a", PublishedAt: "2026-09-03T10:00:00Z", CVEs: []BundleCVE{{ID: "CVE-2026-0001", EPSS: 0.1, CVSS: 9.8}}})
+			repo.putSegment(t, "2026-10", BundleBrief{ID: "b", PublishedAt: "2026-10-03T10:00:00Z", CVEs: []BundleCVE{{ID: "CVE-2026-0002", EPSS: 0.2, CVSS: 8.0}}})
+			repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-09.json", BriefCount: 1}, {Path: "briefs/2026-10.json", BriefCount: 1}}})
+			segment := "output/briefs/2026-10.json"
+			good := append([]byte(nil), repo.files[segment]...)
+			goodManifest := append([]byte(nil), repo.files[manifestPath]...)
+			switch failure {
+			case "read":
+				repo.failRead = segment
+			case "missing":
+				delete(repo.files, segment)
+			case "invalid":
+				repo.files[segment] = []byte("not valid JSON")
+			case "checksum":
+				repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-09.json", BriefCount: 1}, {Path: "briefs/2026-10.json", BriefCount: 1, Checksum: "wrong"}}})
+			case "count":
+				repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-09.json", BriefCount: 1}, {Path: "briefs/2026-10.json", BriefCount: 2}}})
+			}
+			before := cloneFakeFiles(repo.files)
+			calls := 0
+			cache := epssCacheServingWithCounter(t, "cve,epss,percentile\nCVE-2026-0001,0.9,0.99\nCVE-2026-0002,0.8,0.97\n", &calls)
+			cfg := EPSSRefreshConfig{Interval: 24 * time.Hour, MinScoreDelta: 0.01}
+			if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err == nil {
+				t.Fatal("unavailable segment must abort publication")
+			}
+			if repo.refUpdates != 0 || !maps.EqualFunc(repo.files, before, bytes.Equal) {
+				t.Fatal("failed segment read changed publication")
+			}
+			repo.failRead = ""
+			repo.files[segment] = good
+			repo.files[manifestPath] = goodManifest
+			if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), cfg, p.logger); err != nil {
+				t.Fatal(err)
+			}
+			if repo.refUpdates != 1 || calls != 1 {
+				t.Fatalf("successful retry: branch updates=%d downloads=%d, want 1 each", repo.refUpdates, calls)
+			}
+			meta := decryptCVEMetadata(t, repo.files[cveMetadataPath])
+			if len(meta.Scores) != 2 || meta.Scores["CVE-2026-0001"].EPSS != 0.9 || meta.Scores["CVE-2026-0002"].EPSS != 0.8 {
+				t.Fatalf("incomplete CVE metadata: %+v", meta.Scores)
+			}
+		})
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

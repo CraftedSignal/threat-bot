@@ -133,6 +133,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// affected version ranges and the advisory severity. This runs before the
 	// first grounding check so the checker sees the final values.
 	cleanedYAML = p.injectSourceRanges(cleanedYAML, item)
+	cleanedYAML = injectUnaffectedBranchReleases(cleanedYAML, p.groundingPrimaryFacts(item, cleanedYAML))
 	cleanedYAML = p.normalizeSeverity(cleanedYAML, item)
 
 	state.BriefYAML = cleanedYAML

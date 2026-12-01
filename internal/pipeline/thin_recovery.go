@@ -68,7 +68,11 @@ func (p *Pipeline) ensureSplunkRevisionVisible(key string, state processingCandi
 	}
 	identity := fmt.Sprintf("splunk-source-review:%x", sha256.Sum256([]byte(key+"\x00"+state.RebuildDraftID)))
 	reason := fmt.Sprintf("canonical draft %s requires editorial correction review: %s", state.RebuildDraftID, sourceRevisionHoldReason)
-	_, err = p.db.EnsureSourceReviewHold(storage.MergeReviewHold{SourceID: state.Item.SourceID, Source: state.Item.Source, Title: state.Item.Title, RawOutput: cp.Payload, Reason: reason, InputKey: key, AttemptID: identity}, cp.Payload)
+	created, err := p.db.EnsureSourceReviewHold(storage.MergeReviewHold{SourceID: state.Item.SourceID, Source: state.Item.Source, Title: state.Item.Title, RawOutput: cp.Payload, Reason: reason, InputKey: key, AttemptID: identity}, cp.Payload)
+	if err == nil && created {
+		// Count new holds without exposing the source ID, draft, or evidence.
+		p.logger.Info("splunk source revision held for review")
+	}
 	return err
 }
 

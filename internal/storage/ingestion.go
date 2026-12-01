@@ -18,6 +18,20 @@ var ErrIngestionBackpressure = errors.New("ingestion queue is full; retaining so
 
 type IngestionCandidate struct{ SourceID, Source, Revision, Payload string }
 
+// IngestionCandidateForRevision retrieves the immutable payload that owns an
+// already queued revision, including any paid requests derived from it.
+func (d *DB) IngestionCandidateForRevision(id, revision string) (*IngestionCandidate, error) {
+	var c IngestionCandidate
+	err := d.db.QueryRow(`SELECT source_id,source,revision,payload FROM ingestion_candidates WHERE source_id=? AND revision=?`, id, revision).Scan(&c.SourceID, &c.Source, &c.Revision, &c.Payload)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
 func migrateIngestion(db *sql.DB) error {
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS ingestion_candidates (
  source_id TEXT NOT NULL, revision TEXT NOT NULL, source TEXT NOT NULL,

@@ -166,7 +166,7 @@ func (g *QualityGate) Evaluate(ctx context.Context, item scraper.RawItem) (float
 }
 
 func qualityRequest(item scraper.RawItem) llm.Request {
-	return llm.Request{Prompt: fmt.Sprintf(qualityPrompt, item.Title, item.Source, smartTruncate(item.Content, 8000)), System: qualitySystemPrompt, JSON: true}
+	return llm.Request{Prompt: fmt.Sprintf(qualityPrompt, item.Title, item.Source, smartTruncate(item.ModelContent(), 8000)), System: qualitySystemPrompt, JSON: true}
 }
 
 // ValidateLLMResponse also protects cached/batched results before they become

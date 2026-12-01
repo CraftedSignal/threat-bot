@@ -142,12 +142,17 @@ func (r *RSS) Poll(ctx context.Context, since time.Time) ([]RawItem, error) {
 			guid = entry.Link
 		}
 
+		duplicateBytes := 0
+		if entry.Description != "" && entry.Description == entry.Content {
+			duplicateBytes = len(entry.Description)
+		}
 		items = append(items, RawItem{
 			SourceID:            fmt.Sprintf("%s:%s", r.name, guid),
 			Source:              r.name,
 			Title:               entry.Title,
 			URL:                 entry.Link,
 			Content:             entry.Description + "\n\n" + entry.Content,
+			RSSDuplicateBytes:   duplicateBytes,
 			PublishedAt:         published,
 			UpdatedAt:           updated,
 			NeedsFullArticle:    r.authoritativeArticleCVEs,

@@ -100,7 +100,7 @@ func (e *ThreatExtractor) Extract(ctx context.Context, item scraper.RawItem) (*E
 }
 
 func extractionRequest(item scraper.RawItem) llm.Request {
-	content := item.Content
+	content := item.ModelContent()
 	if len(content) > 12000 {
 		content = truncateUTF8(content, 12000)
 	}

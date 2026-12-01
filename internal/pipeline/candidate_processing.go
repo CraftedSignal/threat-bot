@@ -176,6 +176,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingResult = &GroundingResult{Issues: state.Issues}
 	} else {
 		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(item, cleanedYAML), groundingView(cleanedYAML, item.URL))
+		if groundingErr == nil && groundingResult != nil {
+			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
+		}
 	}
 	if groundingErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {

@@ -224,3 +224,15 @@ it. The default model is unchanged. `pipeline.retry_backoff` and
 `pipeline.max_grounding_attempts` control the bounded retry policy. Compare cost
 per accepted grounded brief before changing model defaults; no paid benchmark or
 billed-savings claim is implied by deterministic regression tests.
+
+Each successfully completed initial grounding check emits a `grounding initial
+assessment` event, with allowlisted finding kinds and fields, counts and a
+bounded category list. It excludes prompts, source text, model reasons, subjects
+and quotes. Source ID and the original source revision are each SHA-256 digests;
+calculate the digest of a known identifier locally to correlate with other
+records. The attempt ID is a validated UUID or `unknown`. A resumed saved
+finding or recheck does not emit this event; a check that fails before returning
+also emits none. This is one event per completed check, not a durable exactly-once
+audit: retries or restarts can produce another event. Categories indicate what
+the checker reported, not whether the checker was correct or whether any
+particular repair was avoidable. Do not use identifiers as metric labels.

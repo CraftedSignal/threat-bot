@@ -159,6 +159,12 @@ const groundingClaimsSystem = groundingFactSystem + `
 
 This is a partial incoming claim set or an added hunt lead, not an entire brief. Check only statements present. Do not demand omitted applicability, remediation or other full-brief fields. Report only unsupported_claim findings. Return an empty issues array when every supplied claim is supported.`
 
+// Limited to new NVD merge checks. Keep the existing processing-policy key
+// stable so previously held unresolved findings do not trigger paid rechecks.
+const nvdMergeGroundingClaimsSystem = groundingClaimsSystem + `
+
+The YAML is a partial merge delta. Inspect only fields present in that YAML. In particular, if summary or content is absent, do not report a finding about it. If an actual supplied claim is unsupported, name its actual field and quote that claim. Continue to hold unsupported claims rather than treating missing or uncertain evidence as proof.`
+
 // normalizeForQuote collapses whitespace and lowercases s so a model quote can
 // be compared against the brief regardless of YAML line wrapping.
 func normalizeForQuote(s string) string {
@@ -319,6 +325,10 @@ func (g *GroundingChecker) checkClaims(ctx context.Context, sourceTitle, sourceC
 }
 
 func (g *GroundingChecker) check(ctx context.Context, sourceTitle, sourceContent, briefYAML string, completeness bool) (*GroundingResult, error) {
+	return g.checkWithSystem(ctx, sourceTitle, sourceContent, briefYAML, completeness, "")
+}
+
+func (g *GroundingChecker) checkWithSystem(ctx context.Context, sourceTitle, sourceContent, briefYAML string, completeness bool, systemOverride string) (*GroundingResult, error) {
 	source := sourceTitle + "\n\n" + sourceContent
 	if len(source) > maxSourceLen {
 		source = truncateUTF8(source, maxSourceLen)
@@ -343,6 +353,12 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		subjects, _ := json.Marshal(materialOmissionSubjects(briefYAML))
 		prompt += "\n\nEligible completeness subjects (copy exactly for material_omission):\n" + string(subjects)
 		prompt += omissionEvidencePrompt(refs)
+	}
+	if systemOverride != "" {
+		if completeness {
+			return nil, fmt.Errorf("system override is only allowed for partial grounding")
+		}
+		system = systemOverride
 	}
 
 	var report groundingReport

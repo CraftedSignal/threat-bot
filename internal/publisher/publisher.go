@@ -30,7 +30,7 @@ const (
 // PublisherOption configures a Publisher.
 type PublisherOption func(*Publisher)
 
-// WithLLMClient attaches an LLM client for digest summary generation.
+// WithLLMClient is retained for existing callers; digests use approved text.
 func WithLLMClient(c llm.Client) PublisherOption {
 	return func(p *Publisher) {
 		p.llmClient = c
@@ -63,7 +63,7 @@ type Publisher struct {
 	rateLimitMu        sync.Mutex
 	rateLimitRemaining int
 	rateLimitReset     time.Time
-	llmClient          llm.Client        // optional LLM client for digest summaries
+	llmClient          llm.Client        // retained for compatibility with callers
 	pending            []BundleBrief     // briefs buffered since last Flush
 	pendingDigests     []BundleDigest    // digests buffered since last Flush
 	pendingRetirements map[string]string // canonical brief ID -> public slug to remove

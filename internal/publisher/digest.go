@@ -14,7 +14,7 @@ import (
 // DigestConfig controls the lookback window for digest generation.
 type DigestConfig struct {
 	LookbackHours int        // default 24; use 168 for weekly
-	LLMClient     llm.Client // optional; nil means use fallback summaries
+	LLMClient     llm.Client // retained for compatibility; digests use approved summaries
 	Now           time.Time  // optional; defaults to time.Now()
 }
 
@@ -123,6 +123,7 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 	// 1. Parse approved drafts into BundleBriefs as they are read, track source per brief ID.
 	var briefs []*BundleBrief
 	sourceMap := make(map[string]string) // brief ID -> source
+	briefByID := make(map[string]*BundleBrief)
 	for draft, err := range db.ApprovedDraftsSince(since) {
 		if err != nil {
 			return nil, fmt.Errorf("querying approved drafts: %w", err)
@@ -136,6 +137,7 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 		}
 		briefs = append(briefs, brief)
 		sourceMap[brief.ID] = draft.Source
+		briefByID[brief.ID] = brief
 	}
 
 	// 2. Cluster briefs by normalized title.
@@ -200,6 +202,9 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 
 			if len(newIDs) > 0 {
 				// Cluster grew — this is an update.
+				// Rebuild from current approved briefs instead of carrying forward
+				// an old generated summary whose source may have changed.
+				summary := digestClusterSummary(cluster, briefByID)
 				updateLine := fmt.Sprintf("%d new brief(s) added", len(newIDs))
 				if len(newCVEs) > 0 {
 					updateLine += fmt.Sprintf("; new CVE(s): %s", strings.Join(newCVEs, ", "))
@@ -209,7 +214,7 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 					Title:        cluster.DisplayTitle,
 					Severity:     cluster.HighestSeverity,
 					Source:       resolveSource(cluster, sourceMap),
-					Summary:      prev.Summary,
+					Summary:      summary,
 					Rules:        cluster.TotalRules,
 					IOCs:         cluster.TotalIOCs,
 					TTPs:         cluster.TotalTTPs,
@@ -229,7 +234,7 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 					DigestID:   currentDigestID,
 					ClusterKey: cluster.Key,
 					BriefIDs:   string(idsJSON),
-					Summary:    prev.Summary,
+					Summary:    summary,
 				})
 				continue
 			}
@@ -250,12 +255,13 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 
 		category := classifyBrief(repBrief)
 
-		// Generate summary: use LLM for multi-brief clusters, original for singles.
+		// Use approved text directly; creating a digest must not trigger paid
+		// model work or add unsupported generated claims.
 		var summary string
 		if len(cluster.BriefIDs) == 1 {
 			summary = cluster.OriginalSummary
 		} else {
-			summary = generateClusterSummary(ctx, cfg.LLMClient, cluster)
+			summary = digestClusterSummary(cluster, briefByID)
 		}
 
 		entry := DigestEntry{
@@ -306,6 +312,37 @@ func GenerateDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (*Dig
 	}, nil
 }
 
+// digestClusterSummary preserves exact approved text and its original title
+// so that claims stay associated with the relevant CVE or subject. Keep the
+// output bounded and disclose when the cluster has additional briefs.
+func digestClusterSummary(cluster briefCluster, briefs map[string]*BundleBrief) string {
+	const maxExcerpts = 3
+	excerpts := make([]string, 0, maxExcerpts)
+	seen := make(map[string]bool)
+	for _, id := range cluster.BriefIDs {
+		brief := briefs[id]
+		if brief == nil || strings.TrimSpace(brief.Summary) == "" {
+			continue
+		}
+		excerpt := strings.TrimSpace(brief.Summary)
+		if title := strings.TrimSpace(brief.Title); title != "" {
+			excerpt = title + ": " + excerpt
+		}
+		if seen[excerpt] {
+			continue
+		}
+		seen[excerpt] = true
+		excerpts = append(excerpts, excerpt)
+		if len(excerpts) == maxExcerpts {
+			break
+		}
+	}
+	if len(excerpts) == 0 {
+		return fmt.Sprintf("%d related briefs.", len(cluster.BriefIDs))
+	}
+	return fmt.Sprintf("Showing %d of %d related briefs: %s", len(excerpts), len(cluster.BriefIDs), strings.Join(excerpts, " "))
+}
+
 // resolveSource picks the first available source from the cluster's brief IDs.
 func resolveSource(cluster briefCluster, sourceMap map[string]string) string {
 	for _, id := range cluster.BriefIDs {
@@ -314,47 +351,6 @@ func resolveSource(cluster briefCluster, sourceMap map[string]string) string {
 		}
 	}
 	return ""
-}
-
-// generateClusterSummary produces a summary for a multi-brief cluster.
-// If no LLM client is available, it returns a fallback string.
-func generateClusterSummary(ctx context.Context, client llm.Client, cluster briefCluster) string {
-	fallback := fmt.Sprintf("%d related vulnerabilities disclosed in %s.", len(cluster.BriefIDs), cluster.DisplayTitle)
-
-	if client == nil {
-		return fallback
-	}
-
-	prompt := fmt.Sprintf(
-		"Summarize the following cluster of %d related threat intelligence briefs about %q.\n"+
-			"CVEs: %s\n"+
-			"Combined severity: %s\n"+
-			"Total rules: %d, IOCs: %d, TTPs: %d\n\n"+
-			"Write 2-3 sentences summarizing the threat, then end with an \"Action:\" line recommending what defenders should do.",
-		len(cluster.BriefIDs),
-		cluster.DisplayTitle,
-		strings.Join(cluster.CVEs, ", "),
-		cluster.HighestSeverity,
-		cluster.TotalRules,
-		cluster.TotalIOCs,
-		cluster.TotalTTPs,
-	)
-
-	system := "You are a concise threat intelligence analyst writing digest summaries for a security operations team."
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	result, err := client.Generate(ctx, prompt, system)
-	if err != nil {
-		return fallback
-	}
-
-	result = strings.TrimSpace(result)
-	if result == "" {
-		return fallback
-	}
-	return result
 }
 
 // Summary produces a human-readable description of the digest contents,

@@ -33,6 +33,7 @@ type runnerStore interface {
 	MarkSeenRevision(string, string, string, string, ...string) error
 	SaveScraperState(string, time.Time, string) error
 	HasIngestionCandidate(string, string) (bool, error)
+	IngestionCandidateForRevision(string, string) (*storage.IngestionCandidate, error)
 	CommitIngestion(string, time.Time, []storage.IngestionCandidate) error
 	CommitPolledIngestion(string, time.Time, string, []storage.IngestionCandidate) error
 	NextIngestionCandidates(int) ([]storage.IngestionCandidate, error)
@@ -303,6 +304,24 @@ func (r *Runner) PollAll(ctx context.Context) ([]RawItem, error) {
 					return
 				}
 				if !seen {
+					// Use the immutable queued payload for a duplicate-marked
+					// revision. Old queued requests have no marker and must keep
+					// their original keys while their paid batches finish.
+					if item.RSSDuplicateBytes > 0 {
+						retained, err := r.db.IngestionCandidateForRevision(item.SourceID, item.Revision)
+						if err != nil {
+							failState("checking retained duplicate RSS input", err)
+							return
+						}
+						if retained != nil {
+							var queued RawItem
+							if err := json.Unmarshal([]byte(retained.Payload), &queued); err != nil || queued.SourceID != item.SourceID || queued.ContentRevision() != item.Revision {
+								failState("decoding retained duplicate RSS input", fmt.Errorf("invalid queued payload for %s", item.SourceID))
+								return
+							}
+							item = queued
+						}
+					}
 					newItems = append(newItems, item)
 				}
 			}

@@ -43,17 +43,21 @@ type ItemFetcher interface {
 
 // RawItem is a single item from a TI source.
 type RawItem struct {
-	SourceID    string
-	Source      string
-	Title       string
-	URL         string
-	Content     string
-	PublishedAt time.Time
-	UpdatedAt   time.Time
-	Revision    string
-	Metadata    map[string]string
-	Discovery   *DiscoveryContext
-	SigmaRule   *SigmaRule
+	SourceID string
+	Source   string
+	Title    string
+	URL      string
+	Content  string
+	// RSSDuplicateBytes marks two byte-identical feed fields at the start of
+	// Content. The original content remains the durable evidence and revision;
+	// only newly queued model requests omit the second copy.
+	RSSDuplicateBytes int `json:",omitempty" yaml:",omitempty"`
+	PublishedAt       time.Time
+	UpdatedAt         time.Time
+	Revision          string
+	Metadata          map[string]string
+	Discovery         *DiscoveryContext
+	SigmaRule         *SigmaRule
 	// NeedsFullArticle tells the pipeline that the feed body is only an
 	// excerpt even when it is long enough to look complete.
 	NeedsFullArticle bool
@@ -147,11 +151,23 @@ func (r RawItem) ContentRevision() string {
 // at poll time and must never turn identical evidence into a new AI job.
 func (r RawItem) EvidenceRevision() string {
 	r.Revision = ""
+	r.RSSDuplicateBytes = 0
 	r.PublishedAt = time.Time{}
 	r.UpdatedAt = time.Time{}
 	r.Enriched = false
 	b, _ := json.Marshal(r)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// ModelContent drops a verified duplicate feed field while preserving all
+// other evidence, including content appended by article enrichment. Legacy
+// queued candidates have no marker and retain their original request keys.
+func (r RawItem) ModelContent() string {
+	n := r.RSSDuplicateBytes
+	if n <= 0 || n > (len(r.Content)-2)/2 || r.Content[n:n+2] != "\n\n" || r.Content[:n] != r.Content[n+2:n+2+n] {
+		return r.Content
+	}
+	return r.Content[:n] + r.Content[n+2+n:]
 }
 
 // itemFreshness uses upstream correction time without rewriting publication history.

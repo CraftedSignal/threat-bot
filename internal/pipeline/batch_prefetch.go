@@ -297,13 +297,26 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 		if _, ok, err := p.sourceRevisionTargetChecked(*item); err != nil || ok {
 			continue
 		}
-		refreshed, _ := p.refreshSourceEvidence(ctx, *item)
+		refreshed, refreshErr := p.refreshSourceEvidence(ctx, *item)
 		if result, ok := ctx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo)[item.SourceID+"\x00"+item.ContentRevision()]; ok {
 			// Waiting consumption reconstructs social context from the original
 			// payload plus reusable article text, never an earlier social prefix.
 			*item = result.articleBase
 		}
 		item = &refreshed
+		// Match processItem's existing unchanged-evidence gate before
+		// spending on batch inference for a delivery-clock-only revision.
+		// A failed refresh is not proof of equivalence.
+		if refreshErr == nil {
+			unchanged, err := p.db.SeenEvidenceMatches(item.SourceID, item.EvidenceRevision())
+			if err != nil {
+				p.logger.Warn("checking unchanged evidence before prefetch", "source_id", item.SourceID, "error", err)
+				continue
+			}
+			if unchanged {
+				continue
+			}
+		}
 		decision, _, _ := p.dedup.checkPreExtraction(*item, false)
 		if decision == DedupNew && item.CorroborationOnly {
 			continue

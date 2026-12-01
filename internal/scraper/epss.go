@@ -28,6 +28,7 @@ type EPSSScore struct {
 // set (~390k CVEs) is never held in memory.
 type EPSSCache struct {
 	mu        sync.RWMutex
+	refreshMu sync.Mutex
 	db        *storage.DB
 	fetchedAt time.Time
 	client    *http.Client
@@ -58,6 +59,28 @@ func (c *EPSSCache) FetchedAt() time.Time {
 
 // Refresh downloads the latest EPSS bulk CSV and replaces the stored scores.
 func (c *EPSSCache) Refresh() error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	return c.refresh()
+}
+
+// RefreshIfOlderThan reuses a successfully loaded score set until it reaches
+// maxAge. Publication retries can therefore use fresh scores without fetching
+// the same bulk file again. A failed download never advances fetchedAt.
+func (c *EPSSCache) RefreshIfOlderThan(maxAge time.Duration) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.mu.RLock()
+	fetchedAt := c.fetchedAt
+	c.mu.RUnlock()
+	age := time.Since(fetchedAt)
+	if maxAge > 0 && !fetchedAt.IsZero() && age >= 0 && age < maxAge {
+		return nil
+	}
+	return c.refresh()
+}
+
+func (c *EPSSCache) refresh() error {
 	resp, err := c.client.Get(epssURL)
 	if err != nil {
 		return fmt.Errorf("epss download: %w", err)
@@ -71,7 +94,25 @@ func (c *EPSSCache) Refresh() error {
 		return fmt.Errorf("epss gzip: %w", err)
 	}
 	defer discardClose(gz)
-	if _, err := c.db.ReplaceEPSSScores(EPSSRows(gz)); err != nil {
+	// An empty or entirely invalid response must not replace the validated
+	// database with an empty set. Yielding an error aborts the staging swap.
+	rows := func(yield func(storage.EPSSRow, error) bool) {
+		count := 0
+		for row, err := range EPSSRows(gz) {
+			if err != nil {
+				yield(row, err)
+				return
+			}
+			count++
+			if !yield(row, nil) {
+				return
+			}
+		}
+		if count == 0 {
+			yield(storage.EPSSRow{}, fmt.Errorf("EPSS response contains no valid scores"))
+		}
+	}
+	if _, err := c.db.ReplaceEPSSScores(rows); err != nil {
 		return fmt.Errorf("epss store: %w", err)
 	}
 	c.mu.Lock()

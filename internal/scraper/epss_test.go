@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
@@ -22,6 +25,102 @@ func collectEPSSRows(t *testing.T, csv string) map[string]storage.EPSSRow {
 		scores[row.CVEID] = row
 	}
 	return scores
+}
+
+func TestEPSSCacheFreshnessAndFailedRefresh(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "threat-bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	csv := "cve,epss,percentile\nCVE-2026-0001,0.5,0.9\n"
+	calls := 0
+	transport := epssTransport{&csv}
+	cache := NewEPSSCache(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return transport.RoundTrip(r)
+	})}, db)
+	// Startup successfully loads scores. Repeated publication retries reuse them.
+	if err := cache.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := cache.RefreshIfOlderThan(time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fresh scores downloaded %d times, want 1", calls)
+	}
+	// After the configured freshness interval, a malformed response must fail
+	// and retain the prior data, and the next retry must try the download again.
+	cache.fetchedAt = time.Now().Add(-2 * time.Hour)
+	csv = "cve,epss,percentile\nCVE-2026-0003,\"unterminated\n"
+	if err := cache.RefreshIfOlderThan(time.Hour); err == nil {
+		t.Fatal("malformed file accepted")
+	}
+	if s, ok := cache.Lookup("CVE-2026-0001"); !ok || s.EPSS != 0.5 {
+		t.Fatalf("previous score lost: %+v %v", s, ok)
+	}
+	csv = "cve,epss,percentile\nCVE-2026-0001,0.8,0.97\n"
+	if err := cache.RefreshIfOlderThan(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("downloads = %d, want 3", calls)
+	}
+	if s, ok := cache.Lookup("CVE-2026-0001"); !ok || s.EPSS != 0.8 {
+		t.Fatalf("refreshed score: %+v %v", s, ok)
+	}
+}
+
+func TestEPSSCacheRefreshRejectsScorelessFileAndRetainsPriorScores(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "threat-bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	csv := "cve,epss,percentile\nCVE-2026-0001,0.5,0.9\n"
+	cache := NewEPSSCache(&http.Client{Transport: epssTransport{&csv}}, db)
+	if err := cache.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	csv = "cve,epss,percentile\nCVE-2026-0002,invalid,0.9\n"
+	if err := cache.Refresh(); err == nil {
+		t.Fatal("scoreless response accepted")
+	}
+	if s, ok := cache.Lookup("CVE-2026-0001"); !ok || s.EPSS != 0.5 {
+		t.Fatalf("previous score lost: %+v %v", s, ok)
+	}
+}
+
+func TestEPSSCacheConcurrentFreshnessChecksShareDownload(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "threat-bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	csv := "cve,epss,percentile\nCVE-2026-0001,0.5,0.9\n"
+	transport := epssTransport{&csv}
+	var calls atomic.Int32
+	cache := NewEPSSCache(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return transport.RoundTrip(r)
+	})}, db)
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cache.RefreshIfOlderThan(time.Hour); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("downloads = %d, want 1", got)
+	}
 }
 
 func TestEPSSRows(t *testing.T) {

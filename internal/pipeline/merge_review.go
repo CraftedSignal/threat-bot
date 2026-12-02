@@ -177,9 +177,6 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		// the input seen. It is not a successful merge: callers must not index
 		// its extraction against the unchanged draft.
 		if errors.Is(err, errMergeReviewRequired) {
-			if clearErr := p.db.DeleteProcessingCheckpoint(item.SourceID); clearErr != nil {
-				return clearErr
-			}
 			return err
 		}
 		if errors.Is(err, errMergeNotRelevant) || errors.Is(err, errNonAuthoritativeRoundupSource) {

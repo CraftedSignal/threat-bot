@@ -3,8 +3,10 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +19,41 @@ type rejectingPublicationValidator struct{ shutdownTestPublisher }
 
 func (*rejectingPublicationValidator) ValidatePublication(string) error {
 	return errors.New("public feed contract brief.revision: missing revision history")
+}
+
+// Model another attempt saving a replacement immediately after terminal
+// cleanup. The old attempt must not delete that replacement a second time.
+func TestPublicationHeldMergePreservesReplacementCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "held.db")
+	db, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	control, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	_, err = control.Exec(`CREATE TRIGGER replace_after_terminal_cleanup AFTER DELETE ON processing_checkpoints
+		WHEN OLD.payload != 'newer-checkpoint'
+		BEGIN INSERT INTO processing_checkpoints(source_id,input_key,payload,retry_at)
+		VALUES(OLD.source_id,'newer-input','newer-checkpoint','2030-01-01T00:00:00Z'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := seedMergeReview(t, db)
+	p := newDedupTestPipeline(t, db)
+	p.autoPublish = true
+	p.publisher = &rejectingPublicationValidator{}
+	err = p.mergeIntoDraft(context.Background(), "draft-existing", &ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedVendors: []string{"Acme"}, AffectedProducts: []string{"WidgetServer"}, AffectedOS: []string{"Windows Server 2022"}}, item)
+	if !errors.Is(err, errMergeReviewRequired) {
+		t.Fatalf("expected publication hold, got %v", err)
+	}
+	cp, err := db.GetProcessingCheckpoint(item.SourceID)
+	if err != nil || cp == nil || cp.InputKey != "newer-input" || cp.Payload != "newer-checkpoint" {
+		t.Fatalf("newer checkpoint lost: %+v, %v", cp, err)
+	}
 }
 
 func TestRejectedDraftCannotBeMergedBackIntoPublication(t *testing.T) {

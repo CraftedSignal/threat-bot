@@ -116,6 +116,7 @@ var exactProductVersion = regexp.MustCompile(`(?i)^` + productVersionToken + `$`
 // affected intervals cannot include a neighboring branch's unaffected point.
 var numericPythonBranch = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 var numericPythonPatch = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+var numericSemverRelease = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
 // primaryRecordRanges returns the affected ranges the primary CVE records state
 // for each brief product. A record names a product only by its exact name,
@@ -573,7 +574,7 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 			return nil, false
 		}
 	}
-	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected)) {
+	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected) && !unaffectedIsExclusiveOpenSemverEndpoint(affected, unaffected)) {
 		return nil, false
 	}
 	var out []string
@@ -587,6 +588,28 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 		}
 	}
 	return out, true
+}
+
+// Some CNAs state a single open semver range and redundantly list its
+// exclusive upper endpoint as unaffected. Accept only numeric release
+// versions and a single interval, so no other affected range can contain the
+// endpoint. All other mixed entries continue to require explicit review.
+func unaffectedIsExclusiveOpenSemverEndpoint(affected, unaffected []cnaAffectedVersion) bool {
+	if len(affected) != 1 || len(unaffected) != 1 {
+		return false
+	}
+	a, u := affected[0], unaffected[0]
+	bound := strings.TrimSpace(a.LessThan)
+	changes := strings.TrimSpace(string(u.Changes))
+	if !strings.EqualFold(strings.TrimSpace(a.VersionType), "semver") ||
+		!strings.EqualFold(strings.TrimSpace(u.VersionType), "semver") ||
+		strings.TrimSpace(a.Version) != "0" || !numericSemverRelease.MatchString(bound) || bound == "0.0.0" ||
+		strings.TrimSpace(u.Version) != bound || strings.TrimSpace(u.LessThan) != "" ||
+		strings.TrimSpace(u.LessThanOrEqual) != "" || (changes != "" && changes != "null" && changes != "[]") {
+		return false
+	}
+	_, ok := a.render()
+	return ok
 }
 
 // Mixed affected/unaffected endpoint entries are only newly renderable when

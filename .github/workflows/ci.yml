@@ -1,151 +1,31 @@
-name: CI
+name: Synthetic segment memory experiment
 
+# Experimental manual-only workflow on this isolated branch.
 on:
-  pull_request:
-    branches: [main]
-  # Release calls this workflow once for each main push or version tag.
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
 
-env:
-  GOWORK: "off"
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  # These jobs run on the same event SHA; the aggregate below keeps the
-  # existing required check fail-closed if any independent check fails.
-  race:
-    name: Race tests and quality corpus
+  memory:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline_mib: [378, 570]
+        concurrency: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
-      - name: Verify modules and run race tests
-        run: |
-          go mod download
-          go mod verify
-          python3 .github/scripts/test-release-attestation-retry.py
-          make test-race
-      - name: Required deterministic brief quality corpus
-        run: go test -count=1 ./internal/eval -run '^TestEvalGate$'
-  lint:
-    name: Go and workflow lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Install pinned linters
-        run: |
-          GOBIN="$PWD/.tools/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-          GOBIN="$PWD/.tools/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-      - name: Lint source and workflows
-        run: make lint actionlint
-  package_checks:
-    name: Formatting, vet and package checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Check formatting, vet, build and examples
-        run: make format-check vet docs-check
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
-        with:
-          version: v2.20.2
-          install-only: true
-      - name: Validate release packages without publishing
-        run: |
-          make release-check release-snapshot GORELEASER=goreleaser
-          dist/goreleaser/threat-bot_linux_amd64_v1/threat-bot version
-          dist/goreleaser/threat-bot_linux_amd64_v1/threat-bot -config config.example.yaml config validate
-  go:
-    name: Go checks
-    if: always()
-    needs: [race, lint, package_checks]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require every Go check
+          cache: false
+      - name: Run isolated synthetic cgroup scenario
         env:
-          RACE_RESULT: ${{ needs.race.result }}
-          LINT_RESULT: ${{ needs.lint.result }}
-          PACKAGE_RESULT: ${{ needs.package_checks.result }}
-        run: |
-          test "$RACE_RESULT" = success
-          test "$LINT_RESULT" = success
-          test "$PACKAGE_RESULT" = success
-  security:
-    name: Security checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Install pinned security tools
-        run: |
-          GOBIN="$RUNNER_TEMP/tools" go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
-          GOBIN="$RUNNER_TEMP/tools" go install github.com/zricethezav/gitleaks/v8@v8.30.1
-      - name: Scan dependencies and exact source snapshot
-        run: |
-          "$RUNNER_TEMP/tools/govulncheck" ./...
-          "$RUNNER_TEMP/tools/gitleaks" dir --redact --no-banner .
-  container:
-    name: Container smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Build ordinary container and validate offline
-        run: make docker-smoke
-  checks:
-    name: Checks
-    if: always()
-    needs: [go, security, container]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require every check
-        env:
-          GO_RESULT: ${{ needs.go.result }}
-          SECURITY_RESULT: ${{ needs.security.result }}
-          CONTAINER_RESULT: ${{ needs.container.result }}
-        run: |
-          test "$GO_RESULT" = success
-          test "$SECURITY_RESULT" = success
-          test "$CONTAINER_RESULT" = success
+          BASELINE_MIB: ${{ matrix.baseline_mib }}
+          SCENARIO_CONCURRENCY: ${{ matrix.concurrency }}
+        run: .github/scripts/segment-memory-ci.sh

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"reflect"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -86,55 +85,185 @@ func convertSegmentNumbers(v any) (any, error) {
 	}
 }
 
-// Compare all source content with the typed re-encoding. Numbers
-// are compared using exact decimal values rather than binary floating point.
-func segmentContentPreserved(before, after any) bool {
-	switch x := before.(type) {
-	case json.Number:
-		y, ok := after.(json.Number)
+// Compare valid JSON using slices into the input, rather than retaining two
+// generic trees or copying each nested raw value. validateSegmentJSON has
+// already checked the source; json.Marshal produced the candidate.
+func segmentRawContentPreserved(before, after []byte) bool {
+	if !json.Valid(before) || !json.Valid(after) {
+		return false
+	}
+	return compareSegmentJSON(bytes.TrimSpace(before), bytes.TrimSpace(after))
+}
+
+func compareSegmentJSON(before, after []byte) bool {
+	if len(before) == 0 || len(after) == 0 {
+		return false
+	}
+	switch before[0] {
+	case '{':
+		x, ok := segmentObjectFields(before)
 		if !ok {
 			return false
 		}
-		a, e := segmentNumberRat(string(x))
-		if e != nil {
-			return false
-		}
-		b, e := segmentNumberRat(string(y))
-		return e == nil && a.Cmp(b) == 0
-	case map[string]any:
-		result, ok := after.(map[string]any)
-		if !ok || len(result) != len(x) {
+		y, ok := segmentObjectFields(after)
+		if !ok || len(x) != len(y) {
 			return false
 		}
 		for k, v := range x {
-			if _, exists := result[k]; !exists {
-				return false
-			}
-			if !segmentContentPreserved(v, result[k]) {
+			other, exists := y[k]
+			if !exists || !compareSegmentJSON(v, other) {
 				return false
 			}
 		}
 		return true
-	case []any:
-		result, ok := after.([]any)
-		if !ok || len(result) != len(x) {
+	case '[':
+		if after[0] != '[' {
 			return false
 		}
-		for i, v := range x {
-			var other any
-			if i < len(result) {
-				other = result[i]
-			}
-			if !segmentContentPreserved(v, other) {
+		x := bytes.TrimSpace(before[1 : len(before)-1])
+		y := bytes.TrimSpace(after[1 : len(after)-1])
+		for len(x) > 0 && len(y) > 0 {
+			a, ar, ok := nextSegmentJSONValue(x)
+			if !ok {
 				return false
 			}
+			b, br, ok := nextSegmentJSONValue(y)
+			if !ok || !compareSegmentJSON(a, b) {
+				return false
+			}
+			x = bytes.TrimSpace(ar)
+			y = bytes.TrimSpace(br)
+			if len(x) > 0 {
+				if x[0] != ',' {
+					return false
+				}
+				x = bytes.TrimSpace(x[1:])
+			}
+			if len(y) > 0 {
+				if y[0] != ',' {
+					return false
+				}
+				y = bytes.TrimSpace(y[1:])
+			}
 		}
-		return true
-	case nil:
-		return after == nil
+		return len(x) == 0 && len(y) == 0
+	case '"':
+		if after[0] != '"' {
+			return false
+		}
+		if bytes.Equal(before, after) {
+			return true
+		}
+		var a, b string
+		return json.Unmarshal(before, &a) == nil && json.Unmarshal(after, &b) == nil && a == b
+	case 'n', 't', 'f':
+		return bytes.Equal(before, after)
 	default:
-		return reflect.DeepEqual(before, after)
+		a, err := segmentNumberRat(string(before))
+		if err != nil {
+			return false
+		}
+		b, err := segmentNumberRat(string(after))
+		return err == nil && a.Cmp(b) == 0
 	}
+}
+
+func segmentObjectFields(raw []byte) (map[string][]byte, bool) {
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
+		return nil, false
+	}
+	fields := map[string][]byte{}
+	rest := bytes.TrimSpace(raw[1 : len(raw)-1])
+	for len(rest) > 0 {
+		key, tail, ok := nextSegmentJSONValue(rest)
+		if !ok || len(key) == 0 || key[0] != '"' {
+			return nil, false
+		}
+		var name string
+		if json.Unmarshal(key, &name) != nil {
+			return nil, false
+		}
+		tail = bytes.TrimSpace(tail)
+		if len(tail) == 0 || tail[0] != ':' {
+			return nil, false
+		}
+		value, tail, ok := nextSegmentJSONValue(tail[1:])
+		if !ok {
+			return nil, false
+		}
+		if _, exists := fields[name]; exists {
+			return nil, false
+		}
+		fields[name] = value
+		rest = bytes.TrimSpace(tail)
+		if len(rest) > 0 {
+			if rest[0] != ',' {
+				return nil, false
+			}
+			rest = bytes.TrimSpace(rest[1:])
+		}
+	}
+	return fields, true
+}
+
+// nextSegmentJSONValue returns a view into a previously validated document.
+func nextSegmentJSONValue(raw []byte) ([]byte, []byte, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, nil, false
+	}
+	if raw[0] == '"' {
+		for i := 1; i < len(raw); i++ {
+			if raw[i] == '\\' {
+				i++
+				continue
+			}
+			if raw[i] == '"' {
+				return raw[:i+1], raw[i+1:], true
+			}
+		}
+		return nil, nil, false
+	}
+	if raw[0] == '{' || raw[0] == '[' {
+		depth := 0
+		inString := false
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if inString {
+				if c == '\\' {
+					i++
+					continue
+				}
+				if c == '"' {
+					inString = false
+				}
+				continue
+			}
+			if c == '"' {
+				inString = true
+				continue
+			}
+			if c == '{' || c == '[' {
+				depth++
+			}
+			if c == '}' || c == ']' {
+				depth--
+				if depth == 0 {
+					return raw[:i+1], raw[i+1:], true
+				}
+			}
+		}
+		return nil, nil, false
+	}
+	for i, c := range raw {
+		if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+			if i == 0 {
+				return nil, nil, false
+			}
+			return raw[:i], raw[i:], true
+		}
+	}
+	return raw, nil, true
 }
 
 // Duplicate object keys cannot be reconstructed by Go maps or structs.
@@ -190,8 +319,9 @@ func validateSegmentJSON(raw []byte) error {
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
-	var walk func() error
-	walk = func() error {
+	const maxSegmentJSONDepth = 64
+	var walk func(int) error
+	walk = func(depth int) error {
 		token, err := d.Token()
 		if err != nil {
 			return err
@@ -199,6 +329,9 @@ func validateSegmentJSON(raw []byte) error {
 		delim, ok := token.(json.Delim)
 		if !ok {
 			return nil
+		}
+		if depth >= maxSegmentJSONDepth {
+			return fmt.Errorf("segment JSON nesting exceeds %d levels", maxSegmentJSONDepth)
 		}
 		switch delim {
 		case '{':
@@ -216,7 +349,7 @@ func validateSegmentJSON(raw []byte) error {
 					return fmt.Errorf("segment has duplicate object keys")
 				}
 				keys[key] = struct{}{}
-				if err := walk(); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -230,7 +363,7 @@ func validateSegmentJSON(raw []byte) error {
 			return nil
 		case '[':
 			for d.More() {
-				if err := walk(); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -246,7 +379,7 @@ func validateSegmentJSON(raw []byte) error {
 			return fmt.Errorf("invalid JSON delimiter")
 		}
 	}
-	if err := walk(); err != nil {
+	if err := walk(0); err != nil {
 		return err
 	}
 	if _, err := d.Token(); err != io.EOF {

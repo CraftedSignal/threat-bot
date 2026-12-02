@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,7 +236,15 @@ func TestSegmentContentComparisonDistinguishesNullAndMissing(t *testing.T) {
 		{"default added", map[string]any{}, map[string]any{"field": false}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := segmentContentPreserved(tc.before, tc.after); got != tc.want {
+			before, err := json.Marshal(tc.before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := json.Marshal(tc.after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := segmentRawContentPreserved(before, after); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
@@ -270,5 +279,41 @@ func TestSegmentRejectsLossInOtherwiseValidSegment(t *testing.T) {
 				t.Fatal("expected loss to be rejected")
 			}
 		})
+	}
+}
+
+func TestSegmentRawContentComparisonHandlesJSONSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		want                bool
+	}{
+		{"reordered keys and equivalent numeric", `{"a":1e2,"b":[true,null,{"k":"é"}]}`, `{"b":[true,null,{"k":"\u00e9"}],"a":100.0}`, true},
+		{"escaped slash in key", `{"a\/b":{"x":1}}`, `{"a/b":{"x":1}}`, true},
+		{"different nested number", `{"a":[{"n":9007199254740993}]}`, `{"a":[{"n":9007199254740992}]}`, false},
+		{"different nested string", `{"a":["x\\\"y"]}`, `{"a":["x\\\"z"]}`, false},
+		{"missing key", `{"a":null}`, `{}`, false},
+		{"extra key", `{}`, `{"a":null}`, false},
+		{"array order", `[1,2]`, `[2,1]`, false},
+		{"array length", `[1]`, `[1,2]`, false},
+		{"invalid second document", `{"a":1}`, `{"a":1} {}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := segmentRawContentPreserved([]byte(tc.before), []byte(tc.after)); got != tc.want {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSegmentJSONRejectsExcessiveDepth(t *testing.T) {
+	for _, tc := range []struct {
+		depth int
+		valid bool
+	}{{64, true}, {65, false}} {
+		raw := []byte(strings.Repeat("[", tc.depth) + "0" + strings.Repeat("]", tc.depth))
+		err := validateSegmentJSON(raw)
+		if (err == nil) != tc.valid {
+			t.Fatalf("depth %d: error=%v", tc.depth, err)
+		}
 	}
 }

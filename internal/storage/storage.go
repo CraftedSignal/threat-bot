@@ -299,6 +299,36 @@ func (d *DB) RecordGroundingAttempt(sourceID string) (int, error) {
 	return attempts, nil
 }
 
+// ReserveGroundingAttemptWithinLimit atomically reserves a grounding attempt
+// only while the durable count is below limit. A crashed process can leave its
+// checkpoint count behind the database; exhausting the budget must not create
+// another unspent reservation while deciding to hold that checkpoint.
+func (d *DB) ReserveGroundingAttemptWithinLimit(sourceID string, limit int) (int, bool, error) {
+	if limit < 1 {
+		return 0, false, fmt.Errorf("grounding attempt limit must be positive")
+	}
+	var attempts int
+	err := d.db.QueryRow(`
+		INSERT INTO grounding_attempts (source_id, attempts, updated_at)
+		VALUES (?, 1, ?)
+		ON CONFLICT(source_id) DO UPDATE SET
+			attempts = attempts + 1,
+			updated_at = excluded.updated_at
+		WHERE grounding_attempts.attempts < ?
+		RETURNING attempts
+	`, sourceID, time.Now().UTC(), limit).Scan(&attempts)
+	if err == sql.ErrNoRows {
+		if err := d.db.QueryRow(`SELECT attempts FROM grounding_attempts WHERE source_id = ?`, sourceID).Scan(&attempts); err != nil {
+			return 0, false, fmt.Errorf("reading exhausted grounding attempts: %w", err)
+		}
+		return attempts, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("reserving grounding attempt: %w", err)
+	}
+	return attempts, true, nil
+}
+
 // ClearGroundingAttempts forgets an item's failed grounding passes.
 func (d *DB) ClearGroundingAttempts(sourceID string) error {
 	if _, err := d.db.Exec(`DELETE FROM grounding_attempts WHERE source_id = ?`, sourceID); err != nil {

@@ -38,10 +38,12 @@ type processingCandidate struct {
 	GroundingIssueHistory  []string
 	GroundingAttemptCount  int
 	GroundingRecheckFailed bool
-	RebuildDraftID         string
-	ReviewHold             bool
-	MergeDraftID           string
-	MergeTargetKey         string
+	// Retains the need to check sanitized Sploitus evidence across restarts.
+	SploitusPoCRecheckPending bool `yaml:",omitempty"`
+	RebuildDraftID            string
+	ReviewHold                bool
+	MergeDraftID              string
+	MergeTargetKey            string
 	// Bump the digest contract whenever merge grounding transport or validation changes.
 	MergeRejectedDigest     string            `yaml:",omitempty"`
 	MergeOriginalExtraction *ExtractionResult `yaml:",omitempty"`

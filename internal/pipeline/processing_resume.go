@@ -322,7 +322,7 @@ func (p *Pipeline) holdGroundingContractFailure(key string, state *processingCan
 	if saveErr := p.saveCandidate(key, *state, time.Time{}); saveErr != nil {
 		return fmt.Errorf("saving grounding contract hold: %w", errors.Join(err, saveErr))
 	}
-	p.logger.Warn("holding candidate after grounding evidence contract failure", "source_id", state.Item.SourceID, "failure_kind", state.GroundingFailure.Kind, "request_digest", state.GroundingFailure.RequestDigest, "context_digest", state.GroundingFailure.ContextDigest)
+	p.logger.Warn("holding candidate after grounding evidence contract failure", "source_id", state.Item.SourceID, "failure_kind", state.GroundingFailure.Kind, "failure_reason", failure.ReasonCode(), "request_digest", state.GroundingFailure.RequestDigest, "context_digest", state.GroundingFailure.ContextDigest)
 	return durableGroundingHoldError{err: err}
 }
 

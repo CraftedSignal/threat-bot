@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"gopkg.in/yaml.v3"
 )
@@ -61,7 +62,7 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 	prompt := fmt.Sprintf("## Source\n%s\n\n## Brief title\n%s\n\n## Techniques needing a hunt lead\n%s\n\nWrite hunt leads covering these techniques.", source, publicationString(brief["title"]), strings.Join(listed, "\n"))
 
 	var result huntLeadRepairResult
-	if err := p.llmClient.GenerateJSON(ctx, prompt, huntLeadRepairSystem, &result); err != nil {
+	if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_repair"}), prompt, huntLeadRepairSystem, &result); err != nil {
 		p.logger.Info("hunt lead repair unavailable; holding brief for review", "source_id", item.SourceID, "error", err)
 		return briefYAML, false
 	}
@@ -123,7 +124,7 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 	if !ok {
 		return briefYAML, false
 	}
-	result, err := p.grounding.checkClaims(ctx, item.Title, groundingSource(item), huntLeadGroundingView(repaired, item.URL))
+	result, err := p.grounding.checkClaims(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_grounding"}), item.Title, groundingSource(item), huntLeadGroundingView(repaired, item.URL))
 	if err != nil || !result.Grounded {
 		var issues []string
 		if result != nil {

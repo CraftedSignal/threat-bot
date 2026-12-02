@@ -727,13 +727,21 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	cacheHit := false
 	if item.Source == "nvd" {
 		system += nvdAssemblyPrivilegeGuidance
+		previousSystem := system
+		system += nvdAssemblyVersionConflictGuidance
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
-			// Prefer the current response, then recover an exact legacy request.
+			// Prefer the current response, then recover exact older requests.
 			// Both lookups are cache-only and retain all later quality checks.
 			var err error
 			cacheHit, err = reader.CachedStructured(ctx, prompt, system, briefResponseSchema, &generated)
 			if err != nil {
 				return "", fmt.Errorf("checking current assembly cache: %w", err)
+			}
+			if !cacheHit {
+				cacheHit, err = reader.CachedStructured(ctx, prompt, previousSystem, briefResponseSchema, &generated)
+				if err != nil {
+					return "", fmt.Errorf("checking previous assembly cache: %w", err)
+				}
 			}
 			if !cacheHit {
 				cacheHit, err = reader.CachedStructured(ctx, prompt, legacySystem, briefResponseSchema, &generated)

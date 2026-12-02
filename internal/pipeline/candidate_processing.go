@@ -44,7 +44,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return durableGroundingHoldError{err: fmt.Errorf("refreshing CNA evidence for retained finding: %w", err)}
 		}
 		primary := p.groundingPrimaryFacts(state.Item, state.BriefYAML)
-		if !matchesRetainedCNAEvidence(primary) {
+		if !matchesRetainedCNAEvidence(state.Item.SourceID, primary) {
 			if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 				return fmt.Errorf("saving changed CNA evidence hold: %w", err)
 			}
@@ -259,7 +259,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		repaired, err := p.grounding.Repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), cleanedYAML, groundingResult.Issues)
+		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr

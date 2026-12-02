@@ -114,8 +114,8 @@ func (c *failingAssemblyCache) GetLLMCache(string) (string, bool, error) {
 
 func (*failingAssemblyCache) PutLLMCache(string, string) error { return nil }
 
-func TestNVDAssemblyDoesNotPayOnEitherCacheReadError(t *testing.T) {
-	for _, failAt := range []int{1, 2} {
+func TestNVDAssemblyDoesNotPayOnAnyCacheReadError(t *testing.T) {
+	for _, failAt := range []int{1, 2, 3} {
 		store := &failingAssemblyCache{failAt: failAt}
 		live := &briefScriptedLLM{}
 		cached := llm.NewCachedClient(live, "test-model", store, quietLogger())

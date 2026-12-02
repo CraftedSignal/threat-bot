@@ -684,7 +684,7 @@ func (record cnaSourceRecord) sourceFacts(id string) ([]cnaSourceFact, string) {
 	}
 	if !hasRemediation {
 		gap = "unknown: usable remediation is not present in retained CNA evidence; this does not establish the absence of a fixed release"
-		if recordHasReleaseBoundFix(facts) {
+		if recordHasReleaseBoundFix(facts) && (!truncated || recordHasLegacyReleaseBoundFix(facts)) {
 			// Exclusive release bounds derive fixed releases under
 			// releaseBoundRemediationRule; calling remediation absent would
 			// contradict the derived evidence the checker also receives.

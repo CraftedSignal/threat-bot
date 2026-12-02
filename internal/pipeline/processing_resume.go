@@ -40,6 +40,7 @@ type processingCandidate struct {
 	GroundingRecheckFailed bool
 	// Retains the need to check sanitized Sploitus evidence across restarts.
 	SploitusPoCRecheckPending bool `yaml:",omitempty"`
+	CNAEndpointRecheckPending bool `yaml:",omitempty"`
 	RebuildDraftID            string
 	ReviewHold                bool
 	MergeDraftID              string

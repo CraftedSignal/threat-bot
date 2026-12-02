@@ -450,22 +450,11 @@ func openSegment(sealed []byte, publicKeyHex string) (*SegmentContent, error) {
 			}
 		}
 	}
-	var before, after any
-	beforeDecoder := json.NewDecoder(bytes.NewReader(plaintext))
-	beforeDecoder.UseNumber()
-	if err := beforeDecoder.Decode(&before); err != nil {
-		return nil, err
-	}
 	reencoded, err := json.Marshal(content)
 	if err != nil {
 		return nil, err
 	}
-	afterDecoder := json.NewDecoder(bytes.NewReader(reencoded))
-	afterDecoder.UseNumber()
-	if err := afterDecoder.Decode(&after); err != nil {
-		return nil, err
-	}
-	if !segmentContentPreserved(before, after) {
+	if !segmentRawContentPreserved(plaintext, reencoded) {
 		return nil, fmt.Errorf("segment contains data that would change when rewritten")
 	}
 	return &content, nil

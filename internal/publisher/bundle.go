@@ -1,6 +1,7 @@
 package publisher
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -415,9 +416,57 @@ func openSegment(sealed []byte, publicKeyHex string) (*SegmentContent, error) {
 	if err != nil {
 		return nil, err
 	}
-	var content SegmentContent
-	if err := json.Unmarshal(plaintext, &content); err != nil {
+	if err := validateSegmentJSON(plaintext); err != nil {
 		return nil, fmt.Errorf("unmarshalling segment content: %w", err)
+	}
+	var content SegmentContent
+	decoder := json.NewDecoder(bytes.NewReader(plaintext))
+	decoder.UseNumber()
+	if err := decoder.Decode(&content); err != nil {
+		return nil, fmt.Errorf("unmarshalling segment content: %w", err)
+	}
+	for i := range content.Briefs {
+		for j := range content.Briefs[i].Rules {
+			rule := &content.Briefs[i].Rules[j]
+			if rule.Detection != nil {
+				value, err := convertSegmentNumbers(rule.Detection)
+				if err != nil {
+					return nil, err
+				}
+				rule.Detection = value.(map[string]any)
+			}
+			if rule.Tests != nil {
+				for _, cases := range [][]BundleTestCase{rule.Tests.Positive, rule.Tests.Negative} {
+					for k := range cases {
+						for l := range cases[k].Data {
+							value, err := convertSegmentNumbers(cases[k].Data[l])
+							if err != nil {
+								return nil, err
+							}
+							cases[k].Data[l] = value.(map[string]any)
+						}
+					}
+				}
+			}
+		}
+	}
+	var before, after any
+	beforeDecoder := json.NewDecoder(bytes.NewReader(plaintext))
+	beforeDecoder.UseNumber()
+	if err := beforeDecoder.Decode(&before); err != nil {
+		return nil, err
+	}
+	reencoded, err := json.Marshal(content)
+	if err != nil {
+		return nil, err
+	}
+	afterDecoder := json.NewDecoder(bytes.NewReader(reencoded))
+	afterDecoder.UseNumber()
+	if err := afterDecoder.Decode(&after); err != nil {
+		return nil, err
+	}
+	if !segmentContentPreserved(before, after) {
+		return nil, fmt.Errorf("segment contains data that would change when rewritten")
 	}
 	return &content, nil
 }

@@ -460,8 +460,11 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 		// All adds turned out to be reference-only or otherwise non-signal.
 		if p.autoPublish && p.publisher != nil {
 			held, err := p.holdMergedBriefForReview(draftID, item, merged)
-			if err != nil || held {
+			if err != nil {
 				return err
+			}
+			if held {
+				return errMergeReviewRequired
 			}
 		}
 		return p.db.UpdateDraftYAML(draftID, merged)
@@ -489,8 +492,11 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 	}
 	if p.autoPublish && p.publisher != nil {
 		held, err := p.holdMergedBriefForReview(draftID, item, merged)
-		if err != nil || held {
+		if err != nil {
 			return err
+		}
+		if held {
+			return errMergeReviewRequired
 		}
 	}
 	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil); err != nil {

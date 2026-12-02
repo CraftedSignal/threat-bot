@@ -56,7 +56,7 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 	var commands strings.Builder
 	for _, raw := range gate["steps"].([]any) {
 		step := raw.(map[string]any)
-		commands.WriteString(fmt.Sprint(step["run"]))
+		fmt.Fprint(&commands, step["run"])
 		env, _ := step["env"].(map[string]any)
 		for name, want := range map[string]string{
 			"RACE_RESULT":    "${{ needs.race.result }}",
@@ -80,7 +80,7 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 	} {
 		var all strings.Builder
 		for _, raw := range jobs[id].(map[string]any)["steps"].([]any) {
-			all.WriteString(fmt.Sprint(raw.(map[string]any)["run"]))
+			fmt.Fprint(&all, raw.(map[string]any)["run"])
 		}
 		for _, command := range required {
 			if !strings.Contains(all.String(), command) {

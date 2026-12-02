@@ -45,6 +45,10 @@ func (p *Pipeline) mergeTargetKey(draftID string) (string, error) {
 	if draft == nil {
 		return "", fmt.Errorf("%w: %s", errMergeTargetMissing, draftID)
 	}
+	return mergeTargetSnapshotKey(draft)
+}
+
+func mergeTargetSnapshotKey(draft *storage.Draft) (string, error) {
 	var fm map[string]any
 	if err := yaml.Unmarshal([]byte(draft.BriefYAML), &fm); err != nil {
 		return "", err
@@ -87,10 +91,16 @@ func (p *Pipeline) ensureMergeReviewVisible(key string, state processingCandidat
 		identity := state.MergeDraftID + "\x00" + state.MergeTargetKey + "\x00" + p.processingKey(state.Item)
 		attemptID = fmt.Sprintf("merge-review:%x", sha256.Sum256([]byte(identity)))
 	}
-	recorded, err := p.db.EnsureMergeReviewHold(storage.MergeReviewHold{
+	hold := storage.MergeReviewHold{
 		SourceID: state.Item.SourceID, Source: state.Item.Source, Title: state.Item.Title,
 		RawOutput: string(raw), Reason: reason, InputKey: key, AttemptID: attemptID,
-	})
+	}
+	var recorded bool
+	if state.MergeReviewEvidence != "" {
+		recorded, err = p.db.EnsureSourceReviewHold(hold, string(raw))
+	} else {
+		recorded, err = p.db.EnsureMergeReviewHold(hold)
+	}
 	if err != nil {
 		return err
 	}

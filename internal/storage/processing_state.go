@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"fmt"
 	"time"
 )
 
@@ -76,6 +77,20 @@ func (d *DB) GetProcessingCheckpoint(id string) (*ProcessingCheckpoint, error) {
 func (d *DB) PutProcessingCheckpoint(cp ProcessingCheckpoint) error {
 	_, err := d.db.Exec(`INSERT INTO processing_checkpoints(source_id,input_key,payload,retry_at) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET input_key=excluded.input_key,payload=excluded.payload,retry_at=excluded.retry_at`, cp.SourceID, cp.InputKey, cp.Payload, cp.RetryAt.UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+// ReplaceProcessingCheckpointIfUnchanged cannot overwrite a newer or deleted
+// candidate. The original delivery identity must remain the same.
+func (d *DB) ReplaceProcessingCheckpointIfUnchanged(old, next ProcessingCheckpoint) (bool, error) {
+	if old.SourceID != next.SourceID {
+		return false, fmt.Errorf("checkpoint source identity changed")
+	}
+	result, err := d.db.Exec(`UPDATE processing_checkpoints SET input_key=?,payload=?,retry_at=? WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?`, next.InputKey, next.Payload, next.RetryAt.UTC().Format(time.RFC3339Nano), old.SourceID, old.InputKey, old.Payload, old.RetryAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 func (d *DB) DeleteProcessingCheckpoint(id string) error {
 	_, err := d.db.Exec("DELETE FROM processing_checkpoints WHERE source_id=?", id)

@@ -208,8 +208,19 @@ func (p *Pipeline) mergeAssembledBriefIntoDraftWithNarrative(draftID, incomingYA
 	}
 	if p.autoPublish && p.publisher != nil {
 		held, err := p.holdMergedBriefForReview(draftID, item, merged)
-		if err != nil || held {
+		if err != nil {
+			var synthetic *syntheticPublicationHold
+			if errors.As(err, &synthetic) {
+				var keyErr error
+				synthetic.targetKey, keyErr = mergeTargetSnapshotKey(draft)
+				if keyErr != nil {
+					return keyErr
+				}
+			}
 			return err
+		}
+		if held {
+			return errMergeReviewRequired
 		}
 	}
 	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil); err != nil {
@@ -603,6 +614,9 @@ func (p *Pipeline) holdMergedBriefForReview(draftID string, item scraper.RawItem
 		return false, nil
 	}
 	reason := "merged brief requires editorial review: " + strings.Join(issues, "; ")
+	if strings.TrimSpace(item.SourceID) == "" {
+		return false, &syntheticPublicationHold{draftID: draftID, candidate: merged, reason: reason}
+	}
 	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, merged, reason); err != nil {
 		return false, err
 	}
@@ -612,3 +626,10 @@ func (p *Pipeline) holdMergedBriefForReview(draftID string, item scraper.RawItem
 	p.logger.Warn("merged brief held for editorial review", "draft_id", draftID, "source_id", item.SourceID, "issues", issues)
 	return true, nil
 }
+
+type syntheticPublicationHold struct {
+	draftID, candidate, reason, targetKey string
+}
+
+func (e *syntheticPublicationHold) Error() string { return e.reason }
+func (*syntheticPublicationHold) Unwrap() error   { return errMergeReviewRequired }

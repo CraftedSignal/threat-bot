@@ -46,3 +46,9 @@ func assemblySystemPrompt(item scraper.RawItem) string {
 		return briefSystemPrompt
 	}
 }
+
+// Added only to new NVD assembly requests. The base prompt remains the
+// checkpoint identity and the exact legacy assembly-cache lookup key.
+const nvdAssemblyPrivilegeGuidance = `
+
+NVD ATT&CK MAPPING: Authenticated execution or file inclusion using an attacker's existing permissions alone does not establish privilege escalation. Use the Privilege Escalation tactic only when the source describes gaining greater privileges; keep a supported mapping when it does.`

@@ -295,6 +295,18 @@ func (c *PrefetchClient) CachedJSON(ctx context.Context, prompt, system string, 
 	return ok && reader.CachedJSON(ctx, prompt, system, out)
 }
 
+// CachedStructured passes a cache-only assembly lookup through the wrapper.
+func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
+	reader, ok := c.live.(StructuredCacheReader)
+	if !ok {
+		if c.store == nil {
+			return false, nil
+		}
+		return false, fmt.Errorf("structured assembly cache reader unavailable")
+	}
+	return reader.CachedStructured(ctx, prompt, system, schema, out)
+}
+
 func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

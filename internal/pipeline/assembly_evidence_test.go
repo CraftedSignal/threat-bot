@@ -38,7 +38,7 @@ func (c *assemblyEvidenceLLM) GenerateStructured(_ context.Context, prompt, syst
 	switch out.(type) {
 	case *generatedBrief:
 		c.assemblies++
-		if system != compactAdvisorySystemPrompt+nvdAssemblyPrivilegeGuidance+nvdAssemblyVersionConflictGuidance {
+		if system != compactAdvisorySystemPrompt+nvdAssemblyPrivilegeGuidance+nvdAssemblyVersionConflictGuidance+nvdPackageScopeGuidance {
 			c.t.Error("lost compact advisory profile")
 		}
 		for _, fact := range []string{"2.3", "2.4", "PR:L", "CVE-2099-4001"} {

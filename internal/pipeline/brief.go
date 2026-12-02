@@ -729,6 +729,8 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 		system += nvdAssemblyPrivilegeGuidance
 		previousSystem := system
 		system += nvdAssemblyVersionConflictGuidance
+		previousVersionSystem := system
+		system += nvdPackageScopeGuidance
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
 			// Prefer the current response, then recover exact older requests.
 			// Both lookups are cache-only and retain all later quality checks.
@@ -736,6 +738,12 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 			cacheHit, err = reader.CachedStructured(ctx, prompt, system, briefResponseSchema, &generated)
 			if err != nil {
 				return "", fmt.Errorf("checking current assembly cache: %w", err)
+			}
+			if !cacheHit {
+				cacheHit, err = reader.CachedStructured(ctx, prompt, previousVersionSystem, briefResponseSchema, &generated)
+				if err != nil {
+					return "", fmt.Errorf("checking previous version-scope assembly cache: %w", err)
+				}
 			}
 			if !cacheHit {
 				cacheHit, err = reader.CachedStructured(ctx, prompt, previousSystem, briefResponseSchema, &generated)

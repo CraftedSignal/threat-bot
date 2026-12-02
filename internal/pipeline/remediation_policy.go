@@ -54,6 +54,7 @@ func releaseBoundRemediationGuidance(primary primaryRecordFacts) string {
 		return ""
 	}
 	var lines []string
+	branchScoped := false
 	for _, fact := range primary.Included {
 		if fact.Kind != "affected" || strings.TrimSpace(fact.CVEID) == "" {
 			continue
@@ -61,6 +62,12 @@ func releaseBoundRemediationGuidance(primary primaryRecordFacts) string {
 		var entry cnaAffectedEntry
 		if json.Unmarshal([]byte(fact.Text), &entry) != nil {
 			continue
+		}
+		if entry.hasUnaffectedVersions() {
+			if !endpointEntryUnambiguous(fact.CVEID, primary) {
+				continue
+			}
+			branchScoped = true
 		}
 		product := strings.TrimSpace(fact.Product)
 		if product == "" {
@@ -83,21 +90,73 @@ func releaseBoundRemediationGuidance(primary primaryRecordFacts) string {
 		return ""
 	}
 	slices.Sort(lines)
-	return "Release-bound remediation (machine-derived from the exclusive affected bounds above under RELEASE-BOUND REMEDIATION; upgrading to a listed fixed release or later is source-supported). Apply each line only to its CVE and product:\n" + strings.Join(lines, "\n") + "\n"
+	header := "Release-bound remediation (machine-derived from the exclusive affected bounds above under RELEASE-BOUND REMEDIATION; upgrading to a listed fixed release or later is source-supported). Apply each line only to its CVE and product:\n"
+	if branchScoped {
+		header = "Release-bound remediation (machine-derived from the exclusive affected bounds above under RELEASE-BOUND REMEDIATION). A listed release or later is supported only within the same release branch as its affected range; do not extend it to a different branch. Apply each line only to its CVE and product:\n"
+	}
+	return header + strings.Join(lines, "\n") + "\n"
 }
 
 // recordHasReleaseBoundFix reports whether any affected entry of a CVE record
 // derives a fixed release, so its coverage note must not call remediation
 // absent.
 func recordHasReleaseBoundFix(facts []cnaSourceFact) bool {
+	counts := affectedEntryCounts(facts)
 	for _, fact := range facts {
 		if fact.Kind != "affected" {
 			continue
 		}
 		var entry cnaAffectedEntry
-		if json.Unmarshal([]byte(fact.Text), &entry) == nil && len(entry.exclusiveReleaseBounds()) > 0 {
+		if json.Unmarshal([]byte(fact.Text), &entry) == nil && (!entry.hasUnaffectedVersions() || counts[fact.CVEID] == 1) && len(entry.exclusiveReleaseBounds()) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// Preserve existing coverage notes for already-renderable records even when
+// unrelated fields were truncated; new mixed endpoints require complete input.
+func recordHasLegacyReleaseBoundFix(facts []cnaSourceFact) bool {
+	for _, fact := range facts {
+		if fact.Kind != "affected" {
+			continue
+		}
+		var entry cnaAffectedEntry
+		if json.Unmarshal([]byte(fact.Text), &entry) == nil && !entry.hasUnaffectedVersions() && len(entry.exclusiveReleaseBounds()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (e cnaAffectedEntry) hasUnaffectedVersions() bool {
+	for _, v := range e.Versions {
+		if strings.EqualFold(strings.TrimSpace(v.Status), "unaffected") {
+			return true
+		}
+	}
+	return false
+}
+
+func affectedEntryCounts(facts []cnaSourceFact) map[string]int {
+	counts := make(map[string]int)
+	for _, fact := range facts {
+		if fact.Kind == "affected" {
+			counts[fact.CVEID]++
+		}
+	}
+	return counts
+}
+
+func hasIncompleteAffectedForCVE(facts []cnaSourceFact, cve string) bool {
+	for _, fact := range facts {
+		if fact.Kind == "affected" && fact.CVEID == cve {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointEntryUnambiguous(cve string, primary primaryRecordFacts) bool {
+	return cve != "" && !primary.Truncated && affectedEntryCounts(primary.Included)[cve] == 1 && !hasIncompleteAffectedForCVE(primary.Incomplete, cve)
 }

@@ -112,6 +112,11 @@ type cnaAffectedVersion struct {
 
 var exactProductVersion = regexp.MustCompile(`(?i)^` + productVersionToken + `$`)
 
+// Only plain numeric Python release branches are used to prove that multiple
+// affected intervals cannot include a neighboring branch's unaffected point.
+var numericPythonBranch = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+var numericPythonPatch = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
 // primaryRecordRanges returns the affected ranges the primary CVE records state
 // for each brief product. A record names a product only by its exact name,
 // optionally vendor-qualified, so "FortiAnalyzer" never takes the ranges of
@@ -162,7 +167,7 @@ func primaryRecordRanges(products []string, primary primaryRecordFacts) map[stri
 		if key == "" {
 			continue
 		}
-		ranges, ok := entry.ranges()
+		ranges, ok := primaryEntryRanges(entry, fact, primary)
 		if !parsed || !ok {
 			blocked[key] = true
 			continue
@@ -213,7 +218,7 @@ func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) [
 		if err := json.Unmarshal([]byte(fact.Text), &entry); err != nil {
 			continue
 		}
-		if _, ok := entry.ranges(); ok {
+		if _, ok := primaryEntryRanges(entry, fact, primary); ok {
 			continue
 		}
 		product := strings.TrimSpace(fact.Product)
@@ -388,7 +393,7 @@ func recordProducts(primary primaryRecordFacts) []*recordProduct {
 		if !slices.Contains(rp.cves, id) {
 			rp.cves = append(rp.cves, id)
 		}
-		ranges, ok := entry.ranges()
+		ranges, ok := primaryEntryRanges(entry, fact, primary)
 		switch {
 		case id == "" || incomplete[id] || withheld[key] || !parsed || !ok:
 			rp.unsafe = true
@@ -546,7 +551,7 @@ func setRecordProductOverflowGap(doc map[string]any, overflow []*recordProduct) 
 
 // ranges renders the entry's affected versions literally. It refuses entries
 // whose affected set needs interpretation: versions affected by default,
-// unaffected or unknown entries, status changes inside a range, commit ranges,
+// ambiguous unaffected or unknown entries, status changes inside a range, commit ranges,
 // and bounds that are not plain version tokens, such as wildcards or URLs.
 func (e cnaAffectedEntry) ranges() ([]string, bool) {
 	switch strings.ToLower(strings.TrimSpace(e.DefaultStatus)) {
@@ -557,8 +562,22 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 	if len(e.Versions) == 0 {
 		return nil, false
 	}
-	var out []string
+	var affected, unaffected []cnaAffectedVersion
 	for _, version := range e.Versions {
+		switch strings.ToLower(strings.TrimSpace(version.Status)) {
+		case "affected":
+			affected = append(affected, version)
+		case "unaffected":
+			unaffected = append(unaffected, version)
+		default:
+			return nil, false
+		}
+	}
+	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected)) {
+		return nil, false
+	}
+	var out []string
+	for _, version := range affected {
 		r, ok := version.render()
 		if !ok {
 			return nil, false
@@ -568,6 +587,54 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 		}
 	}
 	return out, true
+}
+
+// Mixed affected/unaffected endpoint entries are only newly renderable when
+// the whole CVE's affected record is available and consists of that entry.
+// Keep every range consumer on the same conservative whole-record decision.
+func primaryEntryRanges(entry cnaAffectedEntry, fact cnaSourceFact, primary primaryRecordFacts) ([]string, bool) {
+	if entry.hasUnaffectedVersions() && !endpointEntryUnambiguous(fact.CVEID, primary) {
+		return nil, false
+	}
+	return entry.ranges()
+}
+
+// A singleton unaffected release exactly at an exclusive upper bound is
+// redundant: that point was already excluded from the affected interval. For
+// accept only distinct numeric Python release branches and positive numeric
+// patch bounds so no endpoint lies inside another affected interval.
+func unaffectedAreExclusivePythonEndpoints(affected, unaffected []cnaAffectedVersion) bool {
+	branches := make(map[string]bool, len(affected))
+	for _, version := range affected {
+		branch := strings.TrimSpace(version.Version)
+		bound := strings.TrimSpace(version.LessThan)
+		patch, ok := strings.CutPrefix(bound, branch+".")
+		if !strings.EqualFold(strings.TrimSpace(version.VersionType), "python") ||
+			!numericPythonBranch.MatchString(branch) || !ok || !numericPythonPatch.MatchString(patch) || patch == "0" || branches[branch] {
+			return false
+		}
+		branches[branch] = true
+	}
+	for _, fixed := range unaffected {
+		point := strings.TrimSpace(fixed.Version)
+		changes := strings.TrimSpace(string(fixed.Changes))
+		if !strings.EqualFold(strings.TrimSpace(fixed.VersionType), "python") || !exactProductVersion.MatchString(point) ||
+			strings.TrimSpace(fixed.LessThan) != "" || strings.TrimSpace(fixed.LessThanOrEqual) != "" ||
+			(changes != "" && changes != "null" && changes != "[]") {
+			return false
+		}
+		matched := false
+		for _, version := range affected {
+			if _, ok := version.render(); ok && strings.EqualFold(strings.TrimSpace(version.VersionType), "python") && strings.TrimSpace(version.LessThan) == point {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 func (v cnaAffectedVersion) render() (string, bool) {

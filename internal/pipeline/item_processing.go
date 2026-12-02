@@ -159,7 +159,7 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 			}
 			if p.processingKey(item) == state.EvidenceKey && targetMatches {
 				if state.GroundingFailure != nil {
-					if state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold {
+					if state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold || state.GroundingFailure.Kind == cnaEndpointRecheckBudgetHold {
 						return durableGroundingHoldError{err: fmt.Errorf("%s", state.GroundingFailure.Detail)}
 					}
 					if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {

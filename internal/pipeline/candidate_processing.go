@@ -13,7 +13,7 @@ import (
 )
 
 func (p *Pipeline) processCandidate(ctx context.Context, key string, state processingCandidate) (resultErr error) {
-	if state.GroundingFailure != nil && state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold {
+	if state.GroundingFailure != nil && (state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold || state.GroundingFailure.Kind == cnaEndpointRecheckBudgetHold) {
 		return durableGroundingHoldError{err: fmt.Errorf("%s", state.GroundingFailure.Detail)}
 	}
 	if p.groundingFailureHeld(state) {
@@ -33,15 +33,47 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		state.GroundingIssueHistory = nil
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
+	if hasStaleCNAFinding(state) || state.CNAEndpointRecheckPending {
+		if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if saveErr := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); saveErr != nil {
+				return fmt.Errorf("saving CNA evidence retry: %w", saveErr)
+			}
+			return durableGroundingHoldError{err: fmt.Errorf("refreshing CNA evidence for retained finding: %w", err)}
+		}
+		primary := p.groundingPrimaryFacts(state.Item, state.BriefYAML)
+		if !matchesRetainedCNAEvidence(primary) {
+			if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
+				return fmt.Errorf("saving changed CNA evidence hold: %w", err)
+			}
+			return durableGroundingHoldError{err: fmt.Errorf("retained CNA evidence changed; grounding recheck deferred")}
+		}
+		if removeStaleCNAFinding(&state, primary) {
+			state.CNAEndpointRecheckPending = true
+			if err := p.saveCandidate(key, state, time.Time{}); err != nil {
+				return fmt.Errorf("saving CNA recheck migration: %w", err)
+			}
+		}
+	}
 	staleSploitusPoC := state.SploitusPoCRecheckPending
 	if removeStaleSploitusPoCOmission(&state) {
 		state.SploitusPoCRecheckPending = true
 		staleSploitusPoC = true
 	}
-	if staleSploitusPoC {
-		p.logger.Info("rechecking stale Sploitus PoC completeness finding", "source_id", state.Item.SourceID)
+	staleCNA := state.CNAEndpointRecheckPending
+	staleRecheck := staleSploitusPoC || staleCNA
+	holdStaleRecheck := func() error {
+		if staleCNA {
+			return p.holdCNAEndpointRecheckBudget(key, &state)
+		}
+		return p.holdSploitusPoCRecheckBudget(key, &state)
+	}
+	if staleRecheck {
+		p.logger.Info("rechecking a finding after scoped evidence correction", "source_id", state.Item.SourceID)
 		if len(state.Issues) == 0 && state.GroundingAttemptCount >= p.maxGroundingAttempts {
-			return p.holdSploitusPoCRecheckBudget(key, &state)
+			return holdStaleRecheck()
 		}
 	}
 	if state.GroundingRecheckFailed && len(state.Issues) > 0 {
@@ -155,12 +187,12 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return err
 	}
 	var attempts int
-	if staleSploitusPoC && len(state.Issues) == 0 {
+	if staleRecheck && len(state.Issues) == 0 {
 		var reserved bool
 		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
 		if err == nil && !reserved {
 			state.GroundingAttemptCount = attempts
-			return p.holdSploitusPoCRecheckBudget(key, &state)
+			return holdStaleRecheck()
 		}
 	} else {
 		attempts, err = p.db.RecordGroundingAttempt(item.SourceID)
@@ -169,9 +201,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return fmt.Errorf("reserving grounding attempt: %w", err)
 	}
 	if attempts > p.maxGroundingAttempts {
-		if staleSploitusPoC && len(state.Issues) == 0 {
+		if staleRecheck && len(state.Issues) == 0 {
 			state.GroundingAttemptCount = attempts
-			return p.holdSploitusPoCRecheckBudget(key, &state)
+			return holdStaleRecheck()
 		}
 		return p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: p.maxGroundingAttempts, Issues: []string{"grounding retry budget exhausted"}})
 	}
@@ -193,8 +225,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		_ = p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "unavailable")
 		if attempts >= p.maxGroundingAttempts {
-			if staleSploitusPoC {
-				resultErr = p.holdSploitusPoCRecheckBudget(key, &state)
+			if staleRecheck {
+				resultErr = holdStaleRecheck()
 				return
 			}
 			resultErr = p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: []string{"grounding unavailable within retry budget: " + resultErr.Error()}})
@@ -312,6 +344,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	state.GroundingAttemptCount = 0
 	state.GroundingRecheckFailed = false
 	state.SploitusPoCRecheckPending = false
+	state.CNAEndpointRecheckPending = false
 	state.BriefYAML = cleanedYAML
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err

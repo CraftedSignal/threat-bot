@@ -487,11 +487,33 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if item.Discovery != nil {
 		claimKey = ClaimKey(extraction)
 	}
+	// Index only product identity that survived grounding. Extraction remains
+	// the authority for CVE context and claim keys, and source URL alias rows
+	// remain unchanged.
+	var groundedIdentity map[string]any
+	if err := yaml.Unmarshal([]byte(cleanedYAML), &groundedIdentity); err != nil {
+		return fmt.Errorf("reading grounded product identity: %w", err)
+	}
+	vendors := yamlStringList(groundedIdentity["affected_vendors"])
+	products := yamlStringList(groundedIdentity["affected_products"])
+	productFP := ProductFingerprint(vendors, products)
+	var fingerprint string
+	if extraction != nil {
+		fingerprint = Fingerprint(vendors, products, effectiveVulnClass(item.Title, extraction))
+	}
+	indexEntries := contentIndexEntries(draft.ID, item, preCVEs, extraction, cleanedYAML)
+	for i := range indexEntries {
+		// URL alias rows have no title hash or product identity.
+		if indexEntries[i].TitleHash != "" {
+			indexEntries[i].ProductFingerprintHash = productFP
+			indexEntries[i].FingerprintHash = fingerprint
+		}
+	}
 	if err := p.db.CompleteDraftProcessing(storage.DraftProcessingResult{
 		Draft: draft, SourceID: item.SourceID, SourceTitle: item.Title,
 		ExpectedInputKey: key,
 		Revision:         item.ContentRevision(), EvidenceKey: item.EvidenceRevision(),
-		ContentIndex: contentIndexEntries(draft.ID, item, preCVEs, extraction, cleanedYAML),
+		ContentIndex: indexEntries,
 		Publish:      publish, ClaimKey: claimKey,
 	}); err != nil {
 		return fmt.Errorf("saving draft and completing processing: %w", err)

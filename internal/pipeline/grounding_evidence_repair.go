@@ -70,7 +70,7 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 	}
 	subjects := materialOmissionSubjects(brief)
 	if len(subjects) == 0 {
-		return &omissionEvidenceContractError{Detail: "material omission has no eligible brief target"}
+		return &omissionEvidenceContractError{Reason: "no_eligible_target", Detail: "material omission has no eligible brief target"}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -109,7 +109,7 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 		return err
 	}
 	if len(corrected.Evidence) != len(rejected) {
-		return &omissionEvidenceContractError{Detail: fmt.Sprintf("evidence correction returned %d entries for %d rejected omissions", len(corrected.Evidence), len(rejected))}
+		return &omissionEvidenceContractError{Reason: "correction_count_mismatch", Detail: fmt.Sprintf("evidence correction returned %d entries for %d rejected omissions", len(corrected.Evidence), len(rejected))}
 	}
 	for i, evidence := range corrected.Evidence {
 		issue := rejected[i].groundingIssue
@@ -117,16 +117,16 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 		if evidence.Binding != "" {
 			if evidence.Binding == omissionQuoteBinding {
 				if !containsString(subjects, evidence.Subject) || (targetWasEligible && evidence.Subject != originalTarget) {
-					return &omissionEvidenceContractError{Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
+					return &omissionEvidenceContractError{Reason: "target_changed", Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
 				}
 				issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, ""
 			} else {
 				var pair []string
 				if err := json.Unmarshal([]byte(evidence.Binding), &pair); err != nil || len(pair) != 2 || !containsString(subjects, pair[0]) || (targetWasEligible && pair[0] != originalTarget) {
-					return &omissionEvidenceContractError{Detail: fmt.Sprintf("material omission %d has an invalid target/reference selection", i+1)}
+					return &omissionEvidenceContractError{Reason: "invalid_binding", Detail: fmt.Sprintf("material omission %d has an invalid target/reference selection", i+1)}
 				}
 				if !containsString(omissionEvidenceBindings([]string{issue.Subject}, subjects, refs), evidence.Binding) {
-					return &omissionEvidenceContractError{Detail: fmt.Sprintf("material omission %d selected a reference outside its target", i+1)}
+					return &omissionEvidenceContractError{Reason: "reference_outside_target", Detail: fmt.Sprintf("material omission %d selected a reference outside its target", i+1)}
 				}
 				issue.Subject, issue.SourceEvidenceID, issue.SourceQuote = pair[0], pair[1], ""
 			}
@@ -136,13 +136,13 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 			// schema also offers an atomic target/reference binding.
 			correctedTarget, correctedTargetEligible := canonicalOmissionSubject(evidence.Subject, subjects)
 			if !correctedTargetEligible || (targetWasEligible && correctedTarget != originalTarget) {
-				return &omissionEvidenceContractError{Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
+				return &omissionEvidenceContractError{Reason: "target_changed", Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
 			}
 			issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, evidence.SourceEvidenceID
 		}
 		resolved, err := resolveMaterialOmission(issue, source, brief, refs)
 		if err != nil {
-			return &omissionEvidenceContractError{Detail: fmt.Sprintf("material omission %d remains invalid after evidence correction: %v", i+1, err)}
+			return &omissionEvidenceContractError{Reason: "invalid_corrected_evidence", Detail: fmt.Sprintf("material omission %d remains invalid after evidence correction: %v", i+1, err)}
 		}
 		issue = resolved
 		report.Issues[indices[i]] = issue

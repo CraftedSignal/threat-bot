@@ -200,11 +200,21 @@ func resolveMaterialOmission(issue groundingIssue, source, brief string, refs []
 // a factual verdict. Its digest covers the entire request and evidence,
 // including source past the checker truncation boundary. The candidate adds
 // configured model and policy identity before persisting the hold.
-type omissionEvidenceContractError struct{ Digest, Detail string }
+type omissionEvidenceContractError struct{ Digest, Detail, Reason string }
 
 func (e *omissionEvidenceContractError) Error() string         { return e.Detail }
 func (e *omissionEvidenceContractError) FailureKind() string   { return "omission_evidence_contract" }
 func (e *omissionEvidenceContractError) RequestDigest() string { return e.Digest }
+
+// ReasonCode returns only fixed labels, never provider or source content.
+func (e *omissionEvidenceContractError) ReasonCode() string {
+	switch e.Reason {
+	case "no_eligible_target", "correction_count_mismatch", "target_changed", "invalid_binding", "reference_outside_target", "invalid_corrected_evidence":
+		return e.Reason
+	default:
+		return "unknown"
+	}
+}
 
 func groundingRequestDigest(title, content, brief, prompt, system string, schema *llm.Schema) string {
 	data, _ := json.Marshal([]any{title, content, brief, prompt, system, schema, materialOmissionEvidenceSystem, llm.MustSchemaOf[materialOmissionEvidenceReport](), processingPolicyVersion})

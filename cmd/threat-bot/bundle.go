@@ -141,7 +141,7 @@ func (r *bundleRetirementList) Set(value string) error {
 
 type bundleRetirementPublisher interface {
 	PublishedBriefExists(id string) (bool, error)
-	RetireBrief(id, slug string) error
+	RetireExactBriefInFavourOf(id, slug, canonicalID string) error
 	Flush() error
 }
 
@@ -152,7 +152,7 @@ func runBundleRetireBriefs(pub bundleRetirementPublisher, args []string, out io.
 	var retirements bundleRetirementList
 	var apply bool
 	fs.StringVar(&survivorID, "survivor-id", "", "published canonical brief ID that must survive")
-	fs.Var(&retirements, "retire", "published duplicate in ID=SLUG form (repeatable)")
+	fs.Var(&retirements, "retire", "exact published duplicate in ID=SLUG form (repeatable)")
 	fs.BoolVar(&apply, "apply", false, "apply the retirement; otherwise preview only")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -175,7 +175,7 @@ func runBundleRetireBriefs(pub bundleRetirementPublisher, args []string, out io.
 		seen[retirement.ID] = struct{}{}
 	}
 	if !apply {
-		if _, err := fmt.Fprintf(out, "Retirement preview: keep %s and retire %d duplicate(s). Re-run with --apply to publish.\n", survivorID, len(retirements)); err != nil {
+		if _, err := fmt.Fprintf(out, "Retirement preview: keep %s and retire %d duplicate(s). Exact content and history are checked on --apply.\n", survivorID, len(retirements)); err != nil {
 			return err
 		}
 		return nil
@@ -191,7 +191,7 @@ func runBundleRetireBriefs(pub bundleRetirementPublisher, args []string, out io.
 		return fmt.Errorf("survivor %q is not published", survivorID)
 	}
 	for _, retirement := range retirements {
-		if err := pub.RetireBrief(retirement.ID, retirement.Slug); err != nil {
+		if err := pub.RetireExactBriefInFavourOf(retirement.ID, retirement.Slug, survivorID); err != nil {
 			return fmt.Errorf("queuing retirement %q: %w", retirement.ID, err)
 		}
 	}

@@ -67,6 +67,7 @@ type Publisher struct {
 	pending            []BundleBrief     // briefs buffered since last Flush
 	pendingDigests     []BundleDigest    // digests buffered since last Flush
 	pendingRetirements map[string]string // canonical brief ID -> public slug to remove
+	exactRetirements   map[string]bool   // retirements requiring full-content equivalence
 	UseSegmented       bool              // when true, Flush uses FlushSegmented instead
 	retiredInFavourOf  map[string]string // retired brief ID -> canonical brief ID it is retired in favour of
 	rejectedIDs        []string          // brief IDs the latest segmented flush rejected

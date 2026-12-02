@@ -87,12 +87,36 @@ func (p *Publisher) RetireBriefInFavourOf(id, slug, canonicalID string) error {
 // in the outbox so a restart between publishing the canonical brief and
 // flushing the retirement cannot leave the duplicate public.
 func (p *Publisher) RetireBriefForDrafts(id, slug, canonicalID, draftID, canonicalDraftID string) error {
+	return p.queueRetirement(id, slug, canonicalID, draftID, canonicalDraftID, false)
+}
+
+// RetireExactBriefInFavourOf compares full records apart from identity and
+// revision numbers, and refuses to discard unique retired revision history.
+// It is limited to standalone publishers so exactness cannot be downgraded by
+// another process replacing an outbox row.
+func (p *Publisher) RetireExactBriefInFavourOf(id, slug, canonicalID string) error {
+	if p.outbox != nil {
+		return fmt.Errorf("exact retirement requires a standalone publisher without an outbox")
+	}
+	if strings.TrimSpace(canonicalID) == "" {
+		return fmt.Errorf("exact retirement requires a canonical brief")
+	}
+	return p.queueRetirement(id, slug, canonicalID, "", "", true)
+}
+
+func (p *Publisher) queueRetirement(id, slug, canonicalID, draftID, canonicalDraftID string, exact bool) error {
 	id = strings.TrimSpace(id)
 	slug = strings.TrimSpace(slug)
 	if id == "" || slug == "" {
 		return fmt.Errorf("retiring a brief requires both canonical ID and slug")
 	}
 	canonicalID = strings.TrimSpace(canonicalID)
+	if _, queued := p.pendingRetirements[id]; queued && (exact || p.exactRetirements[id]) {
+		return fmt.Errorf("exact retirement for %q cannot replace or be replaced by another retirement", id)
+	}
+	if canonicalID != "" && canonicalID == id {
+		return fmt.Errorf("a brief cannot be retired in favour of itself")
+	}
 	payload, err := json.Marshal(retirementOutboxPayload{
 		BriefID: id, Slug: slug, CanonicalID: canonicalID,
 		CanonicalDraftID: strings.TrimSpace(canonicalDraftID), DraftID: strings.TrimSpace(draftID),
@@ -107,6 +131,10 @@ func (p *Publisher) RetireBriefForDrafts(id, slug, canonicalID, draftID, canonic
 		p.pendingRetirements = make(map[string]string)
 	}
 	p.pendingRetirements[id] = slug
+	if p.exactRetirements == nil {
+		p.exactRetirements = make(map[string]bool)
+	}
+	p.exactRetirements[id] = exact
 	if canonicalID != "" {
 		if p.retiredInFavourOf == nil {
 			p.retiredInFavourOf = make(map[string]string)
@@ -139,6 +167,7 @@ func (p *Publisher) dropRetirement(id string) {
 	delete(p.pendingRetirements, id)
 	delete(p.retiredInFavourOf, id)
 	delete(p.restoredRetirements, id)
+	delete(p.exactRetirements, id)
 	p.dropOutboxRow(retirementOutboxID(id))
 }
 

@@ -843,6 +843,14 @@ func (p *Publisher) publishBriefMarkdown(b BundleBrief) error {
 		return err
 	}
 	path := publicMarkdownPath(b)
+	redirectPath := "site/static/briefs/" + normalizedSlug(firstNonEmpty(b.Slug, b.ID)) + "/index.html"
+	redirectSHA, redirectErr := p.getFileSHA(redirectPath)
+	if redirectErr != nil {
+		return fmt.Errorf("checking reserved public URL: %w", redirectErr)
+	}
+	if redirectSHA != "" {
+		return fmt.Errorf("public brief URL is reserved by an existing redirect")
+	}
 	msg := fmt.Sprintf("chore(public): update %s", firstNonEmpty(b.Slug, b.ID))
 
 	var lastErr error

@@ -241,6 +241,13 @@ func renderCollisionPages(feedDir string, briefs []publisher.BundleBrief) (map[s
 		if !publish {
 			continue
 		}
+		slug := strings.TrimSuffix(filepath.Base(relPath), ".md")
+		reserved := filepath.Join(feedDir, "site", "static", "briefs", slug, "index.html")
+		if _, err := os.Lstat(reserved); err == nil {
+			return nil, fmt.Errorf("public URL for %s is reserved by %s", brief.ID, reserved)
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("check reserved public URL for %s: %w", brief.ID, err)
+		}
 		if owner, exists := owners[relPath]; exists && owner != brief.ID {
 			return nil, fmt.Errorf("repaired public path %s belongs to both %s and %s", relPath, owner, brief.ID)
 		}

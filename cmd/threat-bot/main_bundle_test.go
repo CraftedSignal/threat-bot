@@ -11,6 +11,7 @@ type fakeBundleRetirementPublisher struct {
 	published       bool
 	publishedChecks []string
 	retirements     []bundleRetirement
+	canonicalIDs    []string
 	flushes         int
 }
 
@@ -22,6 +23,11 @@ func (f *fakeBundleRetirementPublisher) PublishedBriefExists(id string) (bool, e
 func (f *fakeBundleRetirementPublisher) RetireBrief(id, slug string) error {
 	f.retirements = append(f.retirements, bundleRetirement{ID: id, Slug: slug})
 	return nil
+}
+
+func (f *fakeBundleRetirementPublisher) RetireExactBriefInFavourOf(id, slug, canonical string) error {
+	f.canonicalIDs = append(f.canonicalIDs, canonical)
+	return f.RetireBrief(id, slug)
 }
 
 func (f *fakeBundleRetirementPublisher) Flush() error {
@@ -87,6 +93,9 @@ func TestRunBundleRetireBriefsAppliesOnlyWhenSurvivorExists(t *testing.T) {
 	}
 	if !reflect.DeepEqual(pub.retirements, wantRetirements) {
 		t.Fatalf("retirements = %#v, want %#v", pub.retirements, wantRetirements)
+	}
+	if !reflect.DeepEqual(pub.canonicalIDs, []string{"brief-canonical", "brief-canonical"}) {
+		t.Fatalf("retirements were not bound to the survivor: %v", pub.canonicalIDs)
 	}
 	if pub.flushes != 1 {
 		t.Fatalf("flushes = %d, want 1", pub.flushes)

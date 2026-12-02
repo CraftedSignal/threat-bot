@@ -42,11 +42,14 @@ type processingCandidate struct {
 	ReviewHold             bool
 	MergeDraftID           string
 	MergeTargetKey         string
-	MergeAttempts          int
-	GroundingFailure       *processingGroundingFailure
-	ClaimAssessment        *processingClaimAssessment
-	RefreshRetries         map[string]time.Time
-	RefreshRetryAttempts   map[string]int
+	// Bump the digest contract whenever merge grounding transport or validation changes.
+	MergeRejectedDigest     string            `yaml:",omitempty"`
+	MergeOriginalExtraction *ExtractionResult `yaml:",omitempty"`
+	MergeAttempts           int
+	GroundingFailure        *processingGroundingFailure
+	ClaimAssessment         *processingClaimAssessment
+	RefreshRetries          map[string]time.Time
+	RefreshRetryAttempts    map[string]int
 	// PinnedInput is the evidence revision of the source input for which Item
 	// holds a complete refresh. That evidence is reused until the source input
 	// itself changes. Empty means incomplete or written before pinning existed.

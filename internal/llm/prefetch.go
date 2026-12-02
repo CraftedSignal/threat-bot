@@ -289,6 +289,12 @@ func (c *PrefetchClient) Cached(req Request, out any) bool {
 	return true
 }
 
+// CachedJSON delegates to the durable cache without scheduling paid work.
+func (c *PrefetchClient) CachedJSON(ctx context.Context, prompt, system string, out any) bool {
+	reader, ok := c.live.(JSONCacheReader)
+	return ok && reader.CachedJSON(ctx, prompt, system, out)
+}
+
 func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

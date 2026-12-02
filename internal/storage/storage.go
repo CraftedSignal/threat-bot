@@ -320,6 +320,19 @@ func (d *DB) PipelineQuarantineReason(sourceID string) (string, bool, error) {
 	return reason, true, nil
 }
 
+// PipelineQuarantineEvidence reads the visible payload and reason together.
+func (d *DB) PipelineQuarantineEvidence(sourceID string) (string, string, bool, error) {
+	var payload, reason string
+	err := d.db.QueryRow(`SELECT raw_output,error_message FROM pipeline_quarantine WHERE source_id = ?`, sourceID).Scan(&payload, &reason)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("reading pipeline quarantine: %w", err)
+	}
+	return payload, reason, true, nil
+}
+
 // RecordDraftUpdate atomically updates a draft's brief YAML, bumps the
 // lastmod timestamp, increments the update counter, and appends an
 // event to the update log (capped at 5 entries — the publisher only

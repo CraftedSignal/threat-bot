@@ -2,6 +2,7 @@ package publisher
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,6 +30,7 @@ func TestExactRetirementChecksWholeRecordInsidePublication(t *testing.T) {
 			}
 			repo.putSegment(t, key, canonical, dup)
 			repo.files[publicMarkdownPath(canonical)] = []byte("---\nbrief_id: " + canonical.ID + "\n---\n")
+			repo.files[publicMarkdownPath(dup)] = []byte("---\nbrief_id: " + dup.ID + "\n---\n")
 			repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 2}}})
 			repo.putJSON(t, changelogPath, NewChangelog())
 			if scenario == "pending-update" {
@@ -148,6 +150,7 @@ func TestExactRetirementRechecksConcurrentSegmentChange(t *testing.T) {
 	b.Slug = key + "-b"
 	repo.putSegment(t, key, a, b)
 	repo.files[publicMarkdownPath(a)] = []byte("---\nbrief_id: " + a.ID + "\n---\n")
+	repo.files[publicMarkdownPath(b)] = []byte("---\nbrief_id: " + b.ID + "\n---\n")
 	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 2}}})
 	repo.putJSON(t, changelogPath, NewChangelog())
 	b.IOCs = []BundleIOC{{Type: "domain", Value: "new-evidence.invalid"}}
@@ -199,6 +202,7 @@ func TestExactRetirementKeepsDistinctCVEsInSTIX(t *testing.T) {
 	other := BundleBrief{ID: "brief-other", EventID: "other", Slug: key + "-other", Title: "Distinct issue", PublishedAt: now.Format(time.RFC3339), CVEs: []BundleCVE{{ID: "CVE-2026-2222"}}, IOCs: []BundleIOC{{Type: "domain", Value: "two.example"}}}
 	repo.putSegment(t, key, a, dup, other)
 	repo.files[publicMarkdownPath(a)] = []byte("---\nbrief_id: " + a.ID + "\n---\n")
+	repo.files[publicMarkdownPath(dup)] = []byte("---\nbrief_id: " + dup.ID + "\n---\n")
 	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 3}}})
 	repo.putJSON(t, changelogPath, NewChangelog())
 	if err := p.RetireExactBriefInFavourOf(dup.ID, dup.Slug, a.ID); err != nil {
@@ -251,5 +255,52 @@ func TestExactRetirementKeepsDistinctCVEsInSTIX(t *testing.T) {
 		if !refs[stixID("report", a.ID)] || !refs[stixID("report", other.ID)] {
 			t.Fatalf("%s missing surviving report relationships", path)
 		}
+	}
+}
+
+func TestExactRetirementRejectsPublicPageDrift(t *testing.T) {
+	for _, scenario := range []string{"body", "frontmatter", "history", "wrong identity", "wrong slug", "missing page", "concurrent body"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo, p := newFakeFeedRepo(t)
+			p.UseSegmented = true
+			now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+			key := SegmentKey(now)
+			a := BundleBrief{ID: "brief-a", EventID: "a", Slug: key + "-a", Title: "A", PublishedAt: now.Format(time.RFC3339)}
+			dup := a
+			dup.ID = "brief-dup"
+			dup.EventID = "dup"
+			dup.Slug = key + "-dup"
+			repo.putSegment(t, key, a, dup)
+			repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 2}}})
+			repo.putJSON(t, changelogPath, NewChangelog())
+			page := func(id, slug string) string {
+				return "---\nbrief_id: " + id + "\nslug: " + slug + "\ntitle: Shared\n---\nShared public text.\n"
+			}
+			repo.files[publicMarkdownPath(a)] = []byte(page(a.ID, a.Slug))
+			retiredPage := page(dup.ID, dup.Slug)
+			switch scenario {
+			case "body":
+				retiredPage += "Unique public fact.\n"
+			case "frontmatter":
+				retiredPage = strings.Replace(retiredPage, "title: Shared", "title: Shared\ntags: [unique]", 1)
+			case "history":
+				retiredPage = strings.Replace(retiredPage, "title: Shared", "revision_history:\n  - summary: unique public source\ntitle: Shared", 1)
+			case "wrong identity":
+				retiredPage = page("different", dup.Slug)
+			case "wrong slug":
+				retiredPage = page(dup.ID, "different-public-path")
+			case "concurrent body":
+				repo.racePut[publicMarkdownPath(dup)] = []byte(retiredPage + "Unique concurrent fact.\n")
+			}
+			if scenario != "missing page" {
+				repo.files[publicMarkdownPath(dup)] = []byte(retiredPage)
+			}
+			if err := p.RetireExactBriefInFavourOf(dup.ID, dup.Slug, a.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Flush(); err == nil || repo.refUpdates != 0 || len(repo.segment(t, key).Briefs) != 2 {
+				t.Fatalf("public data could be lost: %v", err)
+			}
+		})
 	}
 }

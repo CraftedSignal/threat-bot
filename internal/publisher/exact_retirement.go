@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 type exactRetirementInvalid struct{ reason string }
@@ -110,6 +113,63 @@ func missingJSONField(before, after any) bool {
 	return false
 }
 
+func exactPublicPage(raw []byte, id, slug string) (map[string]any, []byte, error) {
+	if !bytes.HasPrefix(raw, []byte("---\n")) {
+		return nil, nil, invalidExact("public page %q has no frontmatter", id)
+	}
+	header, body, found := bytes.Cut(raw[4:], []byte("\n---\n"))
+	if !found {
+		return nil, nil, invalidExact("public page %q has unterminated frontmatter", id)
+	}
+	var fields map[string]any
+	if err := yaml.Unmarshal(header, &fields); err != nil {
+		return nil, nil, invalidExact("public page %q has invalid frontmatter", id)
+	}
+	if fields["brief_id"] != id {
+		return nil, nil, invalidExact("public page identity does not match %q", id)
+	}
+	if value, exists := fields["slug"]; exists && value != nil {
+		pageSlug, ok := value.(string)
+		if !ok || (strings.TrimSpace(pageSlug) != "" && normalizedSlug(pageSlug) != normalizedSlug(slug)) {
+			return nil, nil, invalidExact("public page slug does not match %q", id)
+		}
+	}
+	return fields, body, nil
+}
+
+func (p *Publisher) checkExactPublicPages(id, canonical string, duplicate, survivor canonicalBriefLocation) error {
+	aRaw, _, err := p.fetchJSONFile(publicMarkdownPath(BundleBrief{ID: id, Slug: duplicate.slug}))
+	if err != nil {
+		return err
+	}
+	bRaw, _, err := p.fetchJSONFile(publicMarkdownPath(BundleBrief{ID: canonical, Slug: survivor.slug}))
+	if err != nil {
+		return err
+	}
+	a, aBody, err := exactPublicPage(aRaw, id, duplicate.slug)
+	if err != nil {
+		return err
+	}
+	b, bBody, err := exactPublicPage(bRaw, canonical, survivor.slug)
+	if err != nil {
+		return err
+	}
+	if history, ok := a["revision_history"]; ok && history != nil {
+		items, isList := history.([]any)
+		if (!isList || len(items) > 0) && !reflect.DeepEqual(history, b["revision_history"]) {
+			return invalidExact("retirement would discard public revision history for %q", id)
+		}
+	}
+	for _, key := range []string{"brief_id", "event_id", "id", "slug", "revision", "revision_history"} {
+		delete(a, key)
+		delete(b, key)
+	}
+	if !reflect.DeepEqual(a, b) || !bytes.Equal(aBody, bBody) {
+		return invalidExact("public pages %q and %q differ", id, canonical)
+	}
+	return nil
+}
+
 func (p *Publisher) checkExactRetirement(id, canonical string, identity *canonicalBriefIdentity, pending map[string]bool) error {
 	if pending[id] || pending[canonical] {
 		return invalidExact("exact retirement cannot share a release with a pending change to either brief")
@@ -151,5 +211,5 @@ func (p *Publisher) checkExactRetirement(id, canonical string, identity *canonic
 	if !reflect.DeepEqual(a, b) {
 		return invalidExact("exact retirement records %q and %q differ", id, canonical)
 	}
-	return nil
+	return p.checkExactPublicPages(id, canonical, duplicate, survivor)
 }

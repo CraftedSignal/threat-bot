@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -16,6 +17,20 @@ import (
 )
 
 const discoveryClaimStage = "discovery_claim_assessment_v1"
+
+func safeDiscoveryDiagnosticSourceID(id string) string {
+	const prefix = "public-web-social-search:"
+	status, ok := strings.CutPrefix(id, prefix)
+	if !ok || len(status) == 0 || len(status) > 32 {
+		return "other"
+	}
+	for i := 0; i < len(status); i++ {
+		if status[i] < '0' || status[i] > '9' {
+			return "other"
+		}
+	}
+	return id
+}
 
 type processingClaimAssessment struct {
 	RequestDigest string
@@ -94,11 +109,13 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 	if err != nil {
 		return fmt.Errorf("claim source refresh unavailable; retaining assessment: %w", err)
 	}
+	freshObservation := refreshed
 	sameEvidence := state.EvidenceKey == p.processingKey(refreshed)
 	// A rotating search query is provenance, not a change to the post. Keep
 	// the original assessment and its request identity only when every other
 	// part of the saved and freshly fetched evidence is identical.
-	queryOnlyChange := !sameEvidence && sameDiscoveryEvidenceExceptSearch(state.Item, refreshed)
+	queryOnlyCandidate := !sameEvidence && sameDiscoveryEvidenceExceptSearch(state.Item, refreshed)
+	queryOnlyChange := queryOnlyCandidate
 	if queryOnlyChange {
 		refreshed = restoreDiscoverySearch(refreshed, state.Item)
 		// The checkpoint must also attest to the saved evidence; do not reuse
@@ -106,6 +123,20 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		queryOnlyChange = state.EvidenceKey == p.processingKey(refreshed)
 	}
 	if state.PolicyKey != p.processingPolicyKey() || (!sameEvidence && !queryOnlyChange) {
+		// Report only fixed comparison categories. In particular, do not log
+		// search snippets, source text, URLs, or guessable evidence hashes.
+		if state.ClaimAssessment.Outcome == "unsupported" {
+			saved, current := state.Item, freshObservation
+			contentChanged, titleChanged := saved.Content != current.Content, saved.Title != current.Title
+			searchChanged := current.Discovery == nil || saved.Discovery.DiscoveryURL != current.Discovery.DiscoveryURL || saved.Metadata["reference_url_social_001"] != current.Metadata["reference_url_social_001"]
+			policyChanged := state.PolicyKey != p.processingPolicyKey()
+			p.logger.Info("reassessing held discovery claim", "source_id", safeDiscoveryDiagnosticSourceID(item.SourceID),
+				"content_changed", contentChanged, "title_changed", titleChanged,
+				"search_provenance_changed", searchChanged,
+				"other_evidence_possible", !sameEvidence && !queryOnlyCandidate && !titleChanged && !contentChanged && !policyChanged,
+				"policy_changed", policyChanged,
+				"saved_evidence_mismatch", queryOnlyCandidate && !queryOnlyChange && !policyChanged)
+		}
 		if err := p.db.DeleteProcessingCheckpoint(item.SourceID); err != nil {
 			return err
 		}
@@ -120,6 +151,9 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		return err
 	}
 	if digest != state.ClaimAssessment.RequestDigest {
+		if state.ClaimAssessment.Outcome == "unsupported" {
+			p.logger.Info("held discovery claim request identity changed", "source_id", safeDiscoveryDiagnosticSourceID(item.SourceID))
+		}
 		state.ClaimAssessment = nil
 		state.Issues = nil
 	} else {

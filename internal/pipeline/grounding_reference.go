@@ -148,14 +148,14 @@ func resolveMaterialOmission(issue groundingIssue, source, brief string, refs []
 				continue
 			}
 			if !containsString(ref.Subjects, issue.Subject) {
-				return issue, fmt.Errorf("material omission reference does not bind its selected target")
+				return issue, omissionEvidenceValidationError{"reference_not_bound", "material omission reference does not bind its selected target"}
 			}
 			issue.SourceQuote = ref.Quote
 			found = true
 			break
 		}
 		if !found {
-			return issue, fmt.Errorf("material omission has an unknown source evidence reference")
+			return issue, omissionEvidenceValidationError{"unknown_reference", "material omission has an unknown source evidence reference"}
 		}
 	}
 	if err := validateMaterialOmission(issue, source, brief); err != nil {
@@ -185,7 +185,7 @@ func resolveMaterialOmission(issue groundingIssue, source, brief string, refs []
 		}
 		seen[fact] = true
 		if scopedQuote != "" {
-			return issue, fmt.Errorf("material omission decoded quote matches multiple scoped primary records; select a scoped source evidence reference")
+			return issue, omissionEvidenceValidationError{"ambiguous_scoped_quote", "material omission decoded quote matches multiple scoped primary records; select a scoped source evidence reference"}
 		}
 		scopedQuote = line
 	}
@@ -200,7 +200,12 @@ func resolveMaterialOmission(issue groundingIssue, source, brief string, refs []
 // a factual verdict. Its digest covers the entire request and evidence,
 // including source past the checker truncation boundary. The candidate adds
 // configured model and policy identity before persisting the hold.
-type omissionEvidenceContractError struct{ Digest, Detail, Reason string }
+type omissionEvidenceValidationError struct{ code, message string }
+
+func (e omissionEvidenceValidationError) Error() string               { return e.message }
+func (e omissionEvidenceValidationError) EvidenceFailureCode() string { return e.code }
+
+type omissionEvidenceContractError struct{ Digest, Detail, Reason, Subcode string }
 
 func (e *omissionEvidenceContractError) Error() string         { return e.Detail }
 func (e *omissionEvidenceContractError) FailureKind() string   { return "omission_evidence_contract" }
@@ -211,6 +216,16 @@ func (e *omissionEvidenceContractError) ReasonCode() string {
 	switch e.Reason {
 	case "no_eligible_target", "correction_count_mismatch", "target_changed", "invalid_binding", "reference_outside_target", "invalid_corrected_evidence":
 		return e.Reason
+	default:
+		return "unknown"
+	}
+}
+
+// EvidenceDetailCode never returns source or provider text.
+func (e *omissionEvidenceContractError) EvidenceDetailCode() string {
+	switch e.Subcode {
+	case "reference_not_bound", "unknown_reference", "ambiguous_scoped_quote", "missing_or_overlong_quote_or_subject", "subject_not_target", "quote_not_scoped_or_verbatim", "quote_other_cve":
+		return e.Subcode
 	default:
 		return "unknown"
 	}

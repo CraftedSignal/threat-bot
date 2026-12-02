@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -142,7 +143,12 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 		}
 		resolved, err := resolveMaterialOmission(issue, source, brief, refs)
 		if err != nil {
-			return &omissionEvidenceContractError{Reason: "invalid_corrected_evidence", Detail: fmt.Sprintf("material omission %d remains invalid after evidence correction: %v", i+1, err)}
+			var coded interface{ EvidenceFailureCode() string }
+			subcode := ""
+			if errors.As(err, &coded) {
+				subcode = coded.EvidenceFailureCode()
+			}
+			return &omissionEvidenceContractError{Reason: "invalid_corrected_evidence", Subcode: subcode, Detail: fmt.Sprintf("material omission %d remains invalid after evidence correction: %v", i+1, err)}
 		}
 		issue = resolved
 		report.Issues[indices[i]] = issue

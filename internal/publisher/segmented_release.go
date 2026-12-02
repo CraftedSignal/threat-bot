@@ -48,6 +48,7 @@ func (p *Publisher) FlushSegmented() error {
 	p.pending = nil
 	p.pendingDigests = nil
 	p.pendingRetirements = nil
+	p.exactRetirements = nil
 	p.retiredInFavourOf = nil
 	restored := p.restoredRetirements
 	p.restoredRetirements = nil
@@ -105,6 +106,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		return fmt.Errorf("fetching manifest: %w", err)
 	}
 	modifiedSegments := make(map[string]bool)
+	canonicalSlugs := make(map[string]string)
 	if manifestSHA == "" {
 		// A genuine 404 may mean the feed still uses the legacy flat bundle.
 		legacy, _, legacyErr := p.fetchBundle()
@@ -194,14 +196,33 @@ func (p *Publisher) flushSegmentedRelease() error {
 		if err != nil {
 			return fmt.Errorf("loading canonical brief identity: %w", err)
 		}
+		reserved := make(map[string]bool)
 		// A retirement in favour of a canonical that is neither published nor
 		// pending would delete public content with nothing replacing it.
 		pendingIDs := make(map[string]bool, len(p.pending))
 		for _, raw := range p.pending {
 			pendingIDs[raw.ID] = true
 		}
+		for id, exact := range p.exactRetirements {
+			if exact {
+				if err := p.checkExactRetirement(id, p.retiredInFavourOf[id], identity, pendingIDs); err != nil {
+					var invalid *exactRetirementInvalid
+					if errors.As(err, &invalid) {
+						p.rejectRetirement(&RetirementRejectedError{BriefID: id, Slug: p.pendingRetirements[id], CanonicalID: p.retiredInFavourOf[id], Err: err})
+					}
+					return fmt.Errorf("checking exact retirement: %w", err)
+				}
+			}
+		}
 		for id := range p.pendingRetirements {
 			canonical := p.retiredInFavourOf[id]
+			if canonical != "" {
+				if _, alsoRetired := p.pendingRetirements[canonical]; alsoRetired {
+					p.rejectRetirement(&RetirementRejectedError{BriefID: id, Slug: p.pendingRetirements[id], CanonicalID: canonical,
+						Err: fmt.Errorf("canonical brief %q is also being retired", canonical)})
+					continue
+				}
+			}
 			if canonical == "" || pendingIDs[canonical] {
 				continue
 			}
@@ -219,6 +240,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 				continue
 			}
 			p.pendingRetirements[id] = location.slug
+			if p.retiredInFavourOf[id] != "" {
+				reserved[normalizedSlug(location.slug)] = true
+			}
 			modifiedSegments[location.key] = true
 			delete(manifest.BriefLocations, id)
 			changelog.RecordRemove(id)
@@ -226,6 +250,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 		for _, raw := range p.pending {
 			brief := NormalizePublicationMetadata(raw)
 			location, isUpdate := identity.byID[brief.ID]
+			if isUpdate && reserved[normalizedSlug(location.slug)] {
+				return fmt.Errorf("published brief %q conflicts with a reserved public URL", brief.ID)
+			}
 			key := location.key
 			if !isUpdate {
 				published, parseErr := time.Parse(time.RFC3339Nano, brief.PublishedAt)
@@ -245,16 +272,32 @@ func (p *Publisher) flushSegmentedRelease() error {
 					continue
 				}
 				if slug := strings.ToLower(strings.TrimSpace(brief.Slug)); slug != "" {
-					if owner, exists := identity.bySlug[slug]; exists && owner != brief.ID {
-						used := make(map[string]struct{}, len(identity.bySlug))
-						for existing := range identity.bySlug {
-							used[existing] = struct{}{}
+					var used map[string]struct{}
+					original := brief.Slug
+					for {
+						occupied, err := p.publicBriefSlugReserved(slug)
+						if err != nil {
+							return fmt.Errorf("checking public URL for %q: %w", brief.ID, err)
 						}
-						original := brief.Slug
+						owner, exists := identity.bySlug[slug]
+						if !occupied && !reserved[slug] && (!exists || owner == brief.ID) {
+							break
+						}
+						if used == nil {
+							used = make(map[string]struct{}, len(identity.bySlug)+len(reserved))
+							for existing := range identity.bySlug {
+								used[existing] = struct{}{}
+							}
+							for existing := range reserved {
+								used[existing] = struct{}{}
+							}
+						}
+						used[slug] = struct{}{}
 						brief.Slug = uniqueRepairedSlug(brief, used)
 						slug = normalizedSlug(brief.Slug)
-						p.logger.Warn("disambiguated colliding slug before first publication",
-							"brief", brief.ID, "requested_slug", original, "canonical_slug", brief.Slug, "existing_owner", owner)
+					}
+					if brief.Slug != original {
+						p.logger.Warn("disambiguated colliding slug before first publication", "brief", brief.ID, "requested_slug", original, "canonical_slug", brief.Slug)
 					}
 					identity.bySlug[slug] = brief.ID
 				}
@@ -286,6 +329,11 @@ func (p *Publisher) flushSegmentedRelease() error {
 			if owner, inUse := identity.bySlug[requestedSlug]; requestedSlug != "" && inUse {
 				p.rejectRetirement(&RetirementRejectedError{BriefID: id, Slug: p.pendingRetirements[id], CanonicalID: p.retiredInFavourOf[id],
 					Err: fmt.Errorf("cannot retire already-absent brief %q: slug %q belongs to published brief %q", id, p.pendingRetirements[id], owner)})
+			}
+		}
+		for _, canonical := range p.retiredInFavourOf {
+			if location, ok := identity.byID[canonical]; ok {
+				canonicalSlugs[canonical] = location.slug
 			}
 		}
 	}
@@ -420,6 +468,15 @@ func (p *Publisher) flushSegmentedRelease() error {
 		mdSuccess++
 	}
 	for id, slug := range p.pendingRetirements {
+		if canonical := p.retiredInFavourOf[id]; canonical != "" {
+			canonicalSlug, ok := canonicalSlugs[canonical]
+			if !ok {
+				return fmt.Errorf("cannot redirect %q: canonical brief %q is unavailable", id, canonical)
+			}
+			if err := p.stageRetirementRedirect(slug, canonical, canonicalSlug); err != nil {
+				return fmt.Errorf("preserving public URL for %q: %w", id, err)
+			}
+		}
 		path := publicMarkdownPath(BundleBrief{ID: id, Slug: slug})
 		if err := p.stageGitDelete(path); err != nil {
 			return fmt.Errorf("removing duplicate public Markdown %s: %w", path, err)

@@ -27,6 +27,7 @@ var errMergeTargetMissing = errors.New("merge target is missing")
 type MergeClaimsRejectedError struct {
 	Issues     []string
 	Extraction *ExtractionResult
+	Digest     string
 }
 
 func (e *MergeClaimsRejectedError) Error() string {
@@ -152,6 +153,7 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		return fmt.Errorf("%w: %s", errMergeReviewRequired, state.Issues[0])
 	}
 	state.MergeAttempts++
+	originalExtraction := cloneMergeProbeExtraction(extraction)
 	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 		return err
 	}
@@ -164,6 +166,8 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		if errors.As(err, &rejected) {
 			state.Issues = append([]string(nil), rejected.Issues...)
 			state.Extraction = cloneExtraction(rejected.Extraction)
+			state.MergeOriginalExtraction = originalExtraction
+			state.MergeRejectedDigest = rejected.Digest
 			if holdErr := p.holdMergeCandidate(key, state, err.Error()); holdErr != nil {
 				return holdErr
 			}

@@ -146,6 +146,17 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				}
 				targetMatches = targetErr == nil && targetKey == state.MergeTargetKey
 			}
+			if !targetMatches && state.ReviewHold && state.MergeDraftID != "" && state.MergeRejectedDigest != "" && state.Extraction != nil && state.MergeOriginalExtraction != nil && p.processingKey(item) == state.EvidenceKey {
+				preserved, probeErr := p.preserveHeldMerge(ctx, item, state, *cp)
+				if probeErr != nil {
+					return fmt.Errorf("revalidating held merge: %w", probeErr)
+				}
+				if preserved {
+					return nil
+				}
+				// Missing, changed, or ambiguous review falls through to the
+				// existing target-change path.
+			}
 			if p.processingKey(item) == state.EvidenceKey && targetMatches {
 				if state.GroundingFailure != nil {
 					if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {

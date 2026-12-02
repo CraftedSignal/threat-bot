@@ -21,6 +21,11 @@ type Client interface {
 	GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error
 }
 
+// JSONCacheReader only reads an already completed JSON result; it never infers.
+type JSONCacheReader interface {
+	CachedJSON(context.Context, string, string, any) bool
+}
+
 var _ Client = (*OllamaClient)(nil)
 
 // OllamaClient talks to a local Ollama instance.

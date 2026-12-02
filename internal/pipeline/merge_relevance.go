@@ -127,7 +127,19 @@ func (p *Pipeline) assessDraftMergeRelevance(ctx context.Context, fm map[string]
 	)
 
 	var resp mergeRelevanceLLMResponse
-	err = p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "merge_relevance"}), prompt, mergeRelevanceSystemPrompt, &resp)
+	callCtx := llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "merge_relevance"})
+	_, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe)
+	if probing {
+		reader, ok := p.llmClient.(llm.JSONCacheReader)
+		if !ok || !reader.CachedJSON(callCtx, prompt, mergeRelevanceSystemPrompt, &resp) {
+			if err := ctx.Err(); err != nil {
+				return nil, mergeRelevanceDecision{}, err
+			}
+			return nil, mergeRelevanceDecision{}, errMergeHeldCacheMiss
+		}
+	} else {
+		err = p.llmClient.GenerateJSON(callCtx, prompt, mergeRelevanceSystemPrompt, &resp)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, mergeRelevanceDecision{}, ctxErr
 	}
@@ -135,6 +147,9 @@ func (p *Pipeline) assessDraftMergeRelevance(ctx context.Context, fm map[string]
 		return nil, mergeRelevanceDecision{}, fmt.Errorf("%w for source %q: LLM call: %w", errMergeRelevanceUnavailable, item.SourceID, err)
 	}
 	if resp.Merge == nil {
+		if probing {
+			return nil, mergeRelevanceDecision{}, errMergeHeldCacheMiss
+		}
 		return nil, mergeRelevanceDecision{}, fmt.Errorf("%w for source %q: missing merge decision", errMergeRelevanceUnavailable, item.SourceID)
 	}
 
@@ -153,6 +168,9 @@ func (p *Pipeline) assessDraftMergeRelevance(ctx context.Context, fm map[string]
 		missing = append(missing, "poc_relevant")
 	}
 	if len(missing) > 0 {
+		if probing {
+			return nil, mergeRelevanceDecision{}, errMergeHeldCacheMiss
+		}
 		return nil, mergeRelevanceDecision{}, fmt.Errorf("%w for source %q: missing %s decision", errMergeRelevanceUnavailable, item.SourceID, strings.Join(missing, ", "))
 	}
 	decision.ReferenceRelevant = *resp.ReferenceRelevant

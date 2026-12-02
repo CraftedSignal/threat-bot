@@ -124,6 +124,32 @@ func TestMergeClaimsRejectionHeldAcrossDatabaseRestart(t *testing.T) {
 	}
 }
 
+func TestHeldMergeProbeDoesNotMutateRoundupOnSecondRead(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	item := seedMergeReview(t, db)
+	checks, extractions := 0, 0
+	p := mergeReviewPipeline(t, db, &checks, &extractions, nil)
+	// This represents the draft after the first probe read: a concurrent
+	// writer changed it into a roundup before unionIntoDraft reads it again.
+	roundup := strings.Replace(mergeReviewYAML, "affected_vendors: [Acme]", "affected_vendors: [Microsoft]\ntags: [roundup]", 1)
+	if err := db.UpdateDraftYAML("draft-existing", roundup); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), heldMergeProbeKey{}, heldMergeProbe{digest: "old"})
+	err := p.unionIntoDraft(ctx, "draft-existing", &ExtractionResult{CVEs: []string{"CVE-2026-9999"}}, item)
+	if !errors.Is(err, errMergeHeldDeltaChanged) {
+		t.Fatalf("probe result = %v, want changed", err)
+	}
+	draft, err := db.GetDraft("draft-existing")
+	if err != nil || draft == nil || draft.BriefYAML != roundup {
+		t.Fatalf("probe changed roundup: draft=%v err=%v", draft, err)
+	}
+	if checks != 0 || extractions != 0 {
+		t.Fatalf("probe made paid calls: checks=%d extractions=%d", checks, extractions)
+	}
+}
+
 func TestPostExtractionMergeRejectionDoesNotFallThrough(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()

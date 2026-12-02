@@ -101,6 +101,16 @@ func (c *cachedClient) GenerateJSON(ctx context.Context, prompt, system string, 
 	}
 	return nil
 }
+
+// CachedJSON deliberately performs no provider calls and no cache writes.
+func (c *cachedClient) CachedJSON(ctx context.Context, prompt, system string, out any) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	req := Request{Prompt: prompt, System: system, JSON: true, Schema: jsonResponseSchema(out)}
+	text, ok := readPersistent(ctx, c.store, c.logger, c.model, persistentRequestKey(c.model, req))
+	return ok && fillFresh(out, func(fresh any) error { return decodeInto(text, fresh) }) == nil && ctx.Err() == nil
+}
 func jsonResponseSchema(out any) *Schema {
 	if out == nil {
 		return nil

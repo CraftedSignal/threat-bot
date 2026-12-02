@@ -2,13 +2,28 @@ package scraper
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const ghsaAPIURL = "https://api.github.com/advisories"
+
+// First patched versions are a single literal package version. Refuse
+// unexpected shapes or delimiters instead of changing the meaning of the
+// surrounding package-scoped evidence, and keep the rest of the advisory.
+var ghsaPatchedVersion = regexp.MustCompile(`^(?:[0-9]|[vV][0-9])[0-9A-Za-z._:+~-]{0,255}$`)
+
+func (v ghsaVulnerability) firstPatchedVersion() string {
+	var version string
+	if json.Unmarshal(v.FirstPatchedVersion, &version) != nil || !ghsaPatchedVersion.MatchString(version) {
+		return ""
+	}
+	return version
+}
 
 // GHSA scrapes GitHub Security Advisories for high/critical vulnerabilities.
 type GHSA struct {
@@ -111,6 +126,9 @@ func ghsaAffectedPackages(adv ghsaAdvisory) string {
 		if v.VulnerableVersionRange != "" {
 			line += " | vulnerable: " + v.VulnerableVersionRange
 		}
+		if version := v.firstPatchedVersion(); version != "" {
+			line += " | first patched: " + version
+		}
 		if v.PatchedVersions != "" {
 			line += " | patched: " + v.PatchedVersions
 		}
@@ -133,6 +151,9 @@ func (g *GHSA) buildContent(adv ghsaAdvisory) string {
 			line := fmt.Sprintf("- %s/%s", pkg.Ecosystem, pkg.Name)
 			if v.VulnerableVersionRange != "" {
 				line += fmt.Sprintf(" (vulnerable: %s)", v.VulnerableVersionRange)
+			}
+			if version := v.firstPatchedVersion(); version != "" {
+				line += fmt.Sprintf(" (first patched: %s)", version)
 			}
 			if v.PatchedVersions != "" {
 				line += fmt.Sprintf(" (patched: %s)", v.PatchedVersions)
@@ -171,6 +192,7 @@ type ghsaVulnerability struct {
 		Ecosystem string `json:"ecosystem"`
 		Name      string `json:"name"`
 	} `json:"package"`
-	VulnerableVersionRange string `json:"vulnerable_version_range"`
-	PatchedVersions        string `json:"patched_versions"`
+	VulnerableVersionRange string          `json:"vulnerable_version_range"`
+	FirstPatchedVersion    json.RawMessage `json:"first_patched_version"`
+	PatchedVersions        string          `json:"patched_versions"`
 }

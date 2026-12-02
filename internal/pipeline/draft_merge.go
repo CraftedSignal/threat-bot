@@ -290,6 +290,10 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 
 	roundupVendor := roundupVendorFromFrontmatter(fm)
 	campaignFamily := campaignFamilyFromFrontmatter(fm)
+	if _, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); probing && (roundupVendor != "" || campaignFamily != "") {
+		// Probe against this exact read before roundup normalization can write.
+		return errMergeHeldDeltaChanged
+	}
 	// Roundups and campaign umbrellas collect many CVEs by design; any other
 	// brief covers one vulnerability or one chain (cve_identity.go).
 	cveScoped := roundupVendor == "" && campaignFamily == ""
@@ -343,13 +347,24 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 	if mergeAppliesExploitation(item, extraction) {
 		probeExploitation = p.incomingExploitation(item)
 	}
+	deltaInput := mergeAppliedDelta(item, extraction, fm, probeExploitation)
+	digest, err := p.mergeRejectedDigest(item, deltaInput)
+	if err != nil {
+		return err
+	}
+	if prior, ok := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); ok {
+		if prior.digest == digest {
+			return errMergeHeldDeltaSame
+		}
+		return errMergeHeldDeltaChanged
+	}
 	delta, err := p.grounding.CheckMergeDelta(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "merge_delta_grounding"}), item,
-		mergeAppliedDelta(item, extraction, fm, probeExploitation), yamlStringList(fm["affected_vendors"])...)
+		deltaInput, yamlStringList(fm["affected_vendors"])...)
 	if err != nil {
 		return fmt.Errorf("%w: incoming claims could not be verified: %w", errMergeRelevanceUnavailable, err)
 	}
 	if !delta.Grounded {
-		return &MergeClaimsRejectedError{Issues: append([]string(nil), delta.Issues...), Extraction: cloneExtraction(extraction)}
+		return &MergeClaimsRejectedError{Issues: append([]string(nil), delta.Issues...), Extraction: cloneExtraction(extraction), Digest: digest}
 	}
 	pre := snapshotBriefSignals(fm)
 	lifecycleChanged := mergeRumourLifecycle(fm, extraction)

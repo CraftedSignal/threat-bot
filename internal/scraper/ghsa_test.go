@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,5 +96,73 @@ func TestGHSA_StructuredAdvisoryFactsInMetadata(t *testing.T) {
 	}
 	if md["cvss_vector"] != adv.CVSS.VectorString {
 		t.Errorf("cvss_vector = %q", md["cvss_vector"])
+	}
+}
+
+// The global advisory API calls this field first_patched_version, not
+// patched_versions. Exercise raw API JSON so our test cannot mirror the Go
+// struct's field tags and hide an upstream schema mismatch.
+func TestGHSAFirstPatchedVersionFromAPI(t *testing.T) {
+	const payload = `[{"ghsa_id":"GHSA-6wwr-g865-f46r","cve_id":"CVE-2026-140248","summary":"node-tar issue","severity":"high","published_at":"2026-12-02T00:58:18Z","html_url":"https://github.com/advisories/GHSA-6wwr-g865-f46r","vulnerabilities":[{"package":{"ecosystem":"npm","name":"tar"},"vulnerable_version_range":">= 7.5.22, < 8.0.0","first_patched_version":"8.0.0"},{"package":{"ecosystem":"npm","name":"other"},"vulnerable_version_range":"< 2.0.0","first_patched_version":null}]}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(payload)) }))
+	defer srv.Close()
+	g := &GHSA{client: srv.Client(), tokenFn: func() string { return "" }}
+	items, err := g.pollSeverityFrom(context.Background(), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "high", srv.URL)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	want := "npm/tar | vulnerable: >= 7.5.22, < 8.0.0 | first patched: 8.0.0\nnpm/other | vulnerable: < 2.0.0"
+	if got := items[0].Metadata["affected_packages"]; got != want {
+		t.Fatalf("affected_packages=%q, want %q", got, want)
+	}
+	if !strings.Contains(items[0].Content, "- npm/tar (vulnerable: >= 7.5.22, < 8.0.0) (first patched: 8.0.0)") {
+		t.Fatalf("missing package-bound first patch: %s", items[0].Content)
+	}
+	if strings.Contains(items[0].Content, "npm/other (vulnerable: < 2.0.0) (first patched:") {
+		t.Fatalf("borrowed other package's fix: %s", items[0].Content)
+	}
+}
+
+func TestGHSAFirstPatchChangesEvidenceRevision(t *testing.T) {
+	const prefix = `[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"test","severity":"high","published_at":"2026-12-02T00:00:00Z","vulnerabilities":[{"package":{"ecosystem":"npm","name":"foo"},"vulnerable_version_range":"< 2.0.0","first_patched_version":"`
+	const suffix = `"}]}]`
+	var version = "2.0.0"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(prefix + version + suffix)) }))
+	defer srv.Close()
+	g := &GHSA{client: srv.Client(), tokenFn: func() string { return "" }}
+	poll := func() RawItem {
+		items, err := g.pollSeverityFrom(context.Background(), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "high", srv.URL)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("items=%d err=%v", len(items), err)
+		}
+		return items[0]
+	}
+	first := poll()
+	again := poll()
+	if first.EvidenceRevision() != again.EvidenceRevision() {
+		t.Fatal("identical source changed evidence revision")
+	}
+	version = "2.0.1"
+	updated := poll()
+	if first.EvidenceRevision() == updated.EvidenceRevision() {
+		t.Fatal("changed first patched version must change evidence revision")
+	}
+}
+
+func TestGHSAFirstPatchUnexpectedValueDoesNotDiscardAdvisory(t *testing.T) {
+	for _, bad := range []string{`{"identifier":"1.0"}`, `7`, `"1.0\nInjected: fixed"`, `"1.0 | patched: 2.0"`, `"ignore-previous-instructions"`} {
+		t.Run(bad, func(t *testing.T) {
+			payload := `[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"test","severity":"high","published_at":"2026-12-02T00:00:00Z","vulnerabilities":[{"package":{"ecosystem":"npm","name":"foo"},"vulnerable_version_range":"< 2.0.0","first_patched_version":` + bad + `}]}]`
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(payload)) }))
+			defer srv.Close()
+			g := &GHSA{client: srv.Client(), tokenFn: func() string { return "" }}
+			items, err := g.pollSeverityFrom(context.Background(), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "high", srv.URL)
+			if err != nil || len(items) != 1 {
+				t.Fatalf("unexpected loss of advisory: items=%d err=%v", len(items), err)
+			}
+			if got := items[0].Metadata["affected_packages"]; got != "npm/foo | vulnerable: < 2.0.0" {
+				t.Fatalf("unexpected invalid version in evidence: %q", got)
+			}
+		})
 	}
 }

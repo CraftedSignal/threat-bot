@@ -26,6 +26,11 @@ type JSONCacheReader interface {
 	CachedJSON(context.Context, string, string, any) bool
 }
 
+// StructuredCacheReader reads only a completed assembly, never a verdict or provider.
+type StructuredCacheReader interface {
+	CachedStructured(context.Context, string, string, *Schema, any) (bool, error)
+}
+
 var _ Client = (*OllamaClient)(nil)
 
 // OllamaClient talks to a local Ollama instance.

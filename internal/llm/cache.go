@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"reflect"
 )
@@ -57,8 +58,7 @@ func (c *cachedClient) GenerateStructured(ctx context.Context, prompt, system st
 	}
 	// Keep constrained generations separate from unconstrained JSON artifacts,
 	// even when their model, text and expected Go shape happen to match.
-	digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00structured-generation-v1\x00" + c.model + "\x00" + schemaKey(schema) + "\x00" + system + "\x00" + prompt))
-	key := hex.EncodeToString(digest[:])
+	key := structuredRequestKey(c.model, prompt, system, schema)
 	if text, ok := readPersistent(ctx, c.store, c.logger, c.model, key); ok {
 		if err := fillFresh(out, func(fresh any) error { return DecodeStructured(text, fresh) }); err == nil {
 			return nil
@@ -77,6 +77,44 @@ func (c *cachedClient) GenerateStructured(ctx context.Context, prompt, system st
 		writePersistent(ctx, c.store, c.logger, c.model, key, string(encoded))
 	}
 	return nil
+}
+
+func structuredRequestKey(model, prompt, system string, schema *Schema) string {
+	digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00structured-generation-v1\x00" + model + "\x00" + schemaKey(schema) + "\x00" + system + "\x00" + prompt))
+	return hex.EncodeToString(digest[:])
+}
+
+// CachedStructured makes no provider call or cache write. As with generation,
+// only assembly results are eligible, and decoding rechecks the contract.
+func (c *cachedClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if callMetadata(ctx).Stage != "assembly" || schema == nil {
+		return false, nil
+	}
+	if c.store == nil {
+		return false, nil
+	}
+	key := structuredRequestKey(c.model, prompt, system, schema)
+	value, ok, err := c.store.GetLLMCache(key)
+	if err != nil {
+		cacheLog(ctx, c.logger, c.model, key, "read_error")
+		return false, fmt.Errorf("read structured assembly cache: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !ok {
+		cacheLog(ctx, c.logger, c.model, key, "miss")
+		return false, nil
+	}
+	if err := fillFresh(out, func(fresh any) error { return DecodeStructured(value, fresh) }); err != nil {
+		cacheLog(ctx, c.logger, c.model, key, "invalid")
+		return false, nil
+	}
+	cacheLog(ctx, c.logger, c.model, key, "hit")
+	return true, nil
 }
 func (c *cachedClient) GenerateJSON(ctx context.Context, prompt, system string, out any) error {
 	if err := ctx.Err(); err != nil {

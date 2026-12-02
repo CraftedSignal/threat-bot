@@ -722,8 +722,31 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	prompt += structuredAdvisoryFacts(item)
 
 	var generated generatedBrief
-	if err := generateStructured(ctx, a.client, prompt, assemblySystemPrompt(item), briefResponseSchema, &generated, "brief assembly LLM call"); err != nil {
-		return "", err
+	legacySystem := assemblySystemPrompt(item)
+	system := legacySystem
+	cacheHit := false
+	if item.Source == "nvd" {
+		system += nvdAssemblyPrivilegeGuidance
+		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
+			// Prefer the current response, then recover an exact legacy request.
+			// Both lookups are cache-only and retain all later quality checks.
+			var err error
+			cacheHit, err = reader.CachedStructured(ctx, prompt, system, briefResponseSchema, &generated)
+			if err != nil {
+				return "", fmt.Errorf("checking current assembly cache: %w", err)
+			}
+			if !cacheHit {
+				cacheHit, err = reader.CachedStructured(ctx, prompt, legacySystem, briefResponseSchema, &generated)
+				if err != nil {
+					return "", fmt.Errorf("checking legacy assembly cache: %w", err)
+				}
+			}
+		}
+	}
+	if !cacheHit {
+		if err := generateStructured(ctx, a.client, prompt, system, briefResponseSchema, &generated, "brief assembly LLM call"); err != nil {
+			return "", err
+		}
 	}
 	check, err := generated.document()
 	if err != nil {

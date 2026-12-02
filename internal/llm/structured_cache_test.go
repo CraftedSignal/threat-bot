@@ -32,6 +32,64 @@ func generationContext(stage string) context.Context {
 	return WithCallMetadata(context.Background(), CallMetadata{Stage: stage})
 }
 
+func TestCacheOnlyStructuredThroughProductionWrappers(t *testing.T) {
+	store := &memoryCacheStore{values: map[string]string{}}
+	live := &structuredCacheClient{response: `{"score":4}`}
+	tracked := NewHealthMonitor().Wrap("primary", "m", live)
+	cached := NewCachedClient(tracked, "m", store)
+	wrapped := newPrefetchClient(cached, &fakeRunner{}, 32, quietLogger())
+	reader := StructuredCacheReader(wrapped)
+	ctx := generationContext("assembly")
+	schema := MustSchemaOf[boundedScore]()
+	var result boundedScore
+	if hit, err := reader.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err != nil || live.calls != 0 {
+		t.Fatal("miss must not call the provider")
+	}
+	if err := cached.GenerateStructured(ctx, "p", "old-system", schema, &result); err != nil {
+		t.Fatal(err)
+	}
+	result.Score = 0
+	if hit, err := reader.CachedStructured(ctx, "p", "old-system", schema, &result); !hit || err != nil || result.Score != 4 || live.calls != 1 {
+		t.Fatalf("old request not recovered without provider: result=%+v calls=%d", result, live.calls)
+	}
+	for _, stage := range []string{"", "grounding", "grounding_recheck"} {
+		if hit, _ := reader.CachedStructured(generationContext(stage), "p", "old-system", schema, &result); hit {
+			t.Fatalf("cache-only read exposed assembly under stage %q", stage)
+		}
+	}
+	if hit, err := reader.CachedStructured(ctx, "p", "new-system", schema, &result); hit || err != nil || live.calls != 1 {
+		t.Fatal("different request must miss without calling provider")
+	}
+	for key := range store.values {
+		store.values[key] = `{"score":99}`
+	}
+	result.Score = 2
+	if hit, err := reader.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err != nil || result.Score != 2 || live.calls != 1 {
+		t.Fatal("invalid cached artifact was accepted or called provider")
+	}
+	broken := NewCachedClient(live, "m", unavailableCache{}).(StructuredCacheReader)
+	if hit, err := broken.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err == nil || live.calls != 1 {
+		t.Fatal("cache read failure must be returned without provider call")
+	}
+	disabled := NewCachedClient(live, "m", nil).(StructuredCacheReader)
+	if hit, err := disabled.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err != nil {
+		t.Fatal("explicitly disabled cache must behave as a miss")
+	}
+	withoutCache := newPrefetchClient(live, &fakeRunner{}, 32, quietLogger())
+	if hit, err := withoutCache.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err != nil {
+		t.Fatal("prefetch without configured cache must behave as a miss")
+	}
+	withoutCache.WithCache("m", store)
+	if hit, err := withoutCache.CachedStructured(ctx, "p", "old-system", schema, &result); hit || err == nil {
+		t.Fatal("configured cache without a compatible reader must fail closed")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if hit, err := reader.CachedStructured(cancelled, "p", "old-system", schema, &result); hit || !errors.Is(err, context.Canceled) || live.calls != 1 {
+		t.Fatal("cancelled cache read must return cancellation without provider call")
+	}
+}
+
 func TestStructuredGenerationCacheSurvivesRestart(t *testing.T) {
 	for _, stage := range []string{"assembly"} {
 		t.Run(stage, func(t *testing.T) {

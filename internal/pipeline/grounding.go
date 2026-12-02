@@ -179,7 +179,7 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 	source = materialOmissionSource(source)
 	quote, subject := normalizeForQuote(issue.SourceQuote), normalizeForQuote(issue.Subject)
 	if quote == "" || subject == "" || len(issue.SourceQuote) > 4000 {
-		return fmt.Errorf("material omission requires a verbatim source quote with its target subject")
+		return omissionEvidenceValidationError{"missing_or_overlong_quote_or_subject", "material omission requires a verbatim source quote with its target subject"}
 	}
 	doc := parseBriefFrontmatter(brief)
 	ids := groundingTargetCVEs(doc)
@@ -195,7 +195,7 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 		}
 	}
 	if !matched {
-		return fmt.Errorf("material omission subject does not match the brief target")
+		return omissionEvidenceValidationError{"subject_not_target", "material omission subject does not match the brief target"}
 	}
 	// Structured primary evidence carries identity/product outside its text
 	// value. Bind a complete verbatim field to that explicit scope rather than
@@ -211,11 +211,11 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 	// A complete structured record carries a CVE even when its product is a
 	// neighbor. Its metadata must not bypass the explicit product binding.
 	if !scoped && (structuredQuote || !materialQuoteInProse(issue.SourceQuote, source) || !mentionsSubject) {
-		return fmt.Errorf("material omission requires a verbatim source quote with its target subject")
+		return omissionEvidenceValidationError{"quote_not_scoped_or_verbatim", "material omission requires a verbatim source quote with its target subject"}
 	}
 	for _, id := range sourceCVEPattern.FindAllString(issue.SourceQuote, -1) {
 		if !ids[strings.ToUpper(id)] {
-			return fmt.Errorf("material omission quote belongs to another CVE")
+			return omissionEvidenceValidationError{"quote_other_cve", "material omission quote belongs to another CVE"}
 		}
 	}
 	return nil

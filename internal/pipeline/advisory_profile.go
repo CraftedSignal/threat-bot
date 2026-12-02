@@ -56,3 +56,7 @@ NVD ATT&CK MAPPING: Authenticated execution or file inclusion using an attacker'
 const nvdAssemblyVersionConflictGuidance = `
 
 NVD CONTRADICTORY VERSION SCOPE: If an advisory description says all versions are affected but its supplied structured evidence limits affected versions or lists other versions as unaffected, do not present either scope as undisputed. Attribute the conflicting statements to their source, include the listed product-specific ranges exactly, and state that applicability outside those ranges is unresolved. Do not generalize this rule to a record without that conflict.`
+
+const nvdPackageScopeGuidance = `
+
+PACKAGE-LEVEL APPLICABILITY: When supplied primary evidence distinguishes affected and unaffected packages within the same product, preserve that distinction in the brief, naming the relevant packages and their stated status. Keep statuses bound to the exact CVE, product and package; do not list unaffected packages as affected, and do not generalize a package status to the whole product or infer an unstated version range. Honor version-specific exceptions to defaultStatus; do not describe a package as wholly affected or unaffected when explicit version entries say otherwise.`

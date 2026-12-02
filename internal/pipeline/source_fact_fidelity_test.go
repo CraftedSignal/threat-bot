@@ -265,3 +265,16 @@ func TestGroundingSourceIncludesTrustedRangesOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestGHSAFirstPatchedReleaseReachesAssemblyAndGrounding(t *testing.T) {
+	const packages = "npm/tar | vulnerable: >= 7.5.22, < 8.0.0 | first patched: 8.0.0\nnpm/other | vulnerable: < 2.0.0"
+	item := scraper.RawItem{Source: "ghsa", Content: "Vendor advisory.", Metadata: map[string]string{"affected_packages": packages}}
+	for name, rendered := range map[string]string{"assembly": structuredAdvisoryFacts(item), "grounding": groundingSource(item)} {
+		if !strings.Contains(rendered, packages) {
+			t.Errorf("%s lost package-bound version evidence: %q", name, rendered)
+		}
+		if strings.Contains(rendered, "npm/other | vulnerable: < 2.0.0 | first patched:") {
+			t.Errorf("%s incorrectly borrowed a fix", name)
+		}
+	}
+}

@@ -55,7 +55,7 @@ func InferVendorProduct(ctx context.Context, client llm.Client, title, content s
 	prompt := fmt.Sprintf(vendorInferPrompt, title, c) + referencesSection(references)
 
 	var res vendorProductResult
-	if err := client.GenerateJSON(ctx, prompt, vendorInferSystemPrompt, &res); err != nil {
+	if err := client.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "vendor_inference"}), prompt, vendorInferSystemPrompt, &res); err != nil {
 		return nil, nil, fmt.Errorf("vendor/product inference LLM call: %w", err)
 	}
 	return CleanAffectedList(res.AffectedVendors), CleanProductList(res.AffectedProducts), nil

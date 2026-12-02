@@ -166,3 +166,21 @@ func TestStructuredGenerationDoesNotCacheFailuresOrCancellation(t *testing.T) {
 		t.Fatalf("cancellation lost to cached answer: calls=%d err=%v", live.calls, err)
 	}
 }
+
+func TestJSONCacheIgnoresStageAttribution(t *testing.T) {
+	store := &memoryCacheStore{values: map[string]string{}}
+	live := &structuredCacheClient{response: `{"score":4}`}
+	client := NewCachedClient(live, "m", store)
+	for _, stage := range []string{"", "vendor_inference", "hunt_lead_repair"} {
+		var out boundedScore
+		if err := client.GenerateJSON(generationContext(stage), "p", "s", &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Score != 4 {
+			t.Fatalf("unexpected result: %+v", out)
+		}
+	}
+	if live.calls != 1 {
+		t.Fatalf("stage attribution changed JSON cache identity: calls=%d", live.calls)
+	}
+}

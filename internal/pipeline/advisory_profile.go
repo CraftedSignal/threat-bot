@@ -52,3 +52,7 @@ func assemblySystemPrompt(item scraper.RawItem) string {
 const nvdAssemblyPrivilegeGuidance = `
 
 NVD ATT&CK MAPPING: Authenticated execution or file inclusion using an attacker's existing permissions alone does not establish privilege escalation. Use the Privilege Escalation tactic only when the source describes gaining greater privileges; keep a supported mapping when it does.`
+
+const nvdAssemblyVersionConflictGuidance = `
+
+NVD CONTRADICTORY VERSION SCOPE: If an advisory description says all versions are affected but its supplied structured evidence limits affected versions or lists other versions as unaffected, do not present either scope as undisputed. Attribute the conflicting statements to their source, include the listed product-specific ranges exactly, and state that applicability outside those ranges is unresolved. Do not generalize this rule to a record without that conflict.`

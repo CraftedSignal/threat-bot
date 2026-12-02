@@ -388,6 +388,10 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 			if err := validateMaterialOmission(issue, source, briefYAML); err != nil {
 				return nil, fmt.Errorf("grounding completeness evidence: %w", err)
 			}
+			if sourceRatingAlreadyPresent(issue, sourceTitle, briefYAML) {
+				g.logger.Info("material omission already satisfied: source rating", "field", issue.Field)
+				continue
+			}
 			if g.unsatisfiableVersionOmission(issue, source, briefYAML) {
 				continue
 			}

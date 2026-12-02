@@ -35,3 +35,21 @@ func TestGroundingDoesNotRepairSourceRatingAlreadyInBrief(t *testing.T) {
 		})
 	}
 }
+
+func TestGroundingKeepsUnrelatedFindingWithSatisfiedRating(t *testing.T) {
+	const title = "[UPDATE] [mittel] Ansible: Mehrere Schwachstellen"
+	checker := NewGroundingChecker(scriptedGroundingLLM{report: groundingReport{Issues: []groundingIssue{
+		{Kind: groundingKindMaterialOmission, Field: "severity", Subject: "Ansible", SourceQuote: title,
+			Reason: "The source explicitly classifies the vulnerability as 'mittel' (medium), but this information is missing from the brief."},
+		{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Ansible is actively exploited.",
+			Reason: "The source does not report active exploitation."},
+	}}})
+	brief := "title: Ansible vulnerabilities\naffected_products: [Ansible]\nseverity: medium\ncontent: Ansible is actively exploited.\n"
+	result, err := checker.Check(context.Background(), title, "Ansible advisory.", brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Grounded || len(result.Issues) != 1 || result.Findings[0].Field != "content" {
+		t.Fatalf("unrelated finding did not block: %+v", result)
+	}
+}

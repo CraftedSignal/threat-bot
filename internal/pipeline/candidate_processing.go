@@ -44,7 +44,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return durableGroundingHoldError{err: fmt.Errorf("refreshing CNA evidence for retained finding: %w", err)}
 		}
 		primary := p.groundingPrimaryFacts(state.Item, state.BriefYAML)
-		if !matchesRetainedCNAEvidence(primary) {
+		if !matchesRetainedCNAEvidence(state.Item.SourceID, primary) {
 			if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 				return fmt.Errorf("saving changed CNA evidence hold: %w", err)
 			}

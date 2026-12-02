@@ -185,3 +185,71 @@ func TestExactRetirementRejectsAbsentBriefWithoutPriorRedirect(t *testing.T) {
 		t.Fatalf("absent unproven retirement succeeded: %v", err)
 	}
 }
+
+func TestExactRetirementKeepsDistinctCVEsInSTIX(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	p.UseSegmented = true
+	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	key := SegmentKey(now)
+	a := BundleBrief{ID: "brief-a", EventID: "a", Slug: key + "-a", Title: "First issue", PublishedAt: now.Format(time.RFC3339), CVEs: []BundleCVE{{ID: "CVE-2026-1111"}}, IOCs: []BundleIOC{{Type: "domain", Value: "one.example"}}}
+	dup := a
+	dup.ID = "brief-dup"
+	dup.EventID = "dup"
+	dup.Slug = key + "-dup"
+	other := BundleBrief{ID: "brief-other", EventID: "other", Slug: key + "-other", Title: "Distinct issue", PublishedAt: now.Format(time.RFC3339), CVEs: []BundleCVE{{ID: "CVE-2026-2222"}}, IOCs: []BundleIOC{{Type: "domain", Value: "two.example"}}}
+	repo.putSegment(t, key, a, dup, other)
+	repo.files[publicMarkdownPath(a)] = []byte("---\nbrief_id: " + a.ID + "\n---\n")
+	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 3}}})
+	repo.putJSON(t, changelogPath, NewChangelog())
+	if err := p.RetireExactBriefInFavourOf(dup.ID, dup.Slug, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	var index stixIndex
+	if err := json.Unmarshal(repo.files["site/static/stix/index.json"], &index); err != nil {
+		t.Fatal(err)
+	}
+	if index.Rolling.ReportCount != 2 || len(index.Months) != 1 || index.Months[0].ReportCount != 2 || index.Months[0].Month != key {
+		t.Fatalf("unexpected STIX index: %+v", index)
+	}
+	paths := []string{"site/static/stix.json", "site/static/stix/" + key + ".json", "site/static" + index.Rolling.Path, "site/static" + index.Months[0].Path}
+	for _, path := range paths {
+		var bundle stixBundle
+		raw := repo.files[path]
+		if err := json.Unmarshal(raw, &bundle); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if err := ValidateSTIX(raw, 2); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		ids := map[string]bool{}
+		refs := map[string]bool{}
+		for _, object := range bundle.Objects {
+			var item struct {
+				ID     string `json:"id"`
+				Source string `json:"source_ref"`
+				Target string `json:"target_ref"`
+			}
+			if err := json.Unmarshal(object, &item); err != nil {
+				t.Fatal(err)
+			}
+			ids[item.ID] = true
+			refs[item.Source] = true
+			refs[item.Target] = true
+		}
+		for _, id := range []string{stixID("report", a.ID), stixID("report", other.ID), stixID("vulnerability", "CVE-2026-1111"), stixID("vulnerability", "CVE-2026-2222")} {
+			if !ids[id] {
+				t.Fatalf("%s missing %s", path, id)
+			}
+		}
+		retiredReport := stixID("report", dup.ID)
+		if ids[retiredReport] || refs[retiredReport] {
+			t.Fatalf("%s retained report or relationship for retired brief", path)
+		}
+		if !refs[stixID("report", a.ID)] || !refs[stixID("report", other.ID)] {
+			t.Fatalf("%s missing surviving report relationships", path)
+		}
+	}
+}

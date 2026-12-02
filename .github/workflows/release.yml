@@ -14,7 +14,6 @@ jobs:
     uses: ./.github/workflows/ci.yml
   version:
     name: Select release version
-    needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -22,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Select next SemVer or validate manual tag
@@ -43,9 +43,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Require validated commit on main and prepare local tag
+      - name: Require exact commit on main and prepare local tag
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |

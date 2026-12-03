@@ -40,7 +40,7 @@ var compactAdvisorySystemPrompt = func() string {
 
 func assemblySystemPrompt(item scraper.RawItem) string {
 	switch item.Source {
-	case "nvd", "ghsa", "cisa-kev":
+	case "nvd", "ghsa", "cisa-kev", "bsi":
 		return compactAdvisorySystemPrompt
 	default:
 		return briefSystemPrompt
@@ -60,3 +60,29 @@ NVD CONTRADICTORY VERSION SCOPE: If an advisory description says all versions ar
 const nvdPackageScopeGuidance = `
 
 PACKAGE-LEVEL APPLICABILITY: When supplied primary evidence distinguishes affected and unaffected packages within the same product, preserve that distinction in the brief, naming the relevant packages and their stated status. Keep statuses bound to the exact CVE, product and package; do not list unaffected packages as affected, and do not generalize a package status to the whole product or infer an unstated version range. Honor version-specific exceptions to defaultStatus; do not describe a package as wholly affected or unaffected when explicit version entries say otherwise.`
+
+// Add narrow guidance only when source evidence presents these risks. Leaving
+// unrelated requests byte-identical preserves their existing cache keys.
+func assemblyScopeGuidance(item scraper.RawItem, primaryEvidence string) string {
+	evidence := item.Title + "\n" + item.Content + "\n" + primaryEvidence
+	lower := strings.ToLower(evidence)
+	var guidance strings.Builder
+	if strings.Contains(lower, "partial mitigation") || strings.Contains(lower, "partially mitigat") {
+		guidance.WriteString("\n\nTreat a partial mitigation as partial: preserve the stated limits and do not describe it as a complete fix unless the evidence says so.")
+	}
+	if hasMultipleCVEs(evidence) {
+		guidance.WriteString("\n\nDo not transfer a claim between CVEs: bind each impact, prerequisite, affected product and remedy to the specific CVE supported by the evidence; use a cross-reference when its context unambiguously resolves it, and leave ambiguous links unresolved.")
+	}
+	return guidance.String()
+}
+
+func hasMultipleCVEs(evidence string) bool {
+	ids := map[string]bool{}
+	for _, id := range sourceCVEPattern.FindAllString(evidence, -1) {
+		ids[strings.ToUpper(id)] = true
+		if len(ids) > 1 {
+			return true
+		}
+	}
+	return false
+}

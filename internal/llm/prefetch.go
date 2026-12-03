@@ -406,6 +406,23 @@ func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system 
 	if answer, ok := c.answer(req); ok {
 		if err := fillFresh(out, func(fresh any) error { return DecodeStructured(answer.text, fresh) }); err != nil {
 			// The paid result must be inspected; don't silently purchase another.
+			if jobs, ok := c.store.(BatchJobStore); ok {
+				key := persistentRequestKey(c.model, req)
+				ref, exists, readErr := jobs.GetBatchJob(key)
+				if readErr != nil {
+					return pendingRequests([]Request{req}, readErr)
+				}
+				if exists && BatchJobReferenceState(ref) == "remote" {
+					review := batchReviewPrefix + ref
+					if saveErr := swapBatchReference(jobs, []string{key}, ref, review); saveErr != nil {
+						return pendingRequests([]Request{req}, saveErr)
+					}
+					return reviewRequests([]Request{req}, review, "invalid_structured_result")
+				}
+				if exists {
+					return reviewRequests([]Request{req}, ref, "invalid_structured_result")
+				}
+			}
 			return fmt.Errorf("invalid structured batch assembly: %w", err)
 		}
 		c.markServed(answer)

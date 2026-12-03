@@ -239,3 +239,55 @@ func TestStructuredBatchReadinessRejectsNonStructuredJSONAndGroundingReuse(t *te
 		t.Fatalf("grounding reused assembly readiness: %+v", result)
 	}
 }
+
+func TestStructuredTerminalMissingOutputStaysHeldForReview(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	batch.WithJobStore(db)
+	req := Request{Prompt: "FAIL", JSON: true, Structured: true, Schema: MustSchemaOf[boundedScore](), Metadata: CallMetadata{Stage: "assembly"}}
+	for range 2 {
+		_, err := batch.run(context.Background(), []Request{req})
+		var review *BatchReviewError
+		if !errors.As(err, &review) {
+			t.Fatalf("missing paid result must require review: %v", err)
+		}
+	}
+	ref, found, err := db.GetBatchJob(persistentRequestKey("gemini-test", req))
+	if err != nil || !found || BatchJobReferenceState(ref) != "review_required" {
+		t.Fatalf("missing result lost durable guard: ref=%q found=%v err=%v", ref, found, err)
+	}
+}
+
+func TestInvalidStructuredBatchResultIsDurablyHeld(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	batch.WithJobStore(db)
+	live := &structuredCacheClient{response: `{"score":4}`}
+	schema := MustSchemaOf[boundedScore]()
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly"}}
+	c := newPrefetchClient(live, batch, 10, quietLogger()).WithCache("gemini-test", db)
+	ctx := generationContext("assembly")
+	c.Prefetch(ctx, []Request{req})
+	result := boundedScore{Score: 2}
+	err = c.GenerateStructured(ctx, "p", "", schema, &result)
+	var review *BatchReviewError
+	if !errors.As(err, &review) || live.calls != 0 || result.Score != 2 {
+		t.Fatalf("invalid paid result not held: err=%v calls=%d result=%+v", err, live.calls, result)
+	}
+	ref, found, err := db.GetBatchJob(persistentRequestKey("gemini-test", req))
+	if err != nil || !found || BatchJobReferenceState(ref) != "review_required" {
+		t.Fatalf("invalid result lost guard: ref=%q found=%v err=%v", ref, found, err)
+	}
+}

@@ -294,6 +294,15 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 		// Probe against this exact read before roundup normalization can write.
 		return errMergeHeldDeltaChanged
 	}
+	if p.autoPublish && p.publisher != nil && roundupVendor != "" && isVendorAuthoritativeSource(item.Source, item.URL, roundupVendor) {
+		// A structured union never changes the title, removes listed CVEs or
+		// removes the roundup tag. If that identity is already invalid, every
+		// eventual publication would be held, even after paid grounding.
+		// Non-authoritative sources retain their separate-story route below.
+		if issues := publicationRoundupIdentityIssues(fm, publicationString(fm["title"])); len(issues) > 0 {
+			return &mergeTargetPublicationError{issues: issues}
+		}
+	}
 	// Roundups and campaign umbrellas collect many CVEs by design; any other
 	// brief covers one vulnerability or one chain (cve_identity.go).
 	cveScoped := roundupVendor == "" && campaignFamily == ""

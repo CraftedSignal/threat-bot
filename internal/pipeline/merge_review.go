@@ -22,6 +22,15 @@ const mergeReviewPolicyVersion = "merge-review-2026-11-19-v2"
 var errMergeReviewRequired = errors.New("merge requires editorial review")
 var errMergeTargetMissing = errors.New("merge target is missing")
 
+// mergeTargetPublicationError identifies a problem in the existing target
+// that this kind of merge cannot repair. Preserve the source for review
+// before buying a relevance or grounding assessment for an unusable update.
+type mergeTargetPublicationError struct{ issues []string }
+
+func (e *mergeTargetPublicationError) Error() string {
+	return "canonical brief requires editorial correction: " + strings.Join(e.issues, "; ")
+}
+
 // MergeClaimsRejectedError is a completed negative assessment. It is never an
 // unavailable checker or evidence that the source is a separate story.
 type MergeClaimsRejectedError struct {
@@ -162,6 +171,14 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		return ctxErr
 	}
 	if err != nil {
+		var invalidTarget *mergeTargetPublicationError
+		if errors.As(err, &invalidTarget) {
+			state.Issues = append([]string(nil), invalidTarget.issues...)
+			if holdErr := p.holdMergeCandidate(key, state, invalidTarget.Error()); holdErr != nil {
+				return holdErr
+			}
+			return fmt.Errorf("%w: %s", errMergeReviewRequired, invalidTarget)
+		}
 		var rejected *MergeClaimsRejectedError
 		if errors.As(err, &rejected) {
 			state.Issues = append([]string(nil), rejected.Issues...)

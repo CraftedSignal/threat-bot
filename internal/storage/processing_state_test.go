@@ -197,3 +197,29 @@ func TestArtifactRetentionPreservesUnresolvedWork(t *testing.T) {
 		t.Fatal("candidate lost to retention")
 	}
 }
+
+func TestUncachedBatchClaimIsAtomicAndRejectsExistingResults(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.PutLLMCache("already", `{"score":4}`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ClaimUncachedBatchJob([]string{"new", "already"}, "creating:one"); err != nil || ok {
+		t.Fatalf("cached result claimed: %v %v", ok, err)
+	}
+	if _, found, err := db.GetBatchJob("new"); err != nil || found {
+		t.Fatalf("partial reservation leaked: %v %v", found, err)
+	}
+	if ok, err := db.ClaimUncachedBatchJob([]string{"a", "b"}, "creating:one"); err != nil || !ok {
+		t.Fatalf("new work not claimed: %v %v", ok, err)
+	}
+	if ok, err := db.ClaimUncachedBatchJob([]string{"c", "b"}, "creating:two"); err != nil || ok {
+		t.Fatalf("overlapping work claimed: %v %v", ok, err)
+	}
+	if _, found, err := db.GetBatchJob("c"); err != nil || found {
+		t.Fatalf("overlap leaked reservation: %v %v", found, err)
+	}
+}

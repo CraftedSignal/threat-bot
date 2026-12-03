@@ -19,6 +19,9 @@ type Request struct {
 	Prompt string
 	System string
 	JSON   bool
+	// Structured selects the same constrained wire format as GenerateStructured.
+	// Schema on its own still identifies an unconstrained GenerateJSON result.
+	Structured bool
 	// Schema identifies the expected decoded JSON shape in the persistent cache.
 	// GenerateJSON keeps its existing wire format; schema-constrained generation uses GenerateStructured.
 	Schema   *Schema
@@ -26,6 +29,9 @@ type Request struct {
 }
 
 func (r Request) vertexRequest() vertexRequest {
+	if r.Structured {
+		return newStructuredVertexRequest(r.Prompt, r.System, r.Schema)
+	}
 	mime := ""
 	if r.JSON {
 		mime = jsonMIMEType
@@ -182,7 +188,32 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 		}
 		seen[key] = true
 		rctx := WithCallMetadata(ctx, r.Metadata)
-		if r.JSON {
+		if r.Structured && (!r.JSON || r.Schema == nil) {
+			c.mu.Lock()
+			c.pending[key] = pendingRequests([]Request{r}, fmt.Errorf("structured batch request requires a JSON response schema"))
+			c.mu.Unlock()
+			continue
+		}
+		if r.Structured && r.Metadata.Stage != "assembly" {
+			// Verdicts must not reuse generations across independent checks.
+			continue
+		}
+		if r.Structured && c.store != nil {
+			value, found, err := c.store.GetLLMCache(persistentRequestKey(c.model, r))
+			if err != nil {
+				c.mu.Lock()
+				c.pending[key] = pendingRequests([]Request{r}, err)
+				c.mu.Unlock()
+				continue
+			}
+			if found {
+				c.mu.Lock()
+				c.answers[key] = prefetchedAnswer{text: value}
+				c.mu.Unlock()
+				continue
+			}
+		}
+		if r.JSON && !r.Structured {
 			if text, ok := readPersistent(rctx, c.store, c.logger, c.model, persistentRequestKey(c.model, r)); ok {
 				c.mu.Lock()
 				c.answers[key] = prefetchedAnswer{text: text}
@@ -270,10 +301,19 @@ func (c *PrefetchClient) markServed(answer prefetchedAnswer) {
 }
 
 func (c *PrefetchClient) Cached(req Request, out any) bool {
+	if req.Structured && (req.Metadata.Stage != "assembly" || req.Schema == nil) {
+		return false
+	}
+	decode := decodeInto
+	if req.Structured {
+		decode = func(text string, target any) error {
+			return fillFresh(target, func(fresh any) error { return DecodeStructured(text, fresh) })
+		}
+	}
 	answer, ok := c.answer(req)
 	if !ok && req.JSON {
 		text, ok := readPersistent(WithCallMetadata(context.Background(), req.Metadata), c.store, c.logger, c.model, persistentRequestKey(c.model, req))
-		if ok && decodeInto(text, out) == nil {
+		if ok && decode(text, out) == nil {
 			c.mu.Lock()
 			c.answers[requestKey(req.vertexRequest())] = prefetchedAnswer{text: text}
 			c.mu.Unlock()
@@ -281,7 +321,7 @@ func (c *PrefetchClient) Cached(req Request, out any) bool {
 		}
 		return false
 	}
-	if !ok || decodeInto(answer.text, out) != nil {
+	if !ok || decode(answer.text, out) != nil {
 		return false
 	}
 	c.markServed(answer)
@@ -355,9 +395,24 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	return nil
 }
 
-// GenerateStructured is always live: structured answers are not batched.
 func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if callMetadata(ctx).Stage != "assembly" || schema == nil {
+		return c.live.GenerateStructured(ctx, prompt, system, schema, out)
+	}
+	req := Request{Prompt: prompt, System: system, JSON: true, Structured: true, Schema: schema, Metadata: callMetadata(ctx)}
+	if answer, ok := c.answer(req); ok {
+		if err := fillFresh(out, func(fresh any) error { return DecodeStructured(answer.text, fresh) }); err != nil {
+			// The paid result must be inspected; don't silently purchase another.
+			return fmt.Errorf("invalid structured batch assembly: %w", err)
+		}
+		c.markServed(answer)
+		c.persistDecoded(ctx, req, out)
+		return nil
+	}
+	if err := c.pendingError(req); err != nil {
 		return err
 	}
 	return c.live.GenerateStructured(ctx, prompt, system, schema, out)

@@ -121,6 +121,20 @@ type batchOutputConfig struct {
 // run answers reqs in one batch job and returns the answer text by request
 // key. Requests that fail inside the job are left out of the result.
 func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]string, error) {
+	structured := false
+	for _, req := range reqs {
+		if !req.Structured {
+			continue
+		}
+		structured = true
+		// A structured result must never be resubmitted after a restart or an
+		// ambiguous create. Require the store's atomic ownership operations.
+		_, claims := b.store.(UncachedBatchJobClaimer)
+		_, reconciles := b.store.(BatchJobReconciler)
+		if b.store == nil || !claims || !reconciles {
+			return nil, pendingRequests(reqs, fmt.Errorf("structured batches require an atomic durable job store"))
+		}
+	}
 	ctx = withBatchCallMetadata(ctx, reqs)
 	ctx, stop := context.WithTimeout(ctx, b.maxWait)
 	defer stop()
@@ -147,7 +161,13 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 		return nil, fmt.Errorf("uploading batch input: %w", err)
 	}
 	if b.store != nil {
-		if claimer, ok := b.store.(BatchJobClaimer); ok {
+		if structured {
+			claimer := b.store.(UncachedBatchJobClaimer)
+			claimed, err := claimer.ClaimUncachedBatchJob(b.requestKeys(reqs), creationIntentPrefix+id)
+			if err != nil || !claimed {
+				return nil, pendingRequests(reqs, err)
+			}
+		} else if claimer, ok := b.store.(BatchJobClaimer); ok {
 			claimed, err := claimer.ClaimBatchJob(b.requestKeys(reqs), creationIntentPrefix+id)
 			if err != nil || !claimed {
 				return nil, pendingRequests(reqs, err)

@@ -24,6 +24,12 @@ type BatchJobClaimer interface {
 	ClaimBatchJob(requestKeys []string, intent string) (bool, error)
 }
 
+// UncachedBatchJobClaimer atomically checks both the decoded response cache and
+// job references while reserving every request.
+type UncachedBatchJobClaimer interface {
+	ClaimUncachedBatchJob(requestKeys []string, intent string) (bool, error)
+}
+
 // PendingBatchError prevents a second live inference while a paid remote request
 // is still running or its creation outcome cannot yet be established.
 type PendingBatchError struct {

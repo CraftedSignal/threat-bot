@@ -157,6 +157,9 @@ func jsonResponseSchema(out any) *Schema {
 	return s
 }
 func persistentRequestKey(model string, req Request) string {
+	if req.Structured {
+		return structuredRequestKey(model, req.Prompt, req.System, req.Schema)
+	}
 	digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00" + model + "\x00" + schemaKey(req.Schema) + "\x00" + req.System + "\x00" + req.Prompt))
 	return hex.EncodeToString(digest[:])
 }

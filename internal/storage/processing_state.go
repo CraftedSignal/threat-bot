@@ -215,6 +215,30 @@ func (d *DB) ClaimBatchJob(keys []string, intent string) (bool, error) {
 	return true, tx.Commit()
 }
 
+// ClaimUncachedBatchJob reserves all keys only when neither a paid job nor a
+// decoded response exists. The cache and job checks share the write transaction
+// so a just-completed job cannot be mistaken for new work during handoff.
+func (d *DB) ClaimUncachedBatchJob(keys []string, intent string) (bool, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, key := range keys {
+		result, err := tx.Exec(`INSERT INTO llm_batch_jobs(request_key,job_name,created_at)
+			SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM llm_cache WHERE cache_key=?)
+			AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs WHERE request_key=?)`, key, intent, time.Now().UTC(), key, key)
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n != 1 {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // PruneProcessingArtifacts bounds completed local artifacts. Unresolved remote
 // jobs and candidate checkpoints remain recoverable and are never age-pruned.
 func (d *DB) PruneProcessingArtifacts(now time.Time) error {

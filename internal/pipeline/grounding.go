@@ -341,6 +341,11 @@ func (g *GroundingChecker) checkWithSystem(ctx context.Context, sourceTitle, sou
 %s
 
 Assess the supplied YAML according to the system instructions, with verbatim quotes for factual blockers.`, source, briefYAML)
+	if completeness && hasMultipleCVEs(source) {
+		// This is an instruction to the checker, not additional source evidence.
+		// Keep the locally resolved evidence references restricted to source text.
+		prompt += "\n\nResolve an unambiguous cross-reference using its surrounding source context. A claim linked to a CVE by clear source context is supported; retain a finding when the link is ambiguous or the claim exceeds the source."
+	}
 	system := groundingClaimsSystem
 	schema := claimGroundingReportSchema
 	var refs []scopedGroundingEvidence

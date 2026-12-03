@@ -725,36 +725,36 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	legacySystem := assemblySystemPrompt(item)
 	system := legacySystem
 	cacheHit := false
+	var previousSystems []string
 	if item.Source == "nvd" {
+		previousSystems = append(previousSystems, system)
 		system += nvdAssemblyPrivilegeGuidance
-		previousSystem := system
+		previousSystems = append(previousSystems, system)
 		system += nvdAssemblyVersionConflictGuidance
-		previousVersionSystem := system
+		previousSystems = append(previousSystems, system)
 		system += nvdPackageScopeGuidance
+	}
+	if guidance := assemblyScopeGuidance(item, primaryEvidence); guidance != "" {
+		previousSystems = append(previousSystems, system)
+		system += guidance
+	}
+	if len(previousSystems) > 0 {
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
-			// Prefer the current response, then recover exact older requests.
-			// Both lookups are cache-only and retain all later quality checks.
-			var err error
-			cacheHit, err = reader.CachedStructured(ctx, prompt, system, briefResponseSchema, &generated)
-			if err != nil {
-				return "", fmt.Errorf("checking current assembly cache: %w", err)
-			}
-			if !cacheHit {
-				cacheHit, err = reader.CachedStructured(ctx, prompt, previousVersionSystem, briefResponseSchema, &generated)
-				if err != nil {
-					return "", fmt.Errorf("checking previous version-scope assembly cache: %w", err)
+			// Prefer the current request, then exact previous requests newest first.
+			// Fail closed on any read error: a miss must not turn a cache outage
+			// into duplicate paid assembly. All later grounding still runs.
+			for i := len(previousSystems); i >= 0; i-- {
+				candidate := system
+				if i < len(previousSystems) {
+					candidate = previousSystems[i]
 				}
-			}
-			if !cacheHit {
-				cacheHit, err = reader.CachedStructured(ctx, prompt, previousSystem, briefResponseSchema, &generated)
+				var err error
+				cacheHit, err = reader.CachedStructured(ctx, prompt, candidate, briefResponseSchema, &generated)
 				if err != nil {
-					return "", fmt.Errorf("checking previous assembly cache: %w", err)
+					return "", fmt.Errorf("checking assembly cache: %w", err)
 				}
-			}
-			if !cacheHit {
-				cacheHit, err = reader.CachedStructured(ctx, prompt, legacySystem, briefResponseSchema, &generated)
-				if err != nil {
-					return "", fmt.Errorf("checking legacy assembly cache: %w", err)
+				if cacheHit {
+					break
 				}
 			}
 		}

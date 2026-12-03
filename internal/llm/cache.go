@@ -149,6 +149,51 @@ func (c *cachedClient) CachedJSON(ctx context.Context, prompt, system string, ou
 	text, ok := readPersistent(ctx, c.store, c.logger, c.model, persistentRequestKey(c.model, req))
 	return ok && fillFresh(out, func(fresh any) error { return decodeInto(text, fresh) }) == nil && ctx.Err() == nil
 }
+
+// LookupCachedJSON distinguishes a miss from an unavailable or corrupt cache.
+// It uses the same key and decoding policy as GenerateJSON without generating.
+func (c *cachedClient) LookupCachedJSON(ctx context.Context, prompt, system string, out any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c.store == nil {
+		return false, ErrJSONCacheDisabled
+	}
+	target := reflect.ValueOf(out)
+	if !target.IsValid() || target.Kind() != reflect.Pointer || target.IsNil() {
+		return false, fmt.Errorf("model response target must be a non-nil pointer")
+	}
+	req := Request{Prompt: prompt, System: system, JSON: true, Schema: jsonResponseSchema(out)}
+	key := persistentRequestKey(c.model, req)
+	value, ok, err := c.store.GetLLMCache(key)
+	if err != nil {
+		cacheLog(ctx, c.logger, c.model, key, "read_error")
+		return false, fmt.Errorf("read JSON cache: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !ok {
+		cacheLog(ctx, c.logger, c.model, key, "miss")
+		return false, nil
+	}
+	var decoded any
+	if err := unmarshalJSON(value, &decoded); err != nil || decoded == nil {
+		cacheLog(ctx, c.logger, c.model, key, "invalid")
+		return false, ErrJSONCacheInvalid
+	}
+	fresh := reflect.New(target.Elem().Type())
+	if err := decodeInto(value, fresh.Interface()); err != nil {
+		cacheLog(ctx, c.logger, c.model, key, "invalid")
+		return false, ErrJSONCacheInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	target.Elem().Set(fresh.Elem())
+	cacheLog(ctx, c.logger, c.model, key, "hit")
+	return true, nil
+}
 func jsonResponseSchema(out any) *Schema {
 	if out == nil {
 		return nil

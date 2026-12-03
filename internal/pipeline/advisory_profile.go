@@ -40,7 +40,7 @@ var compactAdvisorySystemPrompt = func() string {
 
 func assemblySystemPrompt(item scraper.RawItem) string {
 	switch item.Source {
-	case "nvd", "ghsa", "cisa-kev":
+	case "nvd", "ghsa", "cisa-kev", "bsi":
 		return compactAdvisorySystemPrompt
 	default:
 		return briefSystemPrompt

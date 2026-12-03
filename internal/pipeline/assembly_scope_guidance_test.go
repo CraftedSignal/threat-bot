@@ -103,3 +103,41 @@ func TestNVDScopeGuidanceReusesMostRecentPreviousAssembly(t *testing.T) {
 		t.Fatalf("cached previous NVD assembly caused %d provider calls, want 1 seed call", len(live.prompts))
 	}
 }
+
+func TestBSIAssemblyUsesCompactAdvisoryProfile(t *testing.T) {
+	item := scraper.RawItem{Source: "bsi", Title: "Vendor advisory", Content: "CVE-2099-1001 affects Example Product."}
+	client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
+	if _, err := NewBriefAssembler(client).Assemble(context.Background(), item, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if client.systems[0] != compactAdvisorySystemPrompt || len(compactAdvisorySystemPrompt) >= len(briefSystemPrompt) {
+		t.Fatal("BSI advisory did not use the shorter advisory profile")
+	}
+	t.Logf("system prompt bytes: full=%d compact=%d", len(briefSystemPrompt), len(compactAdvisorySystemPrompt))
+	if !strings.Contains(client.systems[0], sigmaStructureGuidance) || !strings.Contains(client.systems[0], "QUALITY REQUIREMENTS:") {
+		t.Fatal("compact profile lost detection structure or quality requirements")
+	}
+}
+
+func TestBSIAssemblyReusesPreviousFullPromptCache(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	item := scraper.RawItem{Source: "bsi", Title: "Vendor advisory", Content: "CVE-2099-1001 affects Example Product."}
+	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
+	probe := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
+	if _, err := NewBriefAssembler(probe).Assemble(ctx, item, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	live := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
+	cached := llm.NewCachedClient(live, "test-model", db, quietLogger())
+	var seed generatedBrief
+	if err := cached.GenerateStructured(ctx, probe.prompts[0], briefSystemPrompt, briefResponseSchema, &seed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewBriefAssembler(cached).Assemble(ctx, item, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(live.prompts) != 1 {
+		t.Fatalf("cached previous BSI assembly caused %d provider calls, want 1 seed call", len(live.prompts))
+	}
+}

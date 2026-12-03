@@ -726,6 +726,11 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	system := legacySystem
 	cacheHit := false
 	var previousSystems []string
+	if item.Source == "bsi" {
+		// Before BSI used the compact profile, identical assembly requests used
+		// the full prompt. Reuse those paid answers before generating a new one.
+		previousSystems = append(previousSystems, briefSystemPrompt)
+	}
 	if item.Source == "nvd" {
 		previousSystems = append(previousSystems, system)
 		system += nvdAssemblyPrivilegeGuidance

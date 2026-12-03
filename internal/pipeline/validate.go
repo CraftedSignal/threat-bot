@@ -650,6 +650,16 @@ var validLogSourceCategories = map[string]bool{
 // Validate parses the raw YAML brief, validates and cleans it, and returns
 // the cleaned YAML string, a list of validation notes, and any error.
 func (v *BriefValidator) Validate(rawYAML string) (string, []string, error) {
+	return v.validate(rawYAML, nil)
+}
+
+func (v *BriefValidator) validateWithDoSCap(rawYAML string) (string, []string, bool, error) {
+	var capped bool
+	cleaned, notes, err := v.validate(rawYAML, &capped)
+	return cleaned, notes, capped, err
+}
+
+func (v *BriefValidator) validate(rawYAML string, dosCap *bool) (string, []string, error) {
 	var brief briefYAML
 	if err := yaml.Unmarshal([]byte(rawYAML), &brief); err != nil {
 		return "", nil, fmt.Errorf("parsing brief YAML: %w", err)
@@ -835,6 +845,9 @@ func (v *BriefValidator) Validate(rawYAML string) (string, []string, error) {
 		if isPureDoS(brief.Title, brief.Summary, brief.Content, brief.Tags) {
 			notes = append(notes, fmt.Sprintf("downgraded %s→medium: pure DoS vulnerability without RCE/auth-bypass/privesc signals", sev))
 			brief.Severity = "medium"
+			if dosCap != nil {
+				*dosCap = true
+			}
 		}
 	}
 	if brief.PublishedAt == "" {

@@ -24,6 +24,12 @@ type BatchJobClaimer interface {
 	ClaimBatchJob(requestKeys []string, intent string) (bool, error)
 }
 
+// UncachedBatchJobClaimer atomically checks both the decoded response cache and
+// job references while reserving every request.
+type UncachedBatchJobClaimer interface {
+	ClaimUncachedBatchJob(requestKeys []string, intent string) (bool, error)
+}
+
 // PendingBatchError prevents a second live inference while a paid remote request
 // is still running or its creation outcome cannot yet be established.
 type PendingBatchError struct {
@@ -171,17 +177,30 @@ func (b *VertexBatch) awaitStored(ctx context.Context, name string, reqs []Reque
 				}
 			}
 			// Successful associations remain until a typed, validated result is cached.
-			// Terminal requests without output can safely fall back to the live model.
+			// A missing structured result may have consumed paid work (including a
+			// truncated answer); hold it for inspection instead of buying it again.
 			var missing []string
+			var structuredMissing []Request
 			for _, r := range reqs {
 				if _, ok := answers[requestKey(r.vertexRequest())]; !ok {
-					missing = append(missing, persistentRequestKey(b.model, r))
+					if r.Structured {
+						structuredMissing = append(structuredMissing, r)
+					} else {
+						missing = append(missing, persistentRequestKey(b.model, r))
+					}
 				}
 			}
 			if len(missing) > 0 {
 				if err := updateOwnedBatchReference(b.store, missing, name, ""); err != nil {
 					return answers, pendingRequests(reqs, err)
 				}
+			}
+			if len(structuredMissing) > 0 {
+				reference := batchReviewPrefix + name
+				if err := swapBatchReference(b.store, b.requestKeys(structuredMissing), name, reference); err != nil {
+					return answers, pendingRequests(structuredMissing, err)
+				}
+				return answers, reviewRequests(structuredMissing, reference, "structured_result_missing")
 			}
 			return answers, nil
 		}

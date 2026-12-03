@@ -24,6 +24,34 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 	attemptID := uuid.NewString()
 	ctx = llm.WithCallMetadata(ctx, llm.CallMetadata{SourceID: item.SourceID, AttemptID: attemptID})
 	key := p.processingInputKey(item)
+	// An older assembly may already be paid even when this feed item changed.
+	// Recover it before quality, extraction, deduplication or fresh inference.
+	work, err := p.db.GetSourceBatchWork(item.SourceID, "assembly")
+	if err != nil {
+		return fmt.Errorf("reading source assembly ownership: %w", err)
+	}
+	consumingOwnAssembly := false
+	if work != nil {
+		consuming, _ := ctx.Value(assemblyBatchConsumeKey{}).(map[string]storage.SourceBatchWork)
+		if allowed, ok := consuming[item.SourceID]; !ok || allowed != *work || work.InputKey != key {
+			if recoverWork, ok := ctx.Value(assemblyBatchRecoveryKey{}).(assemblyBatchRecovery); ok {
+				if err := recoverWork(*work); err != nil {
+					return err
+				}
+			}
+			return errAssemblyBatchDeferred
+		}
+		consumingOwnAssembly = true
+	}
+	if !consumingOwnAssembly {
+		overlaps, err := p.overlapsPendingAssembly(item)
+		if err != nil {
+			return fmt.Errorf("checking pending assembly identities: %w", err)
+		}
+		if overlaps {
+			return errAssemblyBatchDeferred
+		}
+	}
 	seen, err := p.db.HasSeenRevision(item.SourceID, item.Revision)
 	if err != nil {
 		return fmt.Errorf("checking seen state: %w", err)

@@ -19,6 +19,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if p.groundingFailureHeld(state) {
 		return nil
 	}
+	// Fresh candidates acquire the same identities saveCandidate persists. Never
+	// replace a nonempty identity from an older checkpoint just to create a
+	// severity witness.
+	if state.PolicyKey == "" {
+		state.PolicyKey = p.processingPolicyKey()
+	}
+	if state.EvidenceKey == "" {
+		state.EvidenceKey = p.processingKey(state.Item)
+	}
+	priorDoS := state
 	if state.GroundingFailure != nil {
 		if err := p.db.ClearGroundingAttempts(state.Item.SourceID); err != nil {
 			return err
@@ -138,7 +148,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 
 	// Validate and clean the brief.
-	cleanedYAML, validationNotes, valErr := p.validator.Validate(briefYAML)
+	cleanedYAML, validationNotes, dosCapped, valErr := p.validator.validateWithDoSCap(briefYAML)
 	if valErr != nil {
 		return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: valErr, Raw: briefYAML})
 	}
@@ -183,6 +193,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	cleanedYAML = p.normalizeSeverity(cleanedYAML, item)
 
 	state.BriefYAML = cleanedYAML
+	p.recordDoSSeverityWitness(&state, dosCapped, &priorDoS, false)
+	cleanedYAML = state.BriefYAML
 	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 		return err
 	}
@@ -239,7 +251,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if hadPriorIssues {
 		groundingResult = &GroundingResult{Issues: state.Issues}
 	} else {
-		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), groundingViewForItem(cleanedYAML, item))
+		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if groundingErr == nil && groundingResult != nil {
 			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
 		}
@@ -277,7 +289,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return fmt.Errorf("grounding repair source reference: %w", err)
 		}
 		flaggedYAML := cleanedYAML
-		cleanedYAML, _, err = p.validator.Validate(repaired)
+		var repairCapped bool
+		cleanedYAML, _, repairCapped, err = p.validator.validateWithDoSCap(repaired)
 		if err != nil {
 			return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair validation: %w", err), Raw: repaired})
 		}
@@ -298,12 +311,17 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
 			return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
 		}
+		priorRepairDoS := state
 		state.BriefYAML, state.Issues = cleanedYAML, nil
+		// An unchanged repair can refer to an earlier cap, but its label is
+		// model-authored unless this validation capped it again.
+		p.recordDoSSeverityWitness(&state, repairCapped, &priorRepairDoS, true)
+		cleanedYAML = state.BriefYAML
 		state.GroundingRecheckFailed = false
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), groundingViewForItem(cleanedYAML, item))
+		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr

@@ -33,6 +33,7 @@ type processingCandidate struct {
 	PreCVEs                []string
 	Score, Confidence      float64
 	BriefYAML              string
+	DoSSeverityWitness     *dosSeverityWitness `yaml:",omitempty"`
 	Issues                 []string
 	GroundingFindingPolicy string
 	GroundingIssueHistory  []string

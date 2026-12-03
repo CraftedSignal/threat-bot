@@ -331,10 +331,27 @@ func (d *DB) ReserveGroundingAttemptWithinLimit(sourceID string, limit int) (int
 
 // ClearGroundingAttempts forgets an item's failed grounding passes.
 func (d *DB) ClearGroundingAttempts(sourceID string) error {
-	if _, err := d.db.Exec(`DELETE FROM grounding_attempts WHERE source_id = ?`, sourceID); err != nil {
+	tx, err := d.db.Begin()
+	if err != nil {
 		return fmt.Errorf("clearing grounding attempts: %w", err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+	// Obtain the write lock before checking ownership, so a new grounding
+	// batch cannot appear between the check and clearing its retry history.
+	if _, err := tx.Exec(`DELETE FROM grounding_attempt_reservations WHERE source_id=? AND NOT EXISTS (SELECT 1 FROM llm_source_batch_work WHERE source_id=? AND stage='grounding')`, sourceID, sourceID); err != nil {
+		return fmt.Errorf("clearing grounding reservations: %w", err)
+	}
+	var outstanding int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM llm_source_batch_work WHERE source_id=? AND stage='grounding'`, sourceID).Scan(&outstanding); err != nil {
+		return fmt.Errorf("checking grounding ownership: %w", err)
+	}
+	if outstanding > 0 {
+		return fmt.Errorf("cannot clear attempts while grounding batch work is outstanding")
+	}
+	if _, err := tx.Exec(`DELETE FROM grounding_attempts WHERE source_id = ?`, sourceID); err != nil {
+		return fmt.Errorf("clearing grounding attempts: %w", err)
+	}
+	return tx.Commit()
 }
 
 // PipelineQuarantineReason returns the recorded reason for a quarantined item.

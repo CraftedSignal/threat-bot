@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -10,6 +11,9 @@ func migrateProcessingState(db *sql.DB) error {
 	_, err := db.Exec(`
  CREATE TABLE IF NOT EXISTS llm_batch_jobs (request_key TEXT PRIMARY KEY, job_name TEXT NOT NULL, created_at DATETIME NOT NULL);
  CREATE TABLE IF NOT EXISTS llm_source_batch_work (source_id TEXT NOT NULL, stage TEXT NOT NULL, input_key TEXT NOT NULL, request_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(source_id,stage));
+ CREATE TABLE IF NOT EXISTS llm_source_batch_identity (stage TEXT NOT NULL, identity_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY(stage,identity_key));
+ CREATE TABLE IF NOT EXISTS llm_source_batch_revision (source_id TEXT NOT NULL, stage TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(source_id,stage));
+ CREATE TABLE IF NOT EXISTS grounding_attempt_reservations (source_id TEXT NOT NULL, token TEXT NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY(source_id,token));
  CREATE TABLE IF NOT EXISTS processing_checkpoints (source_id TEXT PRIMARY KEY, input_key TEXT NOT NULL, payload TEXT NOT NULL, retry_at TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS processing_history (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT NOT NULL, input_key TEXT NOT NULL, attempt_id TEXT NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS processing_history_source ON processing_history(source_id,created_at);
@@ -20,15 +24,125 @@ func migrateProcessingState(db *sql.DB) error {
 	return err
 }
 
+// ReserveGroundingAttemptOnce charges the durable attempt budget once per
+// stable token, including when a process dies immediately after reservation.
+func (d *DB) ReserveGroundingAttemptOnce(sourceID, token string, limit int) (int, bool, error) {
+	if sourceID == "" || token == "" || limit < 1 {
+		return 0, false, fmt.Errorf("grounding attempt requires source, token and positive limit")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`INSERT OR IGNORE INTO grounding_attempt_reservations(source_id,token,attempts) VALUES(?,?,0)`, sourceID, token)
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	var attempts int
+	if n == 0 {
+		if err := tx.QueryRow(`SELECT attempts FROM grounding_attempt_reservations WHERE source_id=? AND token=?`, sourceID, token).Scan(&attempts); err != nil {
+			return 0, false, err
+		}
+		// A negative count is a completed token; it can never start another
+		// factual check even when the rejected budget remains in force.
+		if attempts < 0 {
+			return -attempts, false, nil
+		}
+		if attempts == 0 {
+			return 0, false, fmt.Errorf("invalid grounding attempt reservation")
+		}
+		var current int
+		if err := tx.QueryRow(`SELECT attempts FROM grounding_attempts WHERE source_id=?`, sourceID).Scan(&current); err == sql.ErrNoRows {
+			return attempts, false, nil
+		} else if err != nil {
+			return 0, false, err
+		}
+		if current != attempts {
+			return attempts, false, nil
+		}
+		return attempts, true, tx.Commit()
+	}
+	err = tx.QueryRow(`INSERT INTO grounding_attempts(source_id,attempts,updated_at) VALUES(?,1,?)
+		ON CONFLICT(source_id) DO UPDATE SET attempts=attempts+1,updated_at=excluded.updated_at
+		WHERE grounding_attempts.attempts < ? RETURNING attempts`, sourceID, time.Now().UTC(), limit).Scan(&attempts)
+	if err == sql.ErrNoRows {
+		if err := tx.QueryRow(`SELECT attempts FROM grounding_attempts WHERE source_id=?`, sourceID).Scan(&attempts); err != nil {
+			return 0, false, err
+		}
+		return attempts, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.Exec(`UPDATE grounding_attempt_reservations SET attempts=? WHERE source_id=? AND token=?`, attempts, sourceID, token); err != nil {
+		return 0, false, err
+	}
+	return attempts, true, tx.Commit()
+}
+
+// CompleteGroundingAttempt atomically records the next checkpoint and, for an
+// accepted verdict, clears the budget. A stale snapshot cannot consume another
+// process's pending work or clear its attempts.
+func (d *DB) CompleteGroundingAttempt(token string, expected, replacement ProcessingCheckpoint, clearBudget bool) (bool, error) {
+	if token == "" || expected.SourceID == "" || expected.SourceID != replacement.SourceID {
+		return false, fmt.Errorf("grounding completion requires a token and matching source")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var reserved int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM grounding_attempt_reservations r JOIN grounding_attempts a ON a.source_id=r.source_id AND a.attempts=r.attempts WHERE r.source_id=? AND r.token=? AND r.attempts>0`, expected.SourceID, token).Scan(&reserved); err != nil {
+		return false, err
+	}
+	if reserved != 1 {
+		return false, nil
+	}
+	var outstanding int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM llm_source_batch_work WHERE source_id=? AND stage='grounding'`, expected.SourceID).Scan(&outstanding); err != nil {
+		return false, err
+	}
+	if outstanding > 0 {
+		return false, fmt.Errorf("cannot complete an attempt while grounding batch work is outstanding")
+	}
+	result, err := tx.Exec(`UPDATE processing_checkpoints SET input_key=?,payload=?,retry_at=? WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?`, replacement.InputKey, replacement.Payload, replacement.RetryAt.UTC().Format(time.RFC3339Nano), expected.SourceID, expected.InputKey, expected.Payload, expected.RetryAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if clearBudget {
+		if _, err := tx.Exec(`DELETE FROM grounding_attempts WHERE source_id=?`, expected.SourceID); err != nil {
+			return false, err
+		}
+		if _, err := tx.Exec(`DELETE FROM grounding_attempt_reservations WHERE source_id=?`, expected.SourceID); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE grounding_attempt_reservations SET attempts=-attempts WHERE source_id=? AND token=? AND attempts>0`, expected.SourceID, token); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // SourceBatchWork fences a source and stage while the exact paid request is
 // being submitted or recovered. Payload is a private, durable request snapshot.
 type SourceBatchWork struct {
-	SourceID, Stage, InputKey, RequestKey, Payload string
+	SourceID, Stage, Revision, InputKey, RequestKey, Payload string
 }
 
 func (d *DB) GetSourceBatchWork(sourceID, stage string) (*SourceBatchWork, error) {
 	work := &SourceBatchWork{SourceID: sourceID, Stage: stage}
-	err := d.db.QueryRow(`SELECT input_key,request_key,payload FROM llm_source_batch_work WHERE source_id=? AND stage=?`, sourceID, stage).Scan(&work.InputKey, &work.RequestKey, &work.Payload)
+	err := d.db.QueryRow(`SELECT w.input_key,w.request_key,w.payload,COALESCE(r.revision,'') FROM llm_source_batch_work w LEFT JOIN llm_source_batch_revision r ON r.source_id=w.source_id AND r.stage=w.stage WHERE w.source_id=? AND w.stage=?`, sourceID, stage).Scan(&work.InputKey, &work.RequestKey, &work.Payload, &work.Revision)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -38,9 +152,39 @@ func (d *DB) GetSourceBatchWork(sourceID, stage string) (*SourceBatchWork, error
 	return work, nil
 }
 
+// HasSourceBatchIdentity checks whether any supplied incident identity is
+// owned by unfinished work. Chunk queries to respect SQLite parameter limits.
+func (d *DB) HasSourceBatchIdentity(stage string, identities []string) (bool, error) {
+	const maxKeys = 400
+	for start := 0; start < len(identities); start += maxKeys {
+		chunk := identities[start:min(start+maxKeys, len(identities))]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, stage)
+		for _, key := range chunk {
+			args = append(args, key)
+		}
+		query := `SELECT COUNT(*) FROM llm_source_batch_identity WHERE stage=? AND identity_key IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)`
+		var count int
+		if err := d.db.QueryRow(query, args...).Scan(&count); err != nil {
+			return false, err
+		}
+		if count > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ClaimSourceBatchWork inserts an immutable request only if the source/stage
 // has no earlier owner. Changed evidence must first settle the earlier work.
 func (d *DB) ClaimSourceBatchWork(work SourceBatchWork) (SourceBatchWork, bool, error) {
+	return d.ClaimSourceBatchWorkWithIdentities(work, nil)
+}
+
+// ClaimSourceBatchWorkWithIdentities reserves all known incident identities
+// with the source in one transaction. Competing sources cannot both buy work
+// for the same identity, even in separate chunks or service processes.
+func (d *DB) ClaimSourceBatchWorkWithIdentities(work SourceBatchWork, identities []string) (SourceBatchWork, bool, error) {
 	if work.SourceID == "" || work.Stage == "" || work.InputKey == "" || work.RequestKey == "" || work.Payload == "" {
 		return SourceBatchWork{}, false, fmt.Errorf("source batch work requires a complete identity and snapshot")
 	}
@@ -57,8 +201,33 @@ func (d *DB) ClaimSourceBatchWork(work SourceBatchWork) (SourceBatchWork, bool, 
 	if err != nil {
 		return SourceBatchWork{}, false, err
 	}
+	if n == 1 {
+		if work.Revision != "" {
+			if _, err := tx.Exec(`INSERT INTO llm_source_batch_revision(source_id,stage,revision) VALUES(?,?,?)`, work.SourceID, work.Stage, work.Revision); err != nil {
+				return SourceBatchWork{}, false, err
+			}
+		}
+		seen := map[string]bool{}
+		for _, identity := range identities {
+			if identity == "" {
+				return SourceBatchWork{}, false, fmt.Errorf("source batch identity must not be empty")
+			}
+			if seen[identity] {
+				continue
+			}
+			seen[identity] = true
+			claim, err := tx.Exec(`INSERT OR IGNORE INTO llm_source_batch_identity(stage,identity_key,source_id) VALUES(?,?,?)`, work.Stage, identity, work.SourceID)
+			if err != nil {
+				return SourceBatchWork{}, false, err
+			}
+			claimed, err := claim.RowsAffected()
+			if err != nil || claimed != 1 {
+				return SourceBatchWork{}, false, err
+			}
+		}
+	}
 	current := SourceBatchWork{SourceID: work.SourceID, Stage: work.Stage}
-	if err := tx.QueryRow(`SELECT input_key,request_key,payload FROM llm_source_batch_work WHERE source_id=? AND stage=?`, work.SourceID, work.Stage).Scan(&current.InputKey, &current.RequestKey, &current.Payload); err != nil {
+	if err := tx.QueryRow(`SELECT w.input_key,w.request_key,w.payload,COALESCE(r.revision,'') FROM llm_source_batch_work w LEFT JOIN llm_source_batch_revision r ON r.source_id=w.source_id AND r.stage=w.stage WHERE w.source_id=? AND w.stage=?`, work.SourceID, work.Stage).Scan(&current.InputKey, &current.RequestKey, &current.Payload, &current.Revision); err != nil {
 		return SourceBatchWork{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -67,17 +236,66 @@ func (d *DB) ClaimSourceBatchWork(work SourceBatchWork) (SourceBatchWork, bool, 
 	return current, n == 1, nil
 }
 
+// SourceBatchWorkReady reports whether the exact snapshot has a durable answer
+// and no unresolved remote job, without releasing its source or identities.
+func (d *DB) SourceBatchWorkReady(work SourceBatchWork) (bool, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM llm_source_batch_work WHERE source_id=? AND stage=? AND input_key=? AND request_key=? AND payload=?
+		AND COALESCE((SELECT revision FROM llm_source_batch_revision WHERE source_id=? AND stage=?),'')=?
+		AND EXISTS (SELECT 1 FROM llm_cache WHERE cache_key=?)
+		AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs WHERE request_key=?)`, work.SourceID, work.Stage, work.InputKey, work.RequestKey, work.Payload, work.SourceID, work.Stage, work.Revision, work.RequestKey, work.RequestKey).Scan(&n)
+	return n == 1, err
+}
+
 // ResolveSourceBatchWork releases only the exact snapshot and only after its
 // validated answer is durable and no paid job reference remains outstanding.
 func (d *DB) ResolveSourceBatchWork(work SourceBatchWork) (bool, error) {
-	result, err := d.db.Exec(`DELETE FROM llm_source_batch_work WHERE source_id=? AND stage=? AND input_key=? AND request_key=? AND payload=?
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`DELETE FROM llm_source_batch_work WHERE source_id=? AND stage=? AND input_key=? AND request_key=? AND payload=?
+		AND COALESCE((SELECT revision FROM llm_source_batch_revision WHERE source_id=? AND stage=?),'')=?
 		AND EXISTS (SELECT 1 FROM llm_cache WHERE cache_key=?)
-		AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs WHERE request_key=?)`, work.SourceID, work.Stage, work.InputKey, work.RequestKey, work.Payload, work.RequestKey, work.RequestKey)
+		AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs WHERE request_key=?)`, work.SourceID, work.Stage, work.InputKey, work.RequestKey, work.Payload, work.SourceID, work.Stage, work.Revision, work.RequestKey, work.RequestKey)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM llm_source_batch_identity WHERE stage=? AND source_id=?`, work.Stage, work.SourceID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM llm_source_batch_revision WHERE stage=? AND source_id=?`, work.Stage, work.SourceID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ResolveSeenSourceBatchWork repairs a crash after a source was marked seen
+// but before its settled assembly ownership was released.
+func (d *DB) ResolveSeenSourceBatchWork() error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	condition := `w.stage='assembly' AND EXISTS (SELECT 1 FROM llm_source_batch_revision r JOIN seen_revisions s ON s.source_id=r.source_id AND s.revision=r.revision WHERE r.source_id=w.source_id AND r.stage=w.stage AND r.revision<>'')
+		AND EXISTS (SELECT 1 FROM llm_cache c WHERE c.cache_key=w.request_key)
+		AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs j WHERE j.request_key=w.request_key)`
+	if _, err := tx.Exec(`DELETE FROM llm_source_batch_identity WHERE EXISTS (SELECT 1 FROM llm_source_batch_work w WHERE w.source_id=llm_source_batch_identity.source_id AND w.stage=llm_source_batch_identity.stage AND ` + condition + `)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM llm_source_batch_work AS w WHERE ` + condition); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM llm_source_batch_revision WHERE NOT EXISTS (SELECT 1 FROM llm_source_batch_work w WHERE w.source_id=llm_source_batch_revision.source_id AND w.stage=llm_source_batch_revision.stage)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) GetBatchJob(key string) (string, bool, error) {
@@ -309,10 +527,15 @@ func (d *DB) PruneProcessingArtifacts(now time.Time) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ?", now.Add(-30*24*time.Hour)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM llm_cache WHERE created_at < ?
+		AND cache_key NOT IN (SELECT request_key FROM llm_source_batch_work)
+		AND cache_key NOT IN (SELECT request_key FROM llm_batch_jobs)`, now.Add(-30*24*time.Hour)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE cache_key IN (SELECT cache_key FROM llm_cache ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)"); err != nil {
+	if _, err := tx.Exec(`DELETE FROM llm_cache WHERE cache_key IN (
+		SELECT cache_key FROM llm_cache WHERE cache_key NOT IN (SELECT request_key FROM llm_source_batch_work)
+		AND cache_key NOT IN (SELECT request_key FROM llm_batch_jobs)
+		ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM processing_history WHERE created_at < ?", now.Add(-90*24*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {

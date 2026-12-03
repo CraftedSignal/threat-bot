@@ -45,7 +45,8 @@ type sourceRefreshMemo map[string]sourceRefreshResult
 func (p *Pipeline) hasPrefetcher() bool {
 	_, quality := p.quality.client.(llm.Prefetcher)
 	_, extraction := p.extractor.client.(llm.Prefetcher)
-	return quality || extraction
+	_, assembly := p.assembler.client.(llm.StructuredAssemblyPrefetcher)
+	return quality || extraction || (p.batchAssembly && assembly)
 }
 
 // Reuse the existing intake queue, without changing any source watermark. Raw
@@ -241,6 +242,12 @@ func (p *Pipeline) releasePrefetch() {
 	if extraction != nil && extraction != quality {
 		extraction.Release()
 	}
+	if p.batchAssembly {
+		assembly, _ := p.assembler.client.(llm.Prefetcher)
+		if assembly != nil && assembly != quality && assembly != extraction {
+			assembly.Release()
+		}
+	}
 }
 
 type prefetchCandidate struct {
@@ -280,6 +287,16 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 		}
 		item := &items[i]
 		item.Revision = item.ContentRevision()
+		// A prior assembly may already be paid; do not buy quality or
+		// extraction for a revised source before that work is settled.
+		work, err := p.db.GetSourceBatchWork(item.SourceID, "assembly")
+		if err != nil || work != nil {
+			continue
+		}
+		overlaps, err := p.overlapsPendingAssembly(*item)
+		if err != nil || overlaps {
+			continue
+		}
 		seen, err := p.db.HasSeenRevision(item.SourceID, item.Revision)
 		if err != nil || seen {
 			continue

@@ -22,6 +22,9 @@ type Request struct {
 	// Structured selects the same constrained wire format as GenerateStructured.
 	// Schema on its own still identifies an unconstrained GenerateJSON result.
 	Structured bool
+	// AttemptToken scopes a future factual evaluation to one durable attempt;
+	// it is an internal identity and is never included in the provider request.
+	AttemptToken string
 	// Schema identifies the expected decoded JSON shape in the persistent cache.
 	// GenerateJSON keeps its existing wire format; schema-constrained generation uses GenerateStructured.
 	Schema   *Schema
@@ -92,6 +95,13 @@ type Prefetcher interface {
 	Cached(req Request, out any) bool
 	// Release drops everything prefetched.
 	Release()
+}
+
+// StructuredAssemblyPrefetcher exposes an exact paid-request key only when
+// its cache, job ownership and caller's source fence share one durable store.
+type StructuredAssemblyPrefetcher interface {
+	Prefetcher
+	StructuredAssemblyKey(Request, CacheStore) (string, error)
 }
 
 // batchRunner answers requests offline and returns the answer text by request key.
@@ -167,6 +177,31 @@ func (c *PrefetchClient) WithCache(model string, store CacheStore) *PrefetchClie
 	return c
 }
 
+func sameStore(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	x, y := reflect.ValueOf(a), reflect.ValueOf(b)
+	return x.Kind() == reflect.Pointer && y.Kind() == reflect.Pointer && !x.IsNil() && !y.IsNil() && x.Type() == y.Type() && x.Pointer() == y.Pointer()
+}
+
+func (c *PrefetchClient) StructuredAssemblyKey(req Request, sourceStore CacheStore) (string, error) {
+	if !req.Structured || !req.JSON || req.Schema == nil || req.AttemptToken != "" || req.Metadata.Stage != "assembly" || req.Metadata.SourceID == "" {
+		return "", fmt.Errorf("structured assembly requires a schema and source identity")
+	}
+	batch, ok := c.runner.(*VertexBatch)
+	if !ok || c.model == "" || batch.model != c.model || !sameStore(c.store, sourceStore) || !sameStore(batch.store, sourceStore) {
+		return "", fmt.Errorf("structured assembly requires the same model and durable store for cache, jobs and source ownership")
+	}
+	if _, ok := c.store.(UncachedBatchJobClaimer); !ok {
+		return "", fmt.Errorf("structured assembly requires atomic uncached job claims")
+	}
+	if _, ok := c.store.(BatchJobReconciler); !ok {
+		return "", fmt.Errorf("structured assembly requires atomic job reconciliation")
+	}
+	return persistentRequestKey(c.model, req), nil
+}
+
 func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	if len(reqs) == 0 {
 		return
@@ -182,24 +217,23 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 		if ctx.Err() != nil {
 			return
 		}
+		if r.Structured && r.Metadata.Stage != "assembly" {
+			// Verdicts must not reuse generations across independent checks.
+			continue
+		}
+		if r.Structured && (!r.JSON || r.Schema == nil || r.AttemptToken != "") {
+			c.logger.Warn("invalid structured assembly batch request rejected")
+			continue
+		}
 		key := requestKey(r.vertexRequest())
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 		rctx := WithCallMetadata(ctx, r.Metadata)
-		if r.Structured && (!r.JSON || r.Schema == nil) {
-			c.mu.Lock()
-			c.pending[key] = pendingRequests([]Request{r}, fmt.Errorf("structured batch request requires a JSON response schema"))
-			c.mu.Unlock()
-			continue
-		}
-		if r.Structured && r.Metadata.Stage != "assembly" {
-			// Verdicts must not reuse generations across independent checks.
-			continue
-		}
 		if r.Structured && c.store != nil {
-			value, found, err := c.store.GetLLMCache(persistentRequestKey(c.model, r))
+			cacheKey := persistentRequestKey(c.model, r)
+			value, found, err := c.store.GetLLMCache(cacheKey)
 			if err != nil {
 				c.mu.Lock()
 				c.pending[key] = pendingRequests([]Request{r}, err)
@@ -207,6 +241,20 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 				continue
 			}
 			if found {
+				if jobs, ok := c.store.(BatchJobStore); ok {
+					_, outstanding, jobErr := jobs.GetBatchJob(cacheKey)
+					if jobErr != nil {
+						c.mu.Lock()
+						c.pending[key] = pendingRequests([]Request{r}, jobErr)
+						c.mu.Unlock()
+						continue
+					}
+					if outstanding {
+						// Prove the remote job is terminal before releasing its guard.
+						missing = append(missing, r)
+						continue
+					}
+				}
 				c.mu.Lock()
 				c.answers[key] = prefetchedAnswer{text: value}
 				c.mu.Unlock()
@@ -233,7 +281,13 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	start := time.Now()
 	var answers map[string]string
 	var err error
-	if len(missing) < c.minPrompts {
+	structuredOnly := len(missing) > 0
+	for _, request := range missing {
+		structuredOnly = structuredOnly && request.Structured
+	}
+	// Durable source fences cannot wait forever for a minimum-sized group.
+	// Small structured assembly groups still use one recoverable batch job.
+	if len(missing) < c.minPrompts && !structuredOnly {
 		c.logger.Info("batch prefetch skipped; too few prompts to batch, running live", "requests", len(missing), "min_prompts", c.minPrompts)
 		if recoverer, ok := c.runner.(interface {
 			recover(context.Context, []Request) (map[string]string, error)
@@ -301,7 +355,7 @@ func (c *PrefetchClient) markServed(answer prefetchedAnswer) {
 }
 
 func (c *PrefetchClient) Cached(req Request, out any) bool {
-	if req.Structured && (req.Metadata.Stage != "assembly" || req.Schema == nil) {
+	if req.Structured && (req.Metadata.Stage != "assembly" || req.Schema == nil || req.AttemptToken != "") {
 		return false
 	}
 	decode := decodeInto
@@ -321,11 +375,18 @@ func (c *PrefetchClient) Cached(req Request, out any) bool {
 		}
 		return false
 	}
-	if !ok || decode(answer.text, out) != nil {
+	if !ok {
+		return false
+	}
+	if err := decode(answer.text, out); err != nil {
+		if req.Structured {
+			_ = c.holdInvalidStructured(req, err)
+			c.logger.Error("invalid structured batch result held for review", "source_id", req.Metadata.SourceID, "stage", req.Metadata.Stage)
+		}
 		return false
 	}
 	c.markServed(answer)
-	c.persistDecoded(context.Background(), req, out)
+	c.persistDecoded(context.Background(), req, out, !req.Structured || answer.batchID != 0)
 	return true
 }
 
@@ -371,7 +432,7 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 		err := decodeInto(answer.text, out)
 		if err == nil {
 			c.markServed(answer)
-			c.persistDecoded(ctx, req, out)
+			c.persistDecoded(ctx, req, out, true)
 			return nil
 		}
 		// A malformed batch answer must not cost the item; ask the live model.
@@ -391,7 +452,7 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	if err := fillFresh(out, func(fresh any) error { return c.live.GenerateJSON(ctx, prompt, system, fresh) }); err != nil {
 		return err
 	}
-	c.persistDecoded(ctx, req, out)
+	c.persistDecoded(ctx, req, out, true)
 	return nil
 }
 
@@ -406,33 +467,37 @@ func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system 
 	if answer, ok := c.answer(req); ok {
 		if err := fillFresh(out, func(fresh any) error { return DecodeStructured(answer.text, fresh) }); err != nil {
 			// The paid result must be inspected; don't silently purchase another.
-			if jobs, ok := c.store.(BatchJobStore); ok {
-				key := persistentRequestKey(c.model, req)
-				ref, exists, readErr := jobs.GetBatchJob(key)
-				if readErr != nil {
-					return pendingRequests([]Request{req}, readErr)
-				}
-				if exists && BatchJobReferenceState(ref) == "remote" {
-					review := batchReviewPrefix + ref
-					if saveErr := swapBatchReference(jobs, []string{key}, ref, review); saveErr != nil {
-						return pendingRequests([]Request{req}, saveErr)
-					}
-					return reviewRequests([]Request{req}, review, "invalid_structured_result")
-				}
-				if exists {
-					return reviewRequests([]Request{req}, ref, "invalid_structured_result")
-				}
-			}
-			return fmt.Errorf("invalid structured batch assembly: %w", err)
+			return c.holdInvalidStructured(req, err)
 		}
 		c.markServed(answer)
-		c.persistDecoded(ctx, req, out)
+		c.persistDecoded(ctx, req, out, answer.batchID != 0)
 		return nil
 	}
 	if err := c.pendingError(req); err != nil {
 		return err
 	}
 	return c.live.GenerateStructured(ctx, prompt, system, schema, out)
+}
+
+func (c *PrefetchClient) holdInvalidStructured(req Request, cause error) error {
+	if jobs, ok := c.store.(BatchJobStore); ok {
+		key := persistentRequestKey(c.model, req)
+		ref, exists, err := jobs.GetBatchJob(key)
+		if err != nil {
+			return pendingRequests([]Request{req}, err)
+		}
+		if exists && BatchJobReferenceState(ref) == "remote" {
+			review := batchReviewPrefix + ref
+			if err := swapBatchReference(jobs, []string{key}, ref, review); err != nil {
+				return pendingRequests([]Request{req}, err)
+			}
+			return reviewRequests([]Request{req}, review, "invalid_structured_result")
+		}
+		if exists {
+			return reviewRequests([]Request{req}, ref, "invalid_structured_result")
+		}
+	}
+	return fmt.Errorf("invalid structured batch assembly: %w", cause)
 }
 
 // Release drops the cache and reports batch results consumed during this round.
@@ -502,7 +567,7 @@ func (c *PrefetchClient) pendingError(req Request) error {
 	}
 	return nil
 }
-func (c *PrefetchClient) persistDecoded(ctx context.Context, req Request, out any) {
+func (c *PrefetchClient) persistDecoded(ctx context.Context, req Request, out any, settleJob bool) {
 	ctx = WithCallMetadata(ctx, req.Metadata)
 	if !req.JSON || c.store == nil {
 		return
@@ -511,7 +576,7 @@ func (c *PrefetchClient) persistDecoded(ctx context.Context, req Request, out an
 		req.Schema = jsonResponseSchema(out)
 	}
 	key := persistentRequestKey(c.model, req)
-	if encoded, err := json.Marshal(out); err == nil && writePersistent(ctx, c.store, c.logger, c.model, key, string(encoded)) {
+	if encoded, err := json.Marshal(out); err == nil && writePersistent(ctx, c.store, c.logger, c.model, key, string(encoded)) && settleJob {
 		if jobs, ok := c.store.(BatchJobStore); ok {
 			ref, exists, err := jobs.GetBatchJob(key)
 			if err != nil {

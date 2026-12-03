@@ -743,7 +743,8 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 		previousSystems = append(previousSystems, system)
 		system += guidance
 	}
-	if len(previousSystems) > 0 {
+	_, collectingAssembly := ctx.Value(assemblyBatchCaptureKey{}).(assemblyBatchCapture)
+	if len(previousSystems) > 0 || collectingAssembly {
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
 			// Prefer the current request, then exact previous requests newest first.
 			// Fail closed on any read error: a miss must not turn a cache outage
@@ -765,6 +766,13 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 		}
 	}
 	if !cacheHit {
+		if capture, ok := ctx.Value(assemblyBatchCaptureKey{}).(assemblyBatchCapture); ok {
+			request := llm.Request{Prompt: prompt, System: system, JSON: true, Structured: true, Schema: briefResponseSchema, Metadata: llm.CallMetadataFromContext(ctx)}
+			if err := capture(item, extraction, request); err != nil {
+				return "", err
+			}
+			return "", errAssemblyBatchDeferred
+		}
 		if err := generateStructured(ctx, a.client, prompt, system, briefResponseSchema, &generated, "brief assembly LLM call"); err != nil {
 			return "", err
 		}

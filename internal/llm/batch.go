@@ -127,6 +127,9 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 			continue
 		}
 		structured = true
+		if req.Metadata.Stage != "assembly" || req.AttemptToken != "" || !req.JSON || req.Schema == nil {
+			return nil, pendingRequests(reqs, fmt.Errorf("only schema-constrained assembly is currently supported in structured batches"))
+		}
 		// A structured result must never be resubmitted after a restart or an
 		// ambiguous create. Require the store's atomic ownership operations.
 		_, claims := b.store.(UncachedBatchJobClaimer)
@@ -192,6 +195,14 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 		if b.store != nil {
 			var he *HTTPError
 			if errors.As(err, &he) && he.StatusCode >= 400 && he.StatusCode < 500 {
+				if structured && (he.StatusCode == http.StatusBadRequest || he.StatusCode == http.StatusForbidden || he.StatusCode == http.StatusNotFound || he.StatusCode == http.StatusUnprocessableEntity) {
+					intent := creationIntentPrefix + id
+					review := batchReviewPrefix + intent
+					if saveErr := swapBatchReference(b.store, b.requestKeys(reqs), intent, review); saveErr != nil {
+						return nil, pendingRequests(reqs, saveErr)
+					}
+					return nil, reviewRequests(reqs, review, "provider_rejected")
+				}
 				if cleanup := updateOwnedBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, ""); cleanup != nil {
 					return nil, pendingRequests(reqs, cleanup)
 				}

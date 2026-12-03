@@ -291,3 +291,178 @@ func TestInvalidStructuredBatchResultIsDurablyHeld(t *testing.T) {
 		t.Fatalf("invalid result lost guard: ref=%q found=%v err=%v", ref, found, err)
 	}
 }
+
+func TestStructuredAssemblyKeyRequiresMatchingDurableBatchStore(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	other, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	batch.WithJobStore(db)
+	c := newPrefetchClient(&structuredCacheClient{}, batch, 10, quietLogger()).WithCache("gemini-test", db)
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: MustSchemaOf[boundedScore](), Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	key, err := c.StructuredAssemblyKey(req, db)
+	if err != nil || key != structuredRequestKey("gemini-test", "p", "", req.Schema) {
+		t.Fatalf("wrong durable key: %s %v", key, err)
+	}
+	if _, err := c.StructuredAssemblyKey(req, other); err == nil {
+		t.Fatal("source fences accepted a different store")
+	}
+	req.AttemptToken = "verdict-attempt"
+	if _, err := c.StructuredAssemblyKey(req, db); err == nil {
+		t.Fatal("factual attempt accepted as reusable assembly")
+	}
+	req.AttemptToken = ""
+	req.Metadata.Stage = "grounding"
+	if _, err := c.StructuredAssemblyKey(req, db); err == nil {
+		t.Fatal("grounding verdict accepted as reusable assembly")
+	}
+}
+
+type pendingStructuredRunner struct{ calls int }
+
+func (r *pendingStructuredRunner) run(_ context.Context, reqs []Request) (map[string]string, error) {
+	r.calls++
+	return nil, pendingRequests(reqs, nil)
+}
+
+func TestStructuredCachedAnswerNeverClearsRunningJob(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	schema := MustSchemaOf[boundedScore]()
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	key := persistentRequestKey("m", req)
+	if err := db.PutLLMCache(key, `{"score":4}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutBatchJob([]string{key}, fakeJobName); err != nil {
+		t.Fatal(err)
+	}
+	live := &structuredCacheClient{response: `{"score":3}`}
+	runner := &pendingStructuredRunner{}
+	c := newPrefetchClient(live, runner, 10, quietLogger()).WithCache("m", db)
+	c.answers[requestKey(req.vertexRequest())] = prefetchedAnswer{text: `{"score":4}`}
+	var result boundedScore
+	if err := c.GenerateStructured(generationContext("assembly"), "p", "", schema, &result); err != nil || result.Score != 4 || live.calls != 0 {
+		t.Fatalf("cached result failed: %+v %v", result, err)
+	}
+	if ref, found, err := db.GetBatchJob(key); err != nil || !found || ref != fakeJobName {
+		t.Fatalf("running job deleted by cache hit: %q %v %v", ref, found, err)
+	}
+	c.Release()
+	c.Prefetch(generationContext("assembly"), []Request{req})
+	result = boundedScore{}
+	err = c.GenerateStructured(generationContext("assembly"), "p", "", schema, &result)
+	var pending *PendingBatchError
+	if runner.calls != 1 || !errors.As(err, &pending) || live.calls != 0 {
+		t.Fatalf("cached hit bypassed remote recovery: batches=%d live=%d err=%v", runner.calls, live.calls, err)
+	}
+}
+
+func TestStructuredAssemblyBelowMinimumStillBatches(t *testing.T) {
+	live := &structuredCacheClient{response: `{"score":3}`}
+	runner := &fakeRunner{answers: map[string]string{"p": `{"score":4}`}}
+	c := newPrefetchClient(live, runner, 10, quietLogger()).WithMinPrompts(5)
+	schema := MustSchemaOf[boundedScore]()
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	ctx := generationContext("assembly")
+	c.Prefetch(ctx, []Request{req})
+	var result boundedScore
+	if err := c.GenerateStructured(ctx, "p", "", schema, &result); err != nil || result.Score != 4 || live.calls != 0 || len(runner.got) != 1 {
+		t.Fatalf("small batch stalled or ran live: result=%+v live=%d batches=%d err=%v", result, live.calls, len(runner.got), err)
+	}
+}
+
+func TestStructuredBatchReadinessHoldsInvalidPaidOutput(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	batch.WithJobStore(db)
+	live := &structuredCacheClient{response: `{"score":4}`}
+	schema := MustSchemaOf[boundedScore]()
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	c := newPrefetchClient(live, batch, 10, quietLogger()).WithCache("gemini-test", db)
+	c.Prefetch(generationContext("assembly"), []Request{req})
+	result := boundedScore{Score: 2}
+	if c.Cached(req, &result) || result.Score != 2 {
+		t.Fatalf("invalid output consumed: %+v", result)
+	}
+	ref, found, err := db.GetBatchJob(persistentRequestKey("gemini-test", req))
+	if err != nil || !found || BatchJobReferenceState(ref) != "review_required" || live.calls != 0 {
+		t.Fatalf("invalid result not fenced: ref=%q found=%v live=%d err=%v", ref, found, live.calls, err)
+	}
+}
+
+func TestGroundingBatchKeysAreScopedToOneSourceAndAttempt(t *testing.T) {
+	schema := MustSchemaOf[boundedScore]()
+	req := Request{Prompt: "p", System: "s", JSON: true, Structured: true, Schema: schema, AttemptToken: "attempt-a", Metadata: CallMetadata{Stage: "grounding", SourceID: "source-a"}}
+	key := persistentRequestKey("m", req)
+	for _, changed := range []Request{
+		{Prompt: "p", System: "s", JSON: true, Structured: true, Schema: schema, AttemptToken: "attempt-b", Metadata: CallMetadata{Stage: "grounding", SourceID: "source-a"}},
+		{Prompt: "p", System: "s", JSON: true, Structured: true, Schema: schema, AttemptToken: "attempt-a", Metadata: CallMetadata{Stage: "grounding", SourceID: "source-b"}},
+		{Prompt: "p", System: "s", JSON: true, Structured: true, Schema: schema, AttemptToken: "attempt-a", Metadata: CallMetadata{Stage: "grounding_recheck", SourceID: "source-a"}},
+		{Prompt: "p", System: "s", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly", SourceID: "source-a"}},
+	} {
+		if persistentRequestKey("m", changed) == key {
+			t.Fatalf("independent grounding attempt shared cache identity: %+v", changed.Metadata)
+		}
+		if requestKey(changed.vertexRequest()) != requestKey(req.vertexRequest()) {
+			t.Fatal("attempt scope changed provider-visible source or prompt")
+		}
+	}
+}
+
+func TestUnsupportedGroundingRequestCannotShadowAssemblyBatch(t *testing.T) {
+	live := &structuredCacheClient{response: `{"score":3}`}
+	runner := &fakeRunner{answers: map[string]string{"p": `{"score":4}`}}
+	c := newPrefetchClient(live, runner, 10, quietLogger())
+	schema := MustSchemaOf[boundedScore]()
+	grounding := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, AttemptToken: "grounding-attempt", Metadata: CallMetadata{Stage: "grounding", SourceID: "source"}}
+	assembly := Request{Prompt: "p", JSON: true, Structured: true, Schema: schema, Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	ctx := generationContext("assembly")
+	c.Prefetch(ctx, []Request{grounding, assembly})
+	var result boundedScore
+	if err := c.GenerateStructured(ctx, "p", "", schema, &result); err != nil || result.Score != 4 || live.calls != 0 || len(runner.got) != 1 {
+		t.Fatalf("unsupported grounding shadowed assembly: result=%+v live=%d batches=%d err=%v", result, live.calls, len(runner.got), err)
+	}
+}
+
+func TestStructuredBatchPermanentCreateRejectionIsHeldForReview(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	api := &fakeBatchAPI{states: []string{jobSucceeded}, createStatus: 400}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	batch.WithJobStore(db)
+	req := Request{Prompt: "p", JSON: true, Structured: true, Schema: MustSchemaOf[boundedScore](), Metadata: CallMetadata{Stage: "assembly", SourceID: "source"}}
+	for range 2 {
+		_, err := batch.run(context.Background(), []Request{req})
+		var review *BatchReviewError
+		if !errors.As(err, &review) {
+			t.Fatalf("permanent rejection did not require review: %v", err)
+		}
+	}
+	ref, found, err := db.GetBatchJob(persistentRequestKey("gemini-test", req))
+	if err != nil || !found || BatchJobReferenceState(ref) != "review_required" {
+		t.Fatalf("rejection guard missing: ref=%q found=%v err=%v", ref, found, err)
+	}
+}

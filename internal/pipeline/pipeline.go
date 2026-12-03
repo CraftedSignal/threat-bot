@@ -74,6 +74,7 @@ type Pipeline struct {
 	autoPublish            bool
 	roundupConsolidation   bool
 	campaignConsolidation  bool
+	batchAssembly          bool
 	kev                    *scraper.KEVCatalog
 	notifierURL            string
 	notifierToken          string
@@ -338,6 +339,9 @@ func New(cfg Config) *Pipeline {
 const flushBatchSize = 25
 
 func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
+	if err := p.db.ResolveSeenSourceBatchWork(); err != nil {
+		return fmt.Errorf("reconciling completed assembly ownership: %w", err)
+	}
 	intents, _ := p.db.ListPublicationIntents()
 	recoveryErr := p.recoverPublicationIntents()
 	if recoveryErr != nil {
@@ -389,6 +393,18 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 // return, including shutdown, so answers cannot be released under the worker.
 func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) error {
 	chunkCtx := context.WithValue(ctx, sourceRefreshMemoKey{}, sourceRefreshMemo{})
+	var assembly *assemblyBatchCollector
+	var assemblyPrefetch llm.StructuredAssemblyPrefetcher
+	if p.batchAssembly {
+		var ok bool
+		assemblyPrefetch, ok = p.assembler.client.(llm.StructuredAssemblyPrefetcher)
+		if !ok {
+			return fmt.Errorf("assembly batching requires a durable structured batch client")
+		}
+		assembly = newAssemblyBatchCollector(p, assemblyPrefetch)
+		chunkCtx = context.WithValue(chunkCtx, assemblyBatchCaptureKey{}, assemblyBatchCapture(assembly.capture))
+		chunkCtx = context.WithValue(chunkCtx, assemblyBatchRecoveryKey{}, assemblyBatchRecovery(assembly.captureExisting))
+	}
 	var ready []scraper.RawItem
 	if p.hasPrefetcher() {
 		if err := ctx.Err(); err != nil {
@@ -431,6 +447,9 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 				return err
 			}
 			if err := p.processItem(chunkCtx, item); err != nil {
+				if errors.Is(err, errAssemblyBatchDeferred) {
+					continue
+				}
 				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 					return ctxErr
 				}
@@ -448,6 +467,69 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 		if phase == 0 && len(ready) > 0 && len(chunk) > 0 && p.autoPublish && p.publisher != nil {
 			if err := p.publisher.Flush(); err != nil {
 				p.logger.Error("ready bundle flush failed", "error", err)
+			}
+		}
+	}
+	if assembly != nil {
+		settled, err := assembly.run(ctx, assemblyPrefetch)
+		if err != nil {
+			return err
+		}
+		// Re-evaluate only settled sources, retaining all normal deduplication
+		// and grounding. A changed request is captured for a later batch.
+		next := newAssemblyBatchCollector(p, assemblyPrefetch)
+		replayCtx := context.WithValue(chunkCtx, assemblyBatchCaptureKey{}, assemblyBatchCapture(next.capture))
+		replayCtx = context.WithValue(replayCtx, assemblyBatchRecoveryKey{}, assemblyBatchRecovery(next.captureExisting))
+		replayCtx = context.WithValue(replayCtx, assemblyBatchConsumeKey{}, settled)
+		for _, work := range [][]scraper.RawItem{ready, chunk} {
+			for _, item := range work {
+				owned, ok := settled[item.SourceID]
+				if !ok {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				unchanged := p.processingInputKey(item) == owned.InputKey
+				if !unchanged {
+					// The older paid result is safe in cache. Release its identity
+					// before the changed source competes for a new reservation.
+					released, err := p.db.ResolveSourceBatchWork(owned)
+					if err != nil {
+						return err
+					}
+					if !released {
+						continue
+					}
+				}
+				if err := p.processItem(replayCtx, item); err != nil {
+					if errors.Is(err, errAssemblyBatchDeferred) {
+						continue
+					}
+					if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+						return ctxErr
+					}
+					p.recordItemProcessingError(item, err)
+				}
+				if unchanged {
+					seen, err := p.db.HasSeenRevision(item.SourceID, item.ContentRevision())
+					if err != nil {
+						return err
+					}
+					if seen {
+						if _, err := p.db.ResolveSourceBatchWork(owned); err != nil {
+							return err
+						}
+					}
+				}
+				if p.autoPublish && p.publisher != nil {
+					*published++
+					if *published%flushBatchSize == 0 {
+						if err := p.publisher.Flush(); err != nil {
+							p.logger.Error("bundle flush failed", "error", err)
+						}
+					}
+				}
 			}
 		}
 	}

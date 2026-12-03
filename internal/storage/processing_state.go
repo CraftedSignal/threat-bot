@@ -2,12 +2,14 @@ package storage
 
 import (
 	"database/sql"
+	"fmt"
 	"time"
 )
 
 func migrateProcessingState(db *sql.DB) error {
 	_, err := db.Exec(`
  CREATE TABLE IF NOT EXISTS llm_batch_jobs (request_key TEXT PRIMARY KEY, job_name TEXT NOT NULL, created_at DATETIME NOT NULL);
+ CREATE TABLE IF NOT EXISTS llm_source_batch_work (source_id TEXT NOT NULL, stage TEXT NOT NULL, input_key TEXT NOT NULL, request_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(source_id,stage));
  CREATE TABLE IF NOT EXISTS processing_checkpoints (source_id TEXT PRIMARY KEY, input_key TEXT NOT NULL, payload TEXT NOT NULL, retry_at TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS processing_history (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT NOT NULL, input_key TEXT NOT NULL, attempt_id TEXT NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS processing_history_source ON processing_history(source_id,created_at);
@@ -16,6 +18,66 @@ func migrateProcessingState(db *sql.DB) error {
  CREATE TABLE IF NOT EXISTS publication_intents (draft_id TEXT PRIMARY KEY REFERENCES drafts(id), brief_yaml TEXT NOT NULL, claim_key TEXT NOT NULL DEFAULT '', complete_draft INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
  `)
 	return err
+}
+
+// SourceBatchWork fences a source and stage while the exact paid request is
+// being submitted or recovered. Payload is a private, durable request snapshot.
+type SourceBatchWork struct {
+	SourceID, Stage, InputKey, RequestKey, Payload string
+}
+
+func (d *DB) GetSourceBatchWork(sourceID, stage string) (*SourceBatchWork, error) {
+	work := &SourceBatchWork{SourceID: sourceID, Stage: stage}
+	err := d.db.QueryRow(`SELECT input_key,request_key,payload FROM llm_source_batch_work WHERE source_id=? AND stage=?`, sourceID, stage).Scan(&work.InputKey, &work.RequestKey, &work.Payload)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return work, nil
+}
+
+// ClaimSourceBatchWork inserts an immutable request only if the source/stage
+// has no earlier owner. Changed evidence must first settle the earlier work.
+func (d *DB) ClaimSourceBatchWork(work SourceBatchWork) (SourceBatchWork, bool, error) {
+	if work.SourceID == "" || work.Stage == "" || work.InputKey == "" || work.RequestKey == "" || work.Payload == "" {
+		return SourceBatchWork{}, false, fmt.Errorf("source batch work requires a complete identity and snapshot")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return SourceBatchWork{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`INSERT OR IGNORE INTO llm_source_batch_work(source_id,stage,input_key,request_key,payload) VALUES(?,?,?,?,?)`, work.SourceID, work.Stage, work.InputKey, work.RequestKey, work.Payload)
+	if err != nil {
+		return SourceBatchWork{}, false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return SourceBatchWork{}, false, err
+	}
+	current := SourceBatchWork{SourceID: work.SourceID, Stage: work.Stage}
+	if err := tx.QueryRow(`SELECT input_key,request_key,payload FROM llm_source_batch_work WHERE source_id=? AND stage=?`, work.SourceID, work.Stage).Scan(&current.InputKey, &current.RequestKey, &current.Payload); err != nil {
+		return SourceBatchWork{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SourceBatchWork{}, false, err
+	}
+	return current, n == 1, nil
+}
+
+// ResolveSourceBatchWork releases only the exact snapshot and only after its
+// validated answer is durable and no paid job reference remains outstanding.
+func (d *DB) ResolveSourceBatchWork(work SourceBatchWork) (bool, error) {
+	result, err := d.db.Exec(`DELETE FROM llm_source_batch_work WHERE source_id=? AND stage=? AND input_key=? AND request_key=? AND payload=?
+		AND EXISTS (SELECT 1 FROM llm_cache WHERE cache_key=?)
+		AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs WHERE request_key=?)`, work.SourceID, work.Stage, work.InputKey, work.RequestKey, work.Payload, work.RequestKey, work.RequestKey)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 func (d *DB) GetBatchJob(key string) (string, bool, error) {

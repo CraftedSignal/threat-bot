@@ -223,3 +223,88 @@ func TestUncachedBatchClaimIsAtomicAndRejectsExistingResults(t *testing.T) {
 		t.Fatalf("overlap leaked reservation: %v %v", found, err)
 	}
 }
+
+func TestSourceBatchWorkSurvivesRestartAndFencesChangedInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source-work.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := SourceBatchWork{SourceID: "source", Stage: "assembly", InputKey: "input-1", RequestKey: "request-1", Payload: "original snapshot"}
+	if got, acquired, err := db.ClaimSourceBatchWork(original); err != nil || !acquired || got != original {
+		t.Fatalf("initial claim: %+v %v %v", got, acquired, err)
+	}
+	changed := original
+	changed.InputKey, changed.RequestKey, changed.Payload = "input-2", "request-2", "new snapshot"
+	if got, acquired, err := db.ClaimSourceBatchWork(changed); err != nil || acquired || got != original {
+		t.Fatalf("changed input replaced paid work: %+v %v %v", got, acquired, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got, err := db.GetSourceBatchWork("source", "assembly"); err != nil || got == nil || *got != original {
+		t.Fatalf("source work lost on restart: %+v %v", got, err)
+	}
+	if released, err := db.ResolveSourceBatchWork(changed); err != nil || released {
+		t.Fatalf("stale caller released work: %v %v", released, err)
+	}
+	if released, err := db.ResolveSourceBatchWork(original); err != nil || released {
+		t.Fatalf("unsettled work released: %v %v", released, err)
+	}
+	if err := db.PutLLMCache(original.RequestKey, `{"score":4}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutBatchJob([]string{original.RequestKey}, "remote/job"); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := db.ResolveSourceBatchWork(original); err != nil || released {
+		t.Fatalf("active job released: %v %v", released, err)
+	}
+	if err := db.DeleteBatchJob([]string{original.RequestKey}); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := db.ResolveSourceBatchWork(original); err != nil || !released {
+		t.Fatalf("settled work not released: %v %v", released, err)
+	}
+	if got, acquired, err := db.ClaimSourceBatchWork(changed); err != nil || !acquired || got != changed {
+		t.Fatalf("changed source remained blocked: %+v %v %v", got, acquired, err)
+	}
+}
+
+func TestConcurrentSourceBatchClaimsHaveOneOwner(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "source-claim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	results := make(chan SourceBatchWork, 2)
+	acquired := make(chan bool, 2)
+	errs := make(chan error, 2)
+	for _, key := range []string{"first", "second"} {
+		go func(key string) {
+			got, ok, err := db.ClaimSourceBatchWork(SourceBatchWork{SourceID: "source", Stage: "assembly", InputKey: key, RequestKey: key, Payload: key})
+			results <- got
+			acquired <- ok
+			errs <- err
+		}(key)
+	}
+	var got []SourceBatchWork
+	owners := 0
+	for range 2 {
+		got = append(got, <-results)
+		if <-acquired {
+			owners++
+		}
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if owners != 1 || got[0] != got[1] {
+		t.Fatalf("source claims diverged: owners=%d values=%+v", owners, got)
+	}
+}

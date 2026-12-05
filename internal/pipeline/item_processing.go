@@ -135,8 +135,6 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				}
 				return p.deferSourceRefresh(*cp, state, key, refreshErr)
 			}
-			delete(state.RefreshRetries, key)
-			delete(state.RefreshRetryAttempts, key)
 			item = refreshed
 			targetMatches := true
 			if state.MergeDraftID != "" {
@@ -177,6 +175,10 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 						state.GroundingFailure = nil
 					}
 				}
+				// Article and held-primary refresh share one outage backoff.
+				// Clear it only after both required stages have succeeded.
+				delete(state.RefreshRetries, key)
+				delete(state.RefreshRetryAttempts, key)
 				state.Item.Revision = item.Revision
 				state.Item.UpdatedAt = item.UpdatedAt
 				state.PinnedInput = inputEvidence

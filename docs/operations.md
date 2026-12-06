@@ -42,7 +42,7 @@ Read the exact version's release notes, back up state, validate the new configur
 
 Terminal batch output loss retains the original paid-job reference in a
 `review:terminal_output_unavailable:` hold without a schema migration. Use the
-patched operator CLI for reconciliation: version v0.2.38 and earlier cannot
+patched operator CLI for reconciliation: version v0.2.40 and earlier cannot
 unwrap this reason-qualified reference. Those versions also have an invalid
 persisted-answer bypass of the pending-work guard, so recognizing the `review:`
 prefix does not universally preserve inference blocking after rollback. Test

@@ -40,6 +40,15 @@ For a live instance, mount a private config at `/app/config.yaml` read-only, set
 
 Read the exact version's release notes, back up state, validate the new configuration, and test the new binary against a restored copy before switching the live writer. Schema initialization can happen when opening a database; do not assume an older binary can read a database touched by a newer one. Rollback may require restoring the matching backup and then reconciling remote publication that occurred afterward.
 
+Terminal batch output loss retains the original paid-job reference in a
+`review:terminal_output_unavailable:` hold without a schema migration. Use the
+patched operator CLI for reconciliation: version v0.2.40 and earlier cannot
+unwrap this reason-qualified reference. Those versions also have an invalid
+persisted-answer bypass of the pending-work guard, so recognizing the `review:`
+prefix does not universally preserve inference blocking after rollback. Test
+the exact rollback binary against a restored copy containing both the hold and
+an invalid cached answer; retain the paid-job references throughout recovery.
+
 For publishing failures, retain the database/outbox and inspect the configured branch and credential permissions. Restarting allows durable publication retry. Use `bundle drift` and the previewed correction commands to reconcile artifacts; do not reset source state or rewrite IDs as a generic repair.
 
 A completed negative merge assessment retains the source and its selected extraction as an editorial hold. It leaves the canonical draft and publication state unchanged. Identical evidence, processing policy and semantic target do not repeat model calls or warning logs, including after restart. Review the evidence and related draft before making a correction. Changed evidence or policy, or a meaningful change to the target's identity, narrative, accepted claims or status, permits reassessment; polling timestamps and publication bookkeeping alone do not.

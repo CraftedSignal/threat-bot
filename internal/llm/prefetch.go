@@ -311,7 +311,7 @@ func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := c.pendingError(Request{Prompt: prompt, System: system}); err != nil {
+	if err := c.pendingError(Request{Prompt: prompt, System: system}, false); err != nil {
 		return "", err
 	}
 	if answer, ok := c.answer(Request{Prompt: prompt, System: system}); ok {
@@ -334,19 +334,18 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 			c.persistDecoded(ctx, req, out)
 			return nil
 		}
-		// A malformed batch answer must not cost the item; ask the live model.
-		c.logger.Warn("prefetched answer unusable; asking the live model", "error_kind", "decode")
+		c.logger.Warn("prefetched answer unusable", "error_kind", "decode")
 		c.mu.Lock()
 		delete(c.answers, requestKey(req.vertexRequest()))
 		c.mu.Unlock()
 		// Retain the completed association until a valid replacement is durable.
 		// Deleting it now would let another pod buy a new batch while this retry runs.
-		unusableCompletedAnswer = true
+		// An invalid persisted artifact does not prove that the associated paid
+		// job completed. Only an answer returned by this batch run does.
+		unusableCompletedAnswer = answer.batchID != 0
 	}
-	if !unusableCompletedAnswer {
-		if err := c.pendingError(req); err != nil {
-			return err
-		}
+	if err := c.pendingError(req, unusableCompletedAnswer); err != nil {
+		return err
 	}
 	if err := fillFresh(out, func(fresh any) error { return c.live.GenerateJSON(ctx, prompt, system, fresh) }); err != nil {
 		return err
@@ -408,27 +407,38 @@ func fillFresh(out any, fill func(any) error) error {
 	v.Elem().Set(fresh.Elem())
 	return nil
 }
-func (c *PrefetchClient) pendingError(req Request) error {
+func (c *PrefetchClient) pendingError(req Request, completedAnswer bool) error {
 	c.mu.Lock()
 	pending := c.pending[requestKey(req.vertexRequest())]
 	c.mu.Unlock()
-	if pending != nil {
-		return pending
-	}
 	// Cover requests omitted by max_prompts or callers that did not prefetch.
 	if jobs, ok := c.store.(BatchJobStore); ok {
 		ref, exists, err := jobs.GetBatchJob(persistentRequestKey(c.model, req))
+		if err != nil {
+			c.logger.Error("batch state lookup failed; inference blocked", "error_kind", errorKind(err))
+			return pendingRequests([]Request{req}, errors.Join(err, pending))
+		}
 		if exists {
 			state := BatchJobReferenceState(ref)
 			if state == "review_required" || state == "abandoned" {
 				return reviewRequests([]Request{req}, ref, state)
 			}
+			// Completed malformed batch output may fall back live only after a
+			// successful lookup excludes any review or unknown-creation hold.
+			if completedAnswer && pending == nil && state == "remote" && ValidateBatchJobResourceName(ref) == nil {
+				return nil
+			}
 		}
-		if exists || err != nil {
-			return pendingRequests([]Request{req}, err)
+		// A durable review can supersede an earlier in-memory pending result.
+		// Otherwise preserve that result's original cause.
+		if pending != nil {
+			return pending
+		}
+		if exists {
+			return pendingRequests([]Request{req}, nil)
 		}
 	}
-	return nil
+	return pending
 }
 func (c *PrefetchClient) persistDecoded(ctx context.Context, req Request, out any) {
 	ctx = WithCallMetadata(ctx, req.Metadata)

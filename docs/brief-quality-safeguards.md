@@ -193,6 +193,16 @@ to duplicate live inference. An ambiguous creation becomes explicit review after
 one hour; it does not authorize resubmission. Verified reconciliation checks the
 remote display name and uses compare-and-swap. Abandonment keeps a tombstone.
 
+A terminal job with a missing or unusable output directory, missing output
+objects, or no usable matching answer retains the unanswered request keys as
+`review:terminal_output_unavailable:<original-job>`. Returned answers remain
+available; only unanswered keys enter review. The hold survives restart and
+stops automatic provider lookups for those keys. It never authorizes another
+paid inference. An invalid persisted JSON artifact does not prove that the
+associated job completed. Live retry of a malformed returned answer requires
+completion in the current batch result and a successful durable-state check
+that excludes review, abandonment, and unknown creation.
+
 Read-only reporting:
 
 ```sh
@@ -215,7 +225,10 @@ threat-bot -config /path/config.yaml efficiency --keys KEY1,KEY2 --expected-ref 
 ```
 
 Both actions reject stale references. Abandonment does not allow another inference
-for unknown paid work. Editorial publication failures are retained in
+for unknown paid work. Reconciliation of a terminal-output hold can only attach
+the original GET-verified job; it does not restore deleted output or establish
+that the output is usable. Inspect the retained output before reconciling, or
+the next recovery will record the same hold again. Editorial publication failures are retained in
 `pipeline_quarantine` and pending draft review; canonical published corrections
 continue through the existing `drafts amend` preview/compare-and-swap workflow.
 

@@ -97,6 +97,20 @@ type batchJob struct {
 	} `json:"outputInfo"`
 }
 
+// Only a confirmed missing output is terminal for automatic recovery. Other
+// read failures retain their underlying error and remain retryable.
+type batchOutputUnavailableError struct {
+	statusCode           int
+	directoryUnavailable bool
+}
+
+func (e *batchOutputUnavailableError) Error() string {
+	if e.directoryUnavailable {
+		return "terminal batch job has no usable output directory"
+	}
+	return "terminal batch job has no output available"
+}
+
 type batchJobRequest struct {
 	DisplayName  string            `json:"displayName"`
 	Model        string            `json:"model"`
@@ -403,28 +417,42 @@ func (b *VertexBatch) collect(ctx context.Context, job *batchJob, want map[strin
 	dir := job.OutputInfo.GCSOutputDirectory
 	bucket, prefix, ok := parseGCSURI(dir)
 	if !ok {
-		return nil, fmt.Errorf("batch job has no usable output directory")
+		return nil, &batchOutputUnavailableError{directoryUnavailable: true}
 	}
 	objects, err := b.list(ctx, bucket, prefix+"/")
 	if err != nil {
+		if status, ok := HTTPStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+			return nil, &batchOutputUnavailableError{statusCode: status}
+		}
 		return nil, fmt.Errorf("listing batch output: %w", err)
 	}
 	if len(objects) == 0 {
-		return nil, fmt.Errorf("batch job %s wrote no output under %s", job.Name, dir)
+		return nil, &batchOutputUnavailableError{}
 	}
 
 	answers := make(map[string]string, len(want))
 	var tally batchTally
+	var unavailable *batchOutputUnavailableError
 	for _, object := range objects {
 		t, err := b.download(ctx, bucket, object, want, answers)
 		if err != nil {
+			if status, ok := HTTPStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+				unavailable = &batchOutputUnavailableError{statusCode: status}
+				continue
+			}
 			return nil, fmt.Errorf("reading batch output %s: %w", object, err)
 		}
 		tally.add(t)
 	}
+	if unavailable != nil {
+		b.logger.Warn("batch output object unavailable", "job", job.Name, "http_status", unavailable.statusCode)
+	}
 	if tally.failed > 0 || tally.unmatched > 0 || tally.malformed > 0 || len(answers) < len(want) {
-		b.logger.Warn("batch job output incomplete or unmatched; unanswered requests run live", "job", job.Name,
+		b.logger.Warn("batch job output incomplete or unmatched", "job", job.Name,
 			"requested", len(want), "answered", len(answers), "failed", tally.failed, "unmatched", tally.unmatched, "malformed", tally.malformed)
+	}
+	if unavailable != nil {
+		return answers, unavailable
 	}
 	return answers, nil
 }

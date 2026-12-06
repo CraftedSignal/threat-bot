@@ -10,8 +10,12 @@ import (
 )
 
 const (
-	batchReviewPrefix    = "review:"
-	batchAbandonedPrefix = "abandoned:"
+	batchReviewPrefix               = "review:"
+	batchAbandonedPrefix            = "abandoned:"
+	terminalOutputUnavailableReason = "terminal_output_unavailable"
+	// Retain the reason and original paid-job identity across restarts without a
+	// schema migration. Older versions still recognize this as a review hold.
+	batchTerminalOutputReviewPrefix = batchReviewPrefix + terminalOutputUnavailableReason + ":"
 	// BatchCreationReviewAfter bounds automatic attempts to discover an ambiguous
 	// creation. Expiry moves it to manual review; it NEVER authorizes resubmission.
 	BatchCreationReviewAfter = time.Hour
@@ -38,6 +42,9 @@ func (e *BatchReviewError) Error() string {
 }
 func (e *BatchReviewError) Unwrap() error { return e.Pending }
 func reviewRequests(reqs []Request, ref, reason string) *BatchReviewError {
+	if reason == "review_required" && strings.HasPrefix(ref, batchTerminalOutputReviewPrefix) {
+		reason = terminalOutputUnavailableReason
+	}
 	return &BatchReviewError{Reference: ref, Reason: reason, Pending: pendingRequests(reqs, nil)}
 }
 
@@ -57,6 +64,8 @@ func BatchJobReferenceState(ref string) string {
 func originalBatchReference(ref string) string {
 	for {
 		switch {
+		case strings.HasPrefix(ref, batchTerminalOutputReviewPrefix):
+			ref = strings.TrimPrefix(ref, batchTerminalOutputReviewPrefix)
 		case strings.HasPrefix(ref, batchReviewPrefix):
 			ref = strings.TrimPrefix(ref, batchReviewPrefix)
 		case strings.HasPrefix(ref, batchAbandonedPrefix):
@@ -167,4 +176,24 @@ func (b *VertexBatch) requireCreationReview(ctx context.Context, ref string, req
 	}
 	b.logger.ErrorContext(ctx, "batch creation requires manual review", "reference", replacement, "reason", reason, "requests", len(reqs))
 	return nil, reviewRequests(reqs, replacement, reason)
+}
+
+func (b *VertexBatch) requireTerminalOutputReview(ctx context.Context, ref string, job *batchJob, reqs []Request, unavailable *batchOutputUnavailableError) (map[string]string, error) {
+	attrs := []any{"job", ref, "reason", terminalOutputUnavailableReason, "state", job.State, "requests", len(reqs)}
+	if age := time.Since(job.CreateTime); !job.CreateTime.IsZero() && age >= 0 {
+		attrs = append(attrs, "job_age_seconds", int64(age/time.Second))
+	}
+	if unavailable.statusCode != 0 {
+		attrs = append(attrs, "http_status", unavailable.statusCode)
+	}
+	replacement := batchTerminalOutputReviewPrefix + ref
+	if err := swapBatchReference(b.store, b.requestKeys(reqs), ref, replacement); err != nil {
+		if errors.Is(err, ErrBatchJobReferenceChanged) {
+			return nil, pendingRequests(reqs, err)
+		}
+		b.logger.ErrorContext(ctx, "batch review state persistence failed", append(attrs, "error_kind", errorKind(err))...)
+		return nil, reviewRequests(reqs, ref, "review_state_persistence_failed")
+	}
+	b.logger.ErrorContext(ctx, "terminal batch output requires manual review", attrs...)
+	return nil, reviewRequests(reqs, replacement, terminalOutputUnavailableReason)
 }

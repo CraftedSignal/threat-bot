@@ -80,6 +80,8 @@ func TestSourceStatedCVSSLeavesTheLabelWhenItCannotBeAttributed(t *testing.T) {
 		"a CVSS version tag":              {statedCVSSItem(subject, "CVE-2099-7001 (CVSS:3.1) affects Example Server."), statedCVSSBrief},
 		"a CVSS version after a colon":    {statedCVSSItem(subject, "CVE-2099-7001 (CVSS: 4.0) affects Example Server."), statedCVSSBrief},
 		"a CVSS vector":                   {statedCVSSItem(subject, "CVE-2099-7001 (CVSS:4.0/AV:N/AC:L/AT:N/PR:N) affects Example Server."), statedCVSSBrief},
+		"a version run into a digit":      {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 38) affects Example Server."), statedCVSSBrief},
+		"a version run into a score":      {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 3.19.8) affects Example Server."), statedCVSSBrief},
 		"scores of two versions":          {statedCVSSItem(subject, "CVE-2099-7001 (CVSSv3: 7.5, CVSSv4: 9.3) affects Example Server."), statedCVSSBrief},
 		"a version before the score":      {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 4.0, 9.3) affects Example Server."), statedCVSSBrief},
 		"an older version before a score": {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 3.1, 9.8) affects Example Server."), statedCVSSBrief},
@@ -143,9 +145,19 @@ func TestSourceStatedCVSSAppliesOnlyToReports(t *testing.T) {
 		"CERT advisory":              {scraper.RawItem{Source: "ncsc-nl", Title: "Advisory for CVE-2099-7001", Content: stated}, plain, "high"},
 		"news report":                {scraper.RawItem{Source: "securityweek", Title: "Example Server flaw CVE-2099-7001 exploited", Content: stated}, exploited, "medium"},
 		"research blog":              {scraper.RawItem{Source: "rapid7", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "medium"},
-		"unlisted source":            {scraper.RawItem{Source: "example-blog", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "medium"},
+		"social post":                {scraper.RawItem{Source: "reddit-netsec", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "medium"},
+		"CVE in feed metadata":       {scraper.RawItem{Source: "securityweek", Title: "Example Server flaw exploited", Content: stated, Metadata: map[string]string{"cves": "CVE-2099-7001"}}, plain, "medium"},
+		// A source the authority table does not list is of unknown kind; an
+		// unlisted vendor advisory feed must not be read as a report.
+		"unlisted source":       {scraper.RawItem{Source: "example-blog", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "high"},
+		"unlisted vendor feed":  {scraper.RawItem{Source: "palo-alto-networks", Title: "CVE-2099-7001 Example Server: request smuggling", Content: stated}, plain, "high"},
+		"detection rule":        {scraper.RawItem{Source: "sigma-hq", Title: "Example Server exploitation of CVE-2099-7001", Content: stated, SigmaRule: &scraper.SigmaRule{Level: "high"}}, plain, "high"},
+		"detection rule source": {scraper.RawItem{Source: "elastic", Title: "Example Server exploitation of CVE-2099-7001", Content: stated}, plain, "high"},
+		// The article declares no CVE, so its subjects come from the extraction
+		// model. A score quoted for a CVE it picked can belong to a comparison.
+		"subject picked by extraction": {scraper.RawItem{Source: "securityweek", Title: "Example Server flaw exploited", Content: stated}, plain, "high"},
 	} {
-		if got, basis := severityAndBasis(t, p.normalizeSeverity(c.brief, c.item, nil)); got != c.want {
+		if got, basis := severityAndBasis(t, p.normalizeSeverity(c.brief, c.item, &ExtractionResult{CVEs: []string{"CVE-2099-7001"}})); got != c.want {
 			t.Errorf("%s: severity=%q basis=%+v, want %q", name, got, basis, c.want)
 		}
 	}

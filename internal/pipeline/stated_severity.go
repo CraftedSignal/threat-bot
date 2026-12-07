@@ -62,10 +62,11 @@ func cvssBandSource(source string) bool {
 //   - a BSI advisory takes its CERT-Bund title rating;
 //   - an exploit-tracker or oss-security brief without confirmed exploitation
 //     takes the CVSS band all of its primary CVE records agree on;
-//   - a brief from a news, research or other reporting source takes the band
-//     of the CVSS score that source states for each of its subject CVEs
-//     (sourceStatedCVSSBand). Authoritative advisories and KEV entries keep
-//     the model's label, as before.
+//   - a brief from a known news, research or social source takes the band of
+//     the CVSS score that source states for each subject CVE its title or
+//     feed metadata declares (sourceStatedCVSSBand). Authoritative advisories,
+//     KEV entries, detection rules and unlisted sources keep the model's
+//     label, as before.
 //
 // The model's label stands only where the source states no rating. The
 // checker compares severity with exactly these stated ratings, and the repair
@@ -101,7 +102,7 @@ var statedCVSSParenthesis = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})[ \t]*[(
 // and an optional qualitative word. Anything else in the parenthesis (a second
 // score, a list of scores, a vector) leaves it unread, because the score could
 // then belong to another version or another CVE.
-var statedCVSSScore = regexp.MustCompile(`(?i)^\s*CVSS(?:\s*v?\s*(?:2(?:\.0)?|3(?:\.[01])?|4(?:\.0)?))?(?:\s+base)?(\s+score)?\s*(?::|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*(?:/|out\s+of)\s*10(?:\.0)?)?(?:\s*[,;]?\s*(?:critical|high|medium|low)(?:\s+severity)?)?\s*$`)
+var statedCVSSScore = regexp.MustCompile(`(?i)^\s*CVSS(?:\s*v?\s*(?:2(?:\.0)?|3(?:\.[01])?|4(?:\.0)?)\b)?(?:\s+base)?(\s+score)?\s*(?::|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*(?:/|out\s+of)\s*10(?:\.0)?)?(?:\s*[,;]?\s*(?:critical|high|medium|low)(?:\s+severity)?)?\s*$`)
 
 // cvssVersionNumbers are the numbers that name a CVSS version. Without the
 // word "score" ("CVSS 4.0", "CVSS4", "CVSS:3.1"), such a number is taken as
@@ -125,14 +126,17 @@ func statedCVSSBandOf(parenthesis string) string {
 	return cvssBand(score)
 }
 
-// statedCVSSReport reports whether a source's stated CVSS score sets the label.
-// Authoritative advisories (vendors, CERTs, KEV) rate on their own scale or by
-// operational judgement, and exploit trackers and oss-security take the band
-// of their primary records (cvssBandSource); a score quoted in their text does
-// not replace that. News, research and other reports quote the score as the
-// rating of the flaw they cover.
-func statedCVSSReport(source string) bool {
-	return !cvssBandSource(source) && getSourceAuthority(source) < 4
+// statedCVSSReport reports whether a CVSS score quoted in the item's text can
+// set the label: the item is a report from a source known as news, research or
+// social (authority 1 to 3). Authoritative advisories (vendors, CERTs, KEV)
+// rate on their own scale or by operational judgement, exploit trackers and
+// oss-security take the band of their primary records (cvssBandSource), and a
+// detection rule carries its own level. A source the authority table does not
+// list is of unknown kind, for example a vendor advisory feed, and keeps the
+// model's label.
+func statedCVSSReport(item scraper.RawItem) bool {
+	authority := getSourceAuthority(item.Source)
+	return authority >= 1 && authority < 4 && !cvssBandSource(item.Source) && !isDetectionContent(item)
 }
 
 // sourceStatedCVSSBand returns the CVSS band of the scores a report states
@@ -143,18 +147,30 @@ func statedCVSSReport(source string) bool {
 // rest of the brief. A brief about an exploited flaw rated 9.3 left its repair
 // labelled "medium" and was held on exactly that finding.
 //
-// Only a score attached to a subject CVE counts: the score of a CVE the source
-// merely cross-references says nothing about the brief. A subject without a
-// readable score, a score outside the scale, or scores in different bands
-// yield "", which leaves the label to the model as before. The label is then
-// hidden from the checker, so a doubtful reading is never used.
+// Only a score attached to a subject CVE counts, and only for a subject the
+// item itself declares in its title or feed metadata: the score of a CVE the
+// source merely cross-references says nothing about the brief, and a subject
+// the extraction model picked from the body can be such a cross-reference. A
+// subject without a readable score, a score outside the scale, or scores in
+// different bands yield "", which leaves the label to the model as before.
+// The label set here is hidden from the checker, so a doubtful reading is
+// never used.
 func sourceStatedCVSSBand(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) string {
-	if !statedCVSSReport(item.Source) {
+	if !statedCVSSReport(item) {
 		return ""
 	}
 	subjects := groundingPrimaryCVEs(item, extraction, briefYAML)
 	if len(subjects) == 0 {
 		return ""
+	}
+	declared := map[string]bool{}
+	for _, id := range ExtractCVEsFromText(item.Title, item.Metadata["cve"]+" "+item.Metadata["cves"]) {
+		declared[id] = true
+	}
+	for _, id := range subjects {
+		if !declared[id] {
+			return ""
+		}
 	}
 	stated := map[string]string{}
 	disputed := map[string]bool{}

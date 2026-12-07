@@ -33,9 +33,11 @@ Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
 rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
 CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234
 (CVSS score: 9.3)") the pipeline sets it after every assembly and repair, so the
-model cannot override it. Only news, research and other reporting sources take
-a score from their text: authoritative advisories and KEV entries keep their own
-handling. The score of a CVE the source only cross-references is not used, and
+model cannot override it. Only known news, research and social sources take a
+score from their text, and only for a CVE their title or feed metadata names:
+authoritative advisories, KEV entries, detection rules and sources the authority
+table does not list keep their own handling. The score of a CVE the source only
+cross-references is not used, and
 the label stays with the model when subjects' stated scores fall in different
 bands or a parenthesis cannot be read as one score (a list of scores, two
 scores, or only a CVSS version such as "CVSS 4.0"). The pure denial-of-service

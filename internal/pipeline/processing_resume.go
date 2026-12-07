@@ -37,8 +37,13 @@ type processingCandidate struct {
 	Issues                 []string
 	GroundingFindingPolicy string
 	GroundingIssueHistory  []string
-	GroundingAttemptCount  int
-	GroundingRecheckFailed bool
+	// Identities of the findings a repair was already asked to fix. A finding
+	// that survives its repair is not repaired again; one a re-check raises
+	// for the first time is. Empty in checkpoints written before this record
+	// existed.
+	GroundingRepairedIssues []string `yaml:",omitempty"`
+	GroundingAttemptCount   int
+	GroundingRecheckFailed  bool
 	// Retains the need to check sanitized Sploitus evidence across restarts.
 	SploitusPoCRecheckPending bool `yaml:",omitempty"`
 	CNAEndpointRecheckPending bool `yaml:",omitempty"`
@@ -66,6 +71,19 @@ type processingCandidate struct {
 	// newer input or policy supersedes it before a revision hold is created.
 	PreviousReviewCheckpoint string            `yaml:",omitempty"`
 	SupersededReviewInputs   []scraper.RawItem `yaml:",omitempty"`
+}
+
+// groundingPassed clears what the grounding rounds recorded once the brief
+// has passed its check, so a later check of the same candidate starts clean.
+func (s *processingCandidate) groundingPassed(briefYAML string) {
+	s.Issues = nil
+	s.GroundingIssueHistory = nil
+	s.GroundingRepairedIssues = nil
+	s.GroundingAttemptCount = 0
+	s.GroundingRecheckFailed = false
+	s.SploitusPoCRecheckPending = false
+	s.CNAEndpointRecheckPending = false
+	s.BriefYAML = briefYAML
 }
 
 // trackGroundingIssueCycle records stable identities for rejected grounding

@@ -34,16 +34,20 @@ const statedCVSSBrief = "title: 'Example Server: request smuggling (CVE-2099-700
 
 func TestSourceStatedCVSSForms(t *testing.T) {
 	for statement, want := range map[string]string{
-		"CVE-2099-7001 (CVSS score: 9.3)":                "critical",
-		"CVE-2099-7001 (CVSS score of 8.8)":              "high",
-		"CVE-2099-7001 (CVSS 6.5)":                       "medium",
-		"CVE-2099-7001 (CVSS: 3.1)":                      "low",
-		"CVE-2099-7001 (CVSS v3.1: 9.8)":                 "critical",
-		"CVE-2099-7001 (CVSS v4 score: 7.0)":             "high",
-		"CVE-2099-7001 (CVSSv3 base score 4.0/10)":       "medium",
-		"cve-2099-7001 [cvss score: 10.0]":               "critical",
-		"CVE-2099-7001 (CVSS score: 9.3, critical)":      "critical",
-		"CVE-2099-7001\u00a0(CVSS\u00a0score:\u00a09.3)": "critical",
+		"CVE-2099-7001 (CVSS score: 9.3)":                    "critical",
+		"CVE-2099-7001 (CVSS score of 8.8)":                  "high",
+		"CVE-2099-7001 (CVSS 6.5)":                           "medium",
+		"CVE-2099-7001 (CVSS: 3.1)":                          "low",
+		"CVE-2099-7001 (CVSS v3.1: 9.8)":                     "critical",
+		"CVE-2099-7001 (CVSS v4 score: 7.0)":                 "high",
+		"CVE-2099-7001 (CVSSv3 base score 4.0/10)":           "medium",
+		"cve-2099-7001 [cvss score: 10.0]":                   "critical",
+		"CVE-2099-7001 (CVSS score: 9.3, critical)":          "critical",
+		"CVE-2099-7001\u00a0(CVSS\u00a0score:\u00a09.3)":     "critical",
+		"CVE-2099-7001 (CVSS 4.0 score: 9.3)":                "critical",
+		"CVE-2099-7001 (CVSS 3.1: 9.8)":                      "critical",
+		"CVE-2099-7001 (CVSS score: 7.5 out of 10)":          "high",
+		"CVE-2099-7001 (CVSS score: 9.8, Critical severity)": "critical",
 	} {
 		item := statedCVSSItem("Example Server flaw CVE-2099-7001 disclosed", "The flaw is tracked as "+statement+" and affects Example Server.")
 		got, basis := severityAndBasis(t, (&Pipeline{}).normalizeSeverity(statedCVSSBrief, item, nil))
@@ -69,6 +73,14 @@ func TestSourceStatedCVSSLeavesTheLabelWhenItCannotBeAttributed(t *testing.T) {
 		"two bands for one CVE":           {statedCVSSItem(subject, "CVE-2099-7001 (CVSS score: 9.3) was first rated lower: CVE-2099-7001 (CVSS score: 8.1)."), statedCVSSBrief},
 		"score outside the scale":         {statedCVSSItem(subject, "CVE-2099-7001 (CVSS score: 93) affects Example Server."), statedCVSSBrief},
 		"a CVSS version, not a score":     {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 3.1 vector AV:N/AC:L) affects Example Server."), statedCVSSBrief},
+		"a bare CVSS version":             {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 4.0) affects Example Server."), statedCVSSBrief},
+		"a bare CVSS version, joined":     {statedCVSSItem(subject, "CVE-2099-7001 (CVSS4) affects Example Server."), statedCVSSBrief},
+		"a version before the score":      {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 4.0, 9.3) affects Example Server."), statedCVSSBrief},
+		"an older version before a score": {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 3.1, 9.8) affects Example Server."), statedCVSSBrief},
+		"a version before a vector":       {statedCVSSItem(subject, "CVE-2099-7001 (CVSS 3.1; AV:N/AC:L/PR:N) affects Example Server."), statedCVSSBrief},
+		"a list of scores":                {statedCVSSItem(subject, "CVE-2099-7003, CVE-2099-7002 and CVE-2099-7001 (CVSS scores: 5.3, 6.5 and 9.8) affect Example Server."), statedCVSSBrief},
+		"two scores for one CVE":          {statedCVSSItem(subject, "CVE-2099-7001 (CVSS v2 score: 5.0, CVSS v3 score: 9.8) affects Example Server."), statedCVSSBrief},
+		"a score on the next line":        {statedCVSSItem(subject, "Example Server: CVE-2099-7001\n(CVSS 5.3) Example Client: CVE-2099-6001"), statedCVSSBrief},
 		"subjects in different bands":     {statedCVSSItem("Example Server flaws CVE-2099-7001 and CVE-2099-7002", "CVE-2099-7001 (CVSS score: 9.8) and CVE-2099-7002 (CVSS score: 6.5)."), twoBrief},
 		"one subject without a score":     {statedCVSSItem("Example Server flaws CVE-2099-7001 and CVE-2099-7002", "CVE-2099-7001 (CVSS score: 9.8) and CVE-2099-7002."), twoBrief},
 		"subject the brief does not name": {statedCVSSItem(subject, "CVE-2099-7001 (CVSS score: 9.3)."), "title: 'Example Server: request smuggling'\nseverity: low\n"},
@@ -102,6 +114,33 @@ func TestSourceStatedCVSSKeepsExistingPrecedence(t *testing.T) {
 	} {
 		if got, _ := severityAndBasis(t, p.normalizeSeverity(c.brief, c.item, nil)); got != c.want {
 			t.Errorf("%s: severity=%q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// Advisories rate on their own scale, and exploit trackers and KEV entries
+// take their label from records or operational judgement. A score quoted in
+// their text does not replace that handling; only reports do.
+func TestSourceStatedCVSSAppliesOnlyToReports(t *testing.T) {
+	const stated = "CVE-2099-7001 (CVSS score: 6.5) affects Example Server."
+	exploited := "title: 'Example Server: request smuggling (CVE-2099-7001)'\nseverity: critical\ncves:\n  - CVE-2099-7001\nexploitation_evidence:\n  status: confirmed_active\n  source_url: https://vendor.example/advisory\n"
+	plain := "title: 'Example Server: request smuggling (CVE-2099-7001)'\nseverity: high\ncves:\n  - CVE-2099-7001\n"
+	p := statedSeverityPipeline(map[string]float64{"CVE-2099-7001": 6.5})
+	for name, c := range map[string]struct {
+		item  scraper.RawItem
+		brief string
+		want  string
+	}{
+		"exploit tracker, exploited": {scraper.RawItem{Source: "sploitus", Title: "Exploit for CVE-2099-7001", Content: stated}, exploited, "critical"},
+		"KEV entry":                  {scraper.RawItem{Source: "cisa-kev", Title: "CVE-2099-7001 Example Server", Content: stated, Metadata: map[string]string{"cve": "CVE-2099-7001"}}, exploited, "critical"},
+		"vendor advisory":            {scraper.RawItem{Source: "msrc", Title: "CVE-2099-7001 Example Server Elevation of Privilege", Content: stated}, plain, "high"},
+		"CERT advisory":              {scraper.RawItem{Source: "ncsc-nl", Title: "Advisory for CVE-2099-7001", Content: stated}, plain, "high"},
+		"news report":                {scraper.RawItem{Source: "securityweek", Title: "Example Server flaw CVE-2099-7001 exploited", Content: stated}, exploited, "medium"},
+		"research blog":              {scraper.RawItem{Source: "rapid7", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "medium"},
+		"unlisted source":            {scraper.RawItem{Source: "example-blog", Title: "Example Server flaw CVE-2099-7001", Content: stated}, plain, "medium"},
+	} {
+		if got, basis := severityAndBasis(t, p.normalizeSeverity(c.brief, c.item, nil)); got != c.want {
+			t.Errorf("%s: severity=%q basis=%+v, want %q", name, got, basis, c.want)
 		}
 	}
 }

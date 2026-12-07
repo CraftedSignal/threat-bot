@@ -459,8 +459,7 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	// tombstone stays, so its request can never be answered: deferring the
 	// item again would revisit it every few minutes without end. Record the
 	// decision once and consume the item.
-	var review *llm.BatchReviewError
-	if errors.As(err, &review) && review.Reason == "abandoned" {
+	if review, abandoned := llm.AbandonedBatchWork(err); abandoned {
 		if dropErr := p.dropAbandonedBatchItem(item); dropErr != nil {
 			p.decisions.record(outcomeFailed)
 			p.logger.Error("pipeline error", "source_id", item.SourceID,

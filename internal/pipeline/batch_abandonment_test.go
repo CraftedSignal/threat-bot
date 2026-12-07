@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,7 +16,7 @@ import (
 
 const abandonedBatchReference = "abandoned:review:terminal_output_unavailable:projects/p/locations/eu/batchPredictionJobs/1"
 
-func batchReviewPipeline(t *testing.T, review *llm.BatchReviewError, logs *bytes.Buffer) (*Pipeline, func() int, func()) {
+func batchReviewPipeline(t *testing.T, review error, logs *bytes.Buffer) (*Pipeline, func() int, func()) {
 	t.Helper()
 	db := mustOpenTestDB(t)
 	extractions := 0
@@ -84,5 +85,30 @@ func TestItemHeldForBatchReviewStaysDeferred(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"error_class":"batch_pending"`) {
 		t.Fatalf("missing deferral diagnostic: %s", logs.String())
+	}
+}
+
+// A prefetch round keeps one pending error for all of its requests, and its
+// cause carries every hold of the round. An item that only waits for a running
+// job returns that shared error: the abandonment inside it belongs to another
+// item, so this one stays deferred.
+func TestItemSharingARoundWithAbandonedWorkStaysDeferred(t *testing.T) {
+	var logs bytes.Buffer
+	abandoned := &llm.BatchReviewError{Reference: abandonedBatchReference, Reason: "abandoned", Pending: &llm.PendingBatchError{Keys: []string{"abandoned"}}}
+	round := &llm.PendingBatchError{Keys: []string{"abandoned", "running"}, Cause: errors.Join(abandoned, &llm.PendingBatchError{Keys: []string{"running"}})}
+	p, _, closeDB := batchReviewPipeline(t, round, &logs)
+	defer closeDB()
+	item := scraper.RawItem{SourceID: "batch:running", Source: "cisa", Title: "Vendor notice", Content: strings.Repeat("Concrete process telemetry evidence. ", 20), Enriched: true}
+	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	if seen, _ := p.db.HasSeen(item.SourceID); seen {
+		t.Fatal("item waiting for a running job was consumed because another item's work was abandoned")
+	}
+	if _, held, _ := p.db.PipelineQuarantineReason(item.SourceID); held {
+		t.Fatal("item waiting for a running job was quarantined as abandoned")
+	}
+	if strings.Contains(logs.String(), `"error_class":"batch_abandoned"`) || !strings.Contains(logs.String(), `"error_class":"batch_pending"`) {
+		t.Fatalf("item waiting for a running job was not deferred: %s", logs.String())
 	}
 }

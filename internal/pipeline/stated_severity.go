@@ -62,8 +62,10 @@ func cvssBandSource(source string) bool {
 //   - a BSI advisory takes its CERT-Bund title rating;
 //   - an exploit-tracker or oss-security brief without confirmed exploitation
 //     takes the CVSS band all of its primary CVE records agree on;
-//   - any other brief takes the band of the CVSS score its source states for
-//     each of its subject CVEs (sourceStatedCVSSBand).
+//   - a brief from a news, research or other reporting source takes the band
+//     of the CVSS score that source states for each of its subject CVEs
+//     (sourceStatedCVSSBand). Authoritative advisories and KEV entries keep
+//     the model's label, as before.
 //
 // The model's label stands only where the source states no rating. The
 // checker compares severity with exactly these stated ratings, and the repair
@@ -89,13 +91,50 @@ func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem, ext
 	return normalizeDetectionSeverity(briefYAML, item)
 }
 
-// statedCVSSScore matches the CVSS score a source attaches to a CVE ID in a
-// parenthesis directly after it: "CVE-2026-145693 (CVSS score: 9.3)", "(CVSS
-// v3.1: 9.8)", "[CVSS 7.5/10]". A CVSS version needs its "v", so "(CVSS 3.1
-// vector ...)" is not read as a score of 3.1.
-var statedCVSSScore = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})\s*[(\[]\s*CVSS(?:\s*v\s?\d(?:\.\d)?)?(?:\s+base)?(?:\s+scores?)?\s*(?::|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*/\s*10)?\s*[)\],;]`)
+// statedCVSSParenthesis finds a parenthesis or bracket that directly follows a
+// CVE ID on the same line: "CVE-2026-145693 (CVSS score: 9.3)". A score on the
+// next line belongs to whatever that line describes.
+var statedCVSSParenthesis = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})[ \t]*[(\[]([^()\[\]\n]{1,60})[)\]]`)
 
-// sourceStatedCVSSBand returns the CVSS band of the scores the source states
+// statedCVSSScore reads the whole content of such a parenthesis as one CVSS
+// score: an optional CVSS version, "base", "score" and a separator, the score,
+// and an optional qualitative word. Anything else in the parenthesis (a second
+// score, a list of scores, a vector) leaves it unread, because the score could
+// then belong to another version or another CVE.
+var statedCVSSScore = regexp.MustCompile(`(?i)^\s*CVSS(?:\s*v?\s*(?:2(?:\.0)?|3(?:\.[01])?|4(?:\.0)?))?(?:\s+base)?(\s+score)?\s*(:|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*(?:/|out\s+of)\s*10(?:\.0)?)?(?:\s*[,;]?\s*(?:critical|high|medium|low)(?:\s+severity)?)?\s*$`)
+
+// cvssVersionNumbers are the numbers that name a CVSS version. Written bare
+// after "CVSS" ("CVSS 4.0", "CVSS4"), such a number is the version, not a score.
+var cvssVersionNumbers = map[string]bool{"2": true, "2.0": true, "3": true, "3.0": true, "3.1": true, "4": true, "4.0": true}
+
+// statedCVSSBandOf returns the band of the single CVSS score a parenthesis
+// states, or "" when it states none that can be read without doubt.
+func statedCVSSBandOf(parenthesis string) string {
+	m := statedCVSSScore.FindStringSubmatch(parenthesis)
+	if m == nil {
+		return ""
+	}
+	if m[1] == "" && m[2] == "" && cvssVersionNumbers[m[3]] {
+		return ""
+	}
+	score, err := strconv.ParseFloat(m[3], 64)
+	if err != nil {
+		return ""
+	}
+	return cvssBand(score)
+}
+
+// statedCVSSReport reports whether a source's stated CVSS score sets the label.
+// Authoritative advisories (vendors, CERTs, KEV) rate on their own scale or by
+// operational judgement, and exploit trackers and oss-security take the band
+// of their primary records (cvssBandSource); a score quoted in their text does
+// not replace that. News, research and other reports quote the score as the
+// rating of the flaw they cover.
+func statedCVSSReport(source string) bool {
+	return !cvssBandSource(source) && getSourceAuthority(source) < 4
+}
+
+// sourceStatedCVSSBand returns the CVSS band of the scores a report states
 // for the brief's subject CVEs (groundingPrimaryCVEs). News reports write the
 // score next to the CVE they cover ("tracked as CVE-2026-145693 (CVSS score:
 // 9.3)"); the writer is told to use that band and the checker holds a brief
@@ -105,9 +144,13 @@ var statedCVSSScore = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})\s*[(\[]\s*CVS
 //
 // Only a score attached to a subject CVE counts: the score of a CVE the source
 // merely cross-references says nothing about the brief. A subject without a
-// stated score, a score outside the scale, or scores in different bands yield
-// "", which leaves the label to the model as before.
+// readable score, a score outside the scale, or scores in different bands
+// yield "", which leaves the label to the model as before. The label is then
+// hidden from the checker, so a doubtful reading is never used.
 func sourceStatedCVSSBand(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) string {
+	if !statedCVSSReport(item.Source) {
+		return ""
+	}
 	subjects := groundingPrimaryCVEs(item, extraction, briefYAML)
 	if len(subjects) == 0 {
 		return ""
@@ -116,12 +159,11 @@ func sourceStatedCVSSBand(item scraper.RawItem, extraction *ExtractionResult, br
 	disputed := map[string]bool{}
 	// Fetched article text keeps the page's non-breaking spaces.
 	text := strings.NewReplacer("\u00a0", " ", "\u202f", " ").Replace(item.Title + "\n" + groundingSource(item))
-	for _, m := range statedCVSSScore.FindAllStringSubmatch(text, -1) {
-		id := strings.ToUpper(m[1])
-		band := ""
-		if score, err := strconv.ParseFloat(m[2], 64); err == nil {
-			band = cvssBand(score)
+	for _, m := range statedCVSSParenthesis.FindAllStringSubmatch(text, -1) {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(m[2])), "cvss") {
+			continue
 		}
+		id, band := strings.ToUpper(m[1]), statedCVSSBandOf(m[2])
 		if prior, seen := stated[id]; seen && prior != band {
 			disputed[id] = true
 		}

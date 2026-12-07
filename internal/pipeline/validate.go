@@ -307,8 +307,9 @@ var dosSignals = []string{
 // dosWordSignals are the single-word DoS signals. They match whole words:
 // as substrings "hang" was found in "Exchange" and "change", so a critical
 // brief about Microsoft Exchange without an escalation phrase was capped to
-// medium as a pure denial of service.
-var dosWordSignals = regexp.MustCompile(`\b(?:crash(?:es|ed|ing)?|hang(?:s|ing)?|freez(?:e|es|ing))\b`)
+// medium as a pure denial of service. The forms are the ones the substrings
+// "crash", "hang" and "freeze" matched as words, so the cap only got narrower.
+var dosWordSignals = regexp.MustCompile(`\b(?:crash(?:es|ed|ing)?|hang(?:s|ed|ing)?|freezes?)\b`)
 
 // escalationSignals are phrases that indicate the vulnerability is more than
 // plain DoS — presence of any disables the downgrade.

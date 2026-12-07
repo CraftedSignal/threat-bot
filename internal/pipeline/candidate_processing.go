@@ -41,6 +41,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		// existing durable attempt budget instead of buying a new assembly.
 		state.Issues = nil
 		state.GroundingIssueHistory = nil
+		state.GroundingRepairedIssues = nil
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
 	if hasStaleCNAFinding(state) || state.CNAEndpointRecheckPending {
@@ -87,7 +88,18 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 	}
 	if state.GroundingRecheckFailed && len(state.Issues) > 0 {
-		_, repeated := trackGroundingIssueCycle(state.GroundingIssueHistory, state.Issues)
+		// A retained finding that a repair was already asked to fix has
+		// survived that repair: quarantine it without more paid work. One the
+		// re-check raised for the first time has never been repaired and gets
+		// its one repair below, within the attempt budget.
+		repairedBefore := state.GroundingRepairedIssues
+		if len(repairedBefore) == 0 {
+			// A checkpoint written before repaired findings were recorded
+			// cannot show which case it is. Its finding is in the history the
+			// failed re-check wrote, so it keeps the earlier outcome.
+			repairedBefore = state.GroundingIssueHistory
+		}
+		_, repeated := trackGroundingIssueCycle(repairedBefore, state.Issues)
 		if repeated {
 			attempts := max(1, state.GroundingAttemptCount)
 			p.logger.Warn("quarantining repeated grounding finding", "source_id", state.Item.SourceID, "attempt", attempts, "issues", state.Issues)
@@ -268,6 +280,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
 		state.Issues = groundingResult.Issues
+		// Record what this repair is asked to fix, so a re-check that raises
+		// the same finding again can be told from one that raises a new one.
+		state.GroundingRepairedIssues, _ = trackGroundingIssueCycle(state.GroundingRepairedIssues, groundingResult.Issues)
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
@@ -357,13 +372,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return fmt.Errorf("clearing grounding attempts: %w", err)
 	}
 
-	state.Issues = nil
-	state.GroundingIssueHistory = nil
-	state.GroundingAttemptCount = 0
-	state.GroundingRecheckFailed = false
-	state.SploitusPoCRecheckPending = false
-	state.CNAEndpointRecheckPending = false
-	state.BriefYAML = cleanedYAML
+	state.groundingPassed(cleanedYAML)
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
 	}

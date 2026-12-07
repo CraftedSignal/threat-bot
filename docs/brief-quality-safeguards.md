@@ -144,6 +144,10 @@ rather than on every intake cycle.
 Grounding attempts, including provider errors, consume a persistent bounded
 budget. The default is five passes with 15 minutes between failed passes. Retry
 resumes the candidate and known failed verdict rather than repeating assembly.
+Each finding is repaired once. The candidate records the findings every repair
+was asked to fix: a retained finding among them has survived its repair and is
+quarantined when the retry comes due, without another model call, while a
+finding the re-check raised for the first time gets one repair and one re-check.
 Successful processing clears the live counter while retaining 90 days of history.
 A revision of a source that already backs a canonical brief never replaces its
 narrative automatically. A revision that keeps the title and text the brief

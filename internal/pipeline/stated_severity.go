@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -60,7 +61,9 @@ func cvssBandSource(source string) bool {
 //     handling in normalizeDetectionSeverity, as does the pipeline's "rumour";
 //   - a BSI advisory takes its CERT-Bund title rating;
 //   - an exploit-tracker or oss-security brief without confirmed exploitation
-//     takes the CVSS band all of its primary CVE records agree on.
+//     takes the CVSS band all of its primary CVE records agree on;
+//   - any other brief takes the band of the CVSS score its source states for
+//     each of its subject CVEs (sourceStatedCVSSBand).
 //
 // The model's label stands only where the source states no rating. The
 // checker compares severity with exactly these stated ratings, and the repair
@@ -80,7 +83,59 @@ func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem, ext
 			return setSeverityBasis(setBriefSeverity(briefYAML, band), SeverityBasis{Kind: SeveritySourceCVSS, Source: recordSource, SourceURL: "https://nvd.nist.gov/vuln/detail/" + id, Rule: "primary-cve-cvss-band/v1"})
 		}
 	}
+	if band := sourceStatedCVSSBand(item, extraction, briefYAML); band != "" {
+		return setSeverityBasis(setBriefSeverity(briefYAML, band), SeverityBasis{Kind: SeveritySourceCVSS, Source: item.Source, SourceURL: item.URL, Rule: "source-stated-cvss-band/v1"})
+	}
 	return normalizeDetectionSeverity(briefYAML, item)
+}
+
+// statedCVSSScore matches the CVSS score a source attaches to a CVE ID in a
+// parenthesis directly after it: "CVE-2026-145693 (CVSS score: 9.3)", "(CVSS
+// v3.1: 9.8)", "[CVSS 7.5/10]". A CVSS version needs its "v", so "(CVSS 3.1
+// vector ...)" is not read as a score of 3.1.
+var statedCVSSScore = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})\s*[(\[]\s*CVSS(?:\s*v\s?\d(?:\.\d)?)?(?:\s+base)?(?:\s+scores?)?\s*(?::|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*/\s*10)?\s*[)\],;]`)
+
+// sourceStatedCVSSBand returns the CVSS band of the scores the source states
+// for the brief's subject CVEs (groundingPrimaryCVEs). News reports write the
+// score next to the CVE they cover ("tracked as CVE-2026-145693 (CVSS score:
+// 9.3)"); the writer is told to use that band and the checker holds a brief
+// whose label differs from it, but the repair step rewrites the label with the
+// rest of the brief. A brief about an exploited flaw rated 9.3 left its repair
+// labelled "medium" and was held on exactly that finding.
+//
+// Only a score attached to a subject CVE counts: the score of a CVE the source
+// merely cross-references says nothing about the brief. A subject without a
+// stated score, a score outside the scale, or scores in different bands yield
+// "", which leaves the label to the model as before.
+func sourceStatedCVSSBand(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) string {
+	subjects := groundingPrimaryCVEs(item, extraction, briefYAML)
+	if len(subjects) == 0 {
+		return ""
+	}
+	stated := map[string]string{}
+	disputed := map[string]bool{}
+	// Fetched article text keeps the page's non-breaking spaces.
+	text := strings.NewReplacer("\u00a0", " ", "\u202f", " ").Replace(item.Title + "\n" + groundingSource(item))
+	for _, m := range statedCVSSScore.FindAllStringSubmatch(text, -1) {
+		id := strings.ToUpper(m[1])
+		band := ""
+		if score, err := strconv.ParseFloat(m[2], 64); err == nil {
+			band = cvssBand(score)
+		}
+		if prior, seen := stated[id]; seen && prior != band {
+			disputed[id] = true
+		}
+		stated[id] = band
+	}
+	band := ""
+	for _, id := range subjects {
+		b := stated[id]
+		if b == "" || disputed[id] || (band != "" && b != band) {
+			return ""
+		}
+		band = b
+	}
+	return band
 }
 
 // primaryCVSSBand returns the CVSS band shared by every primary CVE record of

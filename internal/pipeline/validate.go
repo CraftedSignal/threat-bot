@@ -294,9 +294,6 @@ var dosSignals = []string{
 	" dos.",
 	" dos,",
 	"(dos)",
-	"crash",
-	"hang",
-	"freeze",
 	"resource exhaustion",
 	"memory exhaustion",
 	"cpu exhaustion",
@@ -306,6 +303,12 @@ var dosSignals = []string{
 	"infinite loop",
 	"reachable assertion",
 }
+
+// dosWordSignals are the single-word DoS signals. They match whole words:
+// as substrings "hang" was found in "Exchange" and "change", so a critical
+// brief about Microsoft Exchange without an escalation phrase was capped to
+// medium as a pure denial of service.
+var dosWordSignals = regexp.MustCompile(`\b(?:crash(?:es|ed|ing)?|hang(?:s|ing)?|freez(?:e|es|ing))\b`)
 
 // escalationSignals are phrases that indicate the vulnerability is more than
 // plain DoS — presence of any disables the downgrade.
@@ -362,7 +365,7 @@ func isPureDoS(title, summary, content string, tags []string) bool {
 		haystack += " " + strings.ToLower(t)
 	}
 
-	hasDoS := false
+	hasDoS := dosWordSignals.MatchString(haystack)
 	for _, s := range dosSignals {
 		if strings.Contains(haystack, s) {
 			hasDoS = true

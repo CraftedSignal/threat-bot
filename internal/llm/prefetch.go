@@ -295,6 +295,46 @@ func (c *PrefetchClient) CachedJSON(ctx context.Context, prompt, system string, 
 	return ok && reader.CachedJSON(ctx, prompt, system, out)
 }
 
+// LookupCachedJSON checks batch answers and outstanding work before the durable
+// cache. It does not consume, persist, submit, or settle a batch result.
+func (c *PrefetchClient) LookupCachedJSON(ctx context.Context, prompt, system string, out any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	target := reflect.ValueOf(out)
+	if !target.IsValid() || target.Kind() != reflect.Pointer || target.IsNil() {
+		return false, fmt.Errorf("model response target must be a non-nil pointer")
+	}
+	req := Request{Prompt: prompt, System: system, JSON: true, Schema: jsonResponseSchema(out)}
+	if answer, ok := c.answer(req); ok {
+		var decoded any
+		if err := unmarshalJSON(answer.text, &decoded); err != nil || decoded == nil {
+			return false, ErrJSONCacheInvalid
+		}
+		fresh := reflect.New(target.Elem().Type())
+		if err := decodeInto(answer.text, fresh.Interface()); err != nil {
+			return false, ErrJSONCacheInvalid
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		target.Elem().Set(fresh.Elem())
+		return true, nil
+	}
+	err := c.pendingError(req)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if err != nil {
+		return false, err
+	}
+	reader, ok := c.live.(JSONCacheLookup)
+	if !ok {
+		return false, ErrJSONCacheUnsupported
+	}
+	return reader.LookupCachedJSON(ctx, prompt, system, out)
+}
+
 // CachedStructured passes a cache-only assembly lookup through the wrapper.
 func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
 	reader, ok := c.live.(StructuredCacheReader)

@@ -15,6 +15,20 @@ var certBundRating = regexp.MustCompile(`(?i)\[(niedrig|mittel|hoch|kritisch)\]`
 
 var certBundSeverity = map[string]string{"niedrig": "low", "mittel": "medium", "hoch": "high", "kritisch": "critical"}
 
+// certBundRatingRule names the severity basis of a label taken from that
+// title rating.
+const certBundRatingRule = "cert-bund-rating/v1"
+
+// soleCertBundRating returns the severity of the one CERT-Bund rating a text
+// states, or "" when it states none or more than one.
+func soleCertBundRating(text string) string {
+	matches := certBundRating.FindAllStringSubmatch(text, -1)
+	if len(matches) != 1 {
+		return ""
+	}
+	return certBundSeverity[strings.ToLower(matches[0][1])]
+}
+
 // certBundTitleSeverity returns the severity a BSI advisory states in its
 // title, or "" for any other source or a title without a rating.
 func certBundTitleSeverity(item scraper.RawItem) string {
@@ -79,7 +93,7 @@ func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem, ext
 		return normalizeDetectionSeverity(briefYAML, item)
 	}
 	if rating := certBundTitleSeverity(item); rating != "" {
-		return setSeverityBasis(setBriefSeverity(briefYAML, rating), SeverityBasis{Kind: SeveritySourceRating, Source: item.Source, SourceURL: item.URL, Rule: "cert-bund-rating/v1"})
+		return setSeverityBasis(setBriefSeverity(briefYAML, rating), SeverityBasis{Kind: SeveritySourceRating, Source: item.Source, SourceURL: item.URL, Rule: certBundRatingRule})
 	}
 	if cvssBandSource(item.Source) && !confirmedExploitationEvidence(briefYAML) {
 		if band, id, recordSource := p.primaryCVSSBand(item, extraction, briefYAML); band != "" {

@@ -33,7 +33,13 @@ Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
 rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
 CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234
 (CVSS score: 9.3)") the pipeline sets it after every assembly and repair, so the
-model cannot override it. Only known news, research and social sources take a
+model cannot override it. The grounding checker judges a brief without the
+labels the pipeline derives, except the CERT-Bund rating: it reads that rating
+in the advisory title and reported a brief without it as omitting the source's
+rating. A material omission on `severity` whose cited passage states the title's
+rating is dropped when the brief carries it; such a finding is identified by its
+field and cited evidence, never by the wording of its reason. Only known
+news, research and social sources take a
 score from their text, and only for a CVE their title or feed metadata names:
 authoritative advisories, KEV entries, detection rules and sources the authority
 table does not list keep their own handling. The score of a CVE the source only

@@ -114,7 +114,7 @@ func redHatGapBrief(t *testing.T, p *Pipeline, item scraper.RawItem, products ..
 	if err != nil {
 		t.Fatal(err)
 	}
-	withGap := p.injectSourceRanges(string(brief), item)
+	withGap := p.injectSourceRanges(string(brief), item, nil)
 	if !strings.Contains(withGap, "cannot be mapped safely") {
 		t.Fatalf("fixture must carry the machine scope gap:\n%s", withGap)
 	}
@@ -164,7 +164,7 @@ func TestVersionOmissionCoveredByRecordedScopeGapIsDropped(t *testing.T) {
 			checker := NewGroundingChecker(scriptedGroundingLLM{report: groundingReport{Issues: []groundingIssue{{
 				Kind: groundingKindMaterialOmission, Field: tc.field, Subject: tc.subject, SourceQuote: tc.quote, Reason: tc.reason,
 			}}}}).WithLogger(slog.New(slog.NewTextHandler(&logs, nil)))
-			got, err := checker.Check(context.Background(), item.Title, p.groundingEvidence(item, brief), groundingView(brief, item.URL))
+			got, err := checker.Check(context.Background(), item.Title, p.groundingEvidence(item, nil, brief), groundingView(brief, item.URL))
 			if err != nil {
 				t.Fatal(err)
 			}

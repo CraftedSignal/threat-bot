@@ -140,16 +140,18 @@ func TestAssemblyEvidenceKeepsTargetsScopedAndDiscoveryUnmodified(t *testing.T) 
 		t.Fatal("assembly supplement contaminated discovery claim authority")
 	}
 	prompt := (*prompts)[0]
-	for _, want := range []string{`"cve_id":"CVE-2099-4001","product":"Example Harbor"`, `"cve_id":"CVE-2099-4002","product":"Other Product"`} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("lost explicit scope: %s", want)
-		}
+	if want := `"cve_id":"CVE-2099-4001","product":"Example Harbor"`; !strings.Contains(prompt, want) {
+		t.Errorf("lost explicit scope: %s", want)
+	}
+	// The title declares the subject; the body's other CVE is a cross-reference.
+	if strings.Contains(prompt, "Other Product") {
+		t.Fatal("background CVE record became generation evidence")
 	}
 	if strings.Contains(prompt, "unrelated forbidden fix") {
 		t.Fatal("foreign-record fact became generation evidence")
 	}
 	brief := syntheticCompletenessBrief(t, true)
-	checkerEvidence := p.groundingEvidence(item, brief)
+	checkerEvidence := p.groundingEvidence(item, nil, brief)
 	if strings.Contains(checkerEvidence, "Update Other Product") {
 		t.Fatal("neighbor CVE became this brief's verified primary evidence")
 	}
@@ -173,25 +175,31 @@ func TestAssemblyEvidenceLookupBoundPreservesFallbackAndPriority(t *testing.T) {
 		v.cache[id] = verifiedAssemblyMeta(id, "Product", fmt.Sprintf("scope-%04d", 5000+i))
 	}
 	p, prompts := evidenceAssemblyPipeline(t, v)
-	item := scraper.RawItem{Source: "nvd", Title: "Advisory references " + strings.Join(mentions[:32], " "), Content: strings.Join(mentions, " "), Metadata: map[string]string{"cve_id": "CVE-2099-5039"}}
+	item := scraper.RawItem{Source: "nvd", Title: "Advisory references " + strings.Join(mentions[:32], " "), Content: strings.Join(mentions, " "), Metadata: map[string]string{"cve": "CVE-2099-5039"}}
 	extraction := &ExtractionResult{CVEs: []string{"CVE-2099-5038", "CVE-2099-9999"}}
 	ids := assemblyEvidenceCVEs(item, extraction)
-	if !reflect.DeepEqual(ids[:2], []string{"CVE-2099-5039", "CVE-2099-5038"}) {
+	if !reflect.DeepEqual(ids[:2], []string{"CVE-2099-5039", "CVE-2099-5000"}) {
 		t.Fatalf("subject priority=%v", ids[:2])
 	}
 	if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, extraction, nil); err != nil {
 		t.Fatal(err)
 	}
 	prompt := (*prompts)[0]
-	if !strings.Contains(prompt, "scope-5039") || !strings.Contains(prompt, "scope-5038") || !strings.Contains(prompt, assemblyEvidenceIncomplete) {
+	if !strings.Contains(prompt, "scope-5039") || !strings.Contains(prompt, "scope-5000") || !strings.Contains(prompt, assemblyEvidenceIncomplete) {
 		t.Fatal("bounded evidence lost subject priority or honest partial coverage")
 	}
-	if strings.Contains(prompt, "scope-5037") {
+	// The item declares its subjects, so a body-only CVE is a cross-reference
+	// even when the extraction lists it.
+	if strings.Contains(prompt, "scope-5038") {
+		t.Fatal("body-only CVE of an item that declares its subjects became generation evidence")
+	}
+	// The feed identity and the first 31 title CVEs fill the budget.
+	if strings.Contains(prompt, "scope-5031") {
 		t.Fatal("lookup bound did not constrain appended evidence")
 	}
 	// The independent checker still sees a generated target outside assembly's cap.
-	brief := "title: Product CVE-2099-5037\naffected_products: [Product]\n"
-	if !strings.Contains(p.groundingEvidence(item, brief), "scope-5037") {
+	brief := "title: Product CVE-2099-5031\naffected_products: [Product]\n"
+	if !strings.Contains(p.groundingEvidence(item, extraction, brief), "scope-5031") {
 		t.Fatal("assembly lookup bound weakened grounding evidence")
 	}
 }

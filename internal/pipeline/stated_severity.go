@@ -67,7 +67,7 @@ func cvssBandSource(source string) bool {
 // step could not reconcile them (1 of 34 severity findings repaired), so the
 // mismatch cost a full repair cycle before quarantine. Running again after a
 // repair keeps the repaired brief from reintroducing a model label.
-func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem) string {
+func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem, extraction *ExtractionResult) string {
 	current, _ := parseBriefFrontmatter(briefYAML)["severity"].(string)
 	if structuredAdvisorySeverity(item) != "" || detectionSeverityCap(item) != "" || strings.EqualFold(strings.TrimSpace(current), "rumour") {
 		return normalizeDetectionSeverity(briefYAML, item)
@@ -76,7 +76,7 @@ func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem) str
 		return setSeverityBasis(setBriefSeverity(briefYAML, rating), SeverityBasis{Kind: SeveritySourceRating, Source: item.Source, SourceURL: item.URL, Rule: "cert-bund-rating/v1"})
 	}
 	if cvssBandSource(item.Source) && !confirmedExploitationEvidence(briefYAML) {
-		if band, id, recordSource := p.primaryCVSSBand(item, briefYAML); band != "" {
+		if band, id, recordSource := p.primaryCVSSBand(item, extraction, briefYAML); band != "" {
 			return setSeverityBasis(setBriefSeverity(briefYAML, band), SeverityBasis{Kind: SeveritySourceCVSS, Source: recordSource, SourceURL: "https://nvd.nist.gov/vuln/detail/" + id, Rule: "primary-cve-cvss-band/v1"})
 		}
 	}
@@ -84,14 +84,14 @@ func (p *Pipeline) normalizeSeverity(briefYAML string, item scraper.RawItem) str
 }
 
 // primaryCVSSBand returns the CVSS band shared by every primary CVE record of
-// the brief (the targets the source itself asserts), with the first record's
+// the brief (the subject CVEs it names, groundingPrimaryCVEs), with the first record's
 // ID and verification source. Any record that is unverified, lacks a score or
 // falls in another band yields "": a disagreement needs editorial judgement.
-func (p *Pipeline) primaryCVSSBand(item scraper.RawItem, briefYAML string) (band, id, recordSource string) {
+func (p *Pipeline) primaryCVSSBand(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) (band, id, recordSource string) {
 	if p.cveVerifier == nil {
 		return "", "", ""
 	}
-	for _, cve := range groundingPrimaryCVEs(item, briefYAML) {
+	for _, cve := range groundingPrimaryCVEs(item, extraction, briefYAML) {
 		meta := p.cveVerifier.GetMeta(cve)
 		if meta == nil || !meta.Exists || meta.Verification.Status != "verified" {
 			return "", "", ""

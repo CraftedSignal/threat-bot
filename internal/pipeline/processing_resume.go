@@ -304,7 +304,7 @@ func (p *Pipeline) groundingFailureContextDigest(state processingCandidate) stri
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func (p *Pipeline) groundingFailureEvidenceDigest(state processingCandidate) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(p.groundingEvidence(state.Item, state.BriefYAML))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(p.groundingEvidence(state.Item, state.Extraction, state.BriefYAML))))
 }
 func (p *Pipeline) groundingFailureHeld(state processingCandidate) bool {
 	return state.GroundingFailure != nil && state.GroundingFailure.ContextDigest == p.groundingFailureContextDigest(state)

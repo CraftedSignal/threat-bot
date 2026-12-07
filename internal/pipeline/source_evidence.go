@@ -10,33 +10,61 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 )
 
-// groundingEvidence supplements only identities already asserted by the source
-// and present in the brief. Merely verifying an invented CVE must never make it
-// part of the source. Primary fields precede long article text so truncation
-// cannot silently discard the affected range or fixed release.
-func (p *Pipeline) groundingEvidence(item scraper.RawItem, briefYAML string) string {
+// groundingEvidence supplements only the candidate's subject CVEs that the
+// brief names. Merely verifying an invented CVE must never make it part of the
+// source, and neither must a CVE the source only cross-references. Primary
+// fields precede long article text so truncation cannot silently discard the
+// affected range or fixed release.
+func (p *Pipeline) groundingEvidence(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) string {
 	source := groundingSource(item)
 	if p.cveVerifier == nil {
 		return source
 	}
-	primary := p.verifiedPrimaryEvidence(groundingPrimaryCVEs(item, briefYAML))
+	primary := p.verifiedPrimaryEvidence(groundingPrimaryCVEs(item, extraction, briefYAML))
 	if primary == "" {
 		return source
 	}
 	return primary + "\nOriginal source:\n" + source
 }
 
-// groundingPrimaryCVEs are the brief targets the source itself asserts, in the
-// order the grounding evidence lists their primary records.
-func groundingPrimaryCVEs(item scraper.RawItem, briefYAML string) []string {
-	targets := groundingTargetCVEs(parseBriefFrontmatter(briefYAML))
+// candidateSubjectCVEs returns the vulnerabilities a candidate is about, among
+// the CVEs its source text names. Their CVE records are the candidate's
+// primary evidence: the writer and the checker receive them as verified facts,
+// and their affected products and ranges are written into the brief by code.
+//
+// A feed item that names CVEs in its title or feed metadata, or marks its body
+// CVEs as subjects, has declared them. Any other CVE in its body is then a
+// cross-reference, whatever the extraction model listed: a vendor shipped the
+// mitigation for CVE-2026-145693 under the identifier CVE-2026-42897, so every
+// report of the new flaw named both, and the older record's products entered
+// the new brief and quarantined it. Only an item that declares no CVE takes the
+// extraction's confirmed subjects. A candidate with neither has no primary
+// record: a record of unknown relevance must not scope a brief.
+func candidateSubjectCVEs(item scraper.RawItem, extraction *ExtractionResult) map[string]bool {
+	declared := subjectCVEs(item)
+	if len(declared) == 0 {
+		declared = confirmedExtractionCVEs(item, extraction)
+	}
 	asserted := map[string]bool{}
 	for _, id := range sourceCVEPattern.FindAllString(item.Title+"\n"+groundingSource(item), -1) {
 		asserted[strings.ToUpper(id)] = true
 	}
+	subjects := map[string]bool{}
+	for _, raw := range declared {
+		if id := strings.ToUpper(raw); asserted[id] {
+			subjects[id] = true
+		}
+	}
+	return subjects
+}
+
+// groundingPrimaryCVEs are the candidate's subject CVEs that the brief names,
+// in the order the grounding evidence lists their primary records.
+func groundingPrimaryCVEs(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) []string {
+	targets := groundingTargetCVEs(parseBriefFrontmatter(briefYAML))
 	var ids []string
-	for id := range targets {
-		if asserted[id] {
+	for id := range candidateSubjectCVEs(item, extraction) {
+		if targets[id] {
 			ids = append(ids, id)
 		}
 	}
@@ -46,18 +74,18 @@ func groundingPrimaryCVEs(item scraper.RawItem, briefYAML string) []string {
 
 // groundingPrimaryFacts returns the structured record facts of the brief's
 // grounding evidence, split by whether the checker receives them intact.
-func (p *Pipeline) groundingPrimaryFacts(item scraper.RawItem, briefYAML string) primaryRecordFacts {
+func (p *Pipeline) groundingPrimaryFacts(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) primaryRecordFacts {
 	if p.cveVerifier == nil {
 		return primaryRecordFacts{}
 	}
-	_, facts := p.verifiedPrimaryFacts(groundingPrimaryCVEs(item, briefYAML))
+	_, facts := p.verifiedPrimaryFacts(groundingPrimaryCVEs(item, extraction, briefYAML))
 	return facts
 }
 
 // injectSourceRanges renders the scope stated by the item and by the primary
 // records in the brief's grounding evidence.
-func (p *Pipeline) injectSourceRanges(briefYAML string, item scraper.RawItem) string {
-	return injectAffectedRanges(briefYAML, item, p.groundingPrimaryFacts(item, briefYAML))
+func (p *Pipeline) injectSourceRanges(briefYAML string, item scraper.RawItem, extraction *ExtractionResult) string {
+	return injectAffectedRanges(briefYAML, item, p.groundingPrimaryFacts(item, extraction, briefYAML))
 }
 
 // Both generation and independent grounding use this bounded representation.
@@ -191,34 +219,30 @@ func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scrape
 	return p.assembler.assemble(ctx, item, extraction, rules, primary)
 }
 
-// Prioritize source-declared subjects and confirmed extraction subjects before
-// background mentions. Extraction alone never authorizes a primary lookup.
+// The writer receives the records of the candidate's subject CVEs, the same
+// set the checker is given for the CVEs the brief names. A record only one of
+// them saw would let the writer state facts the checker cannot verify.
 func assemblyEvidenceCVEs(item scraper.RawItem, extraction *ExtractionResult) []string {
-	asserted := map[string]bool{}
-	for _, id := range sourceCVEPattern.FindAllString(item.Title+"\n"+groundingSource(item), -1) {
-		asserted[strings.ToUpper(id)] = true
-	}
+	subjects := candidateSubjectCVEs(item, extraction)
 	var ids []string
 	add := func(group []string) {
 		group = append([]string(nil), group...)
 		sort.Strings(group)
 		for _, raw := range group {
 			id := strings.ToUpper(raw)
-			if asserted[id] {
+			if subjects[id] {
 				ids = append(ids, id)
-				delete(asserted, id)
+				delete(subjects, id)
 			}
 		}
 	}
-	// Dedicated feed identity outranks background mentions, including those in
-	// a long title; otherwise those mentions can exhaust the lookup budget.
+	// Dedicated feed identity outranks the other CVEs of a long title;
+	// otherwise those can exhaust the lookup budget.
 	if item.Source == "nvd" || item.Source == "ghsa" || item.Source == "cisa-kev" {
-		add(sourceCVEPattern.FindAllString(item.Metadata["cve_id"]+" "+item.Metadata["cve"]+" "+item.Metadata["cves"], -1))
+		add(sourceCVEPattern.FindAllString(item.Metadata["cve"]+" "+item.Metadata["cves"], -1))
 	}
-	add(confirmedExtractionCVEs(item, extraction))
-	add(subjectCVEs(item))
 	var remaining []string
-	for id := range asserted {
+	for id := range subjects {
 		remaining = append(remaining, id)
 	}
 	add(remaining)

@@ -53,7 +53,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			}
 			return durableGroundingHoldError{err: fmt.Errorf("refreshing CNA evidence for retained finding: %w", err)}
 		}
-		primary := p.groundingPrimaryFacts(state.Item, state.BriefYAML)
+		primary := p.groundingPrimaryFacts(state.Item, state.Extraction, state.BriefYAML)
 		if !matchesRetainedCNAEvidence(state.Item.SourceID, primary) {
 			if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 				return fmt.Errorf("saving changed CNA evidence hold: %w", err)
@@ -188,9 +188,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// Facts the source states are rendered by code, never left to the LLM:
 	// affected version ranges and the advisory severity. This runs before the
 	// first grounding check so the checker sees the final values.
-	cleanedYAML = p.injectSourceRanges(cleanedYAML, item)
-	cleanedYAML = injectUnaffectedBranchReleases(cleanedYAML, p.groundingPrimaryFacts(item, cleanedYAML))
-	cleanedYAML = p.normalizeSeverity(cleanedYAML, item)
+	cleanedYAML = p.injectSourceRanges(cleanedYAML, item, extraction)
+	cleanedYAML = injectUnaffectedBranchReleases(cleanedYAML, p.groundingPrimaryFacts(item, extraction, cleanedYAML))
+	cleanedYAML = p.normalizeSeverity(cleanedYAML, item, extraction)
 
 	state.BriefYAML = cleanedYAML
 	p.recordDoSSeverityWitness(&state, dosCapped, &priorDoS, false)
@@ -251,7 +251,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if hadPriorIssues {
 		groundingResult = &GroundingResult{Issues: state.Issues}
 	} else {
-		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if groundingErr == nil && groundingResult != nil {
 			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
 		}
@@ -271,7 +271,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
+		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
@@ -296,8 +296,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		cleanedYAML, _ = p.iocVerifier.Verify(cleanedYAML)
 		cleanedYAML, _ = p.cveVerifier.Verify(ctx, cleanedYAML)
-		cleanedYAML = p.injectSourceRanges(cleanedYAML, item)
-		cleanedYAML = p.normalizeSeverity(cleanedYAML, item)
+		cleanedYAML = p.injectSourceRanges(cleanedYAML, item, extraction)
+		cleanedYAML = p.normalizeSeverity(cleanedYAML, item, extraction)
 		// A repair that still states a flagged claim verbatim almost never
 		// passes its recheck, so do not pay for one. Only this run's first
 		// check carries structured findings; a resumed candidate has only
@@ -321,7 +321,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
@@ -372,7 +372,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 
 	// CVE enrichment: add EPSS, CVSS, KEV data per CVE.
-	cleanedYAML, cves := p.cveEnricher.Enrich(cleanedYAML, nil)
+	subjects := candidateSubjectCVEs(item, extraction)
+	cleanedYAML, cves := p.cveEnricher.EnrichSubjects(cleanedYAML, subjects)
 
 	// Watchlist matching.
 	watchlistMatch := false
@@ -398,13 +399,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 
 	// Priority classification.
 	corroborated := false
-	extractedCVEIDs := cveRe.FindAllString(cleanedYAML, -1)
-	seenCVEs := make(map[string]bool)
-	for _, cveID := range extractedCVEIDs {
-		if seenCVEs[cveID] {
-			continue
-		}
-		seenCVEs[cveID] = true
+	for _, cveID := range corroborationCVEs(cleanedYAML, subjects) {
 		count, _ := p.db.CountDistinctSourcesForCVE(cveID)
 		if count >= 2 {
 			corroborated = true

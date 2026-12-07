@@ -2,11 +2,13 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"gopkg.in/yaml.v3"
 )
@@ -20,19 +22,37 @@ type secondRoundScript struct {
 	asked      int
 	assemblies int
 	repairs    []string
+
+	repaired     string   // brief a repair returns; empty returns brief
+	detection    string   // answer to a Sigma rule repair
+	repairOutage int      // repair call, counted from 1, that fails once
+	stages       []string // stage of every model call, in order
 }
 
 func (s *secondRoundScript) client() shutdownStageLLM {
 	return shutdownStageLLM{
-		generate: func(_ context.Context, prompt, system string) (string, error) {
-			if strings.HasPrefix(system, groundingRepairSystemPrompt) {
+		generate: func(ctx context.Context, prompt, system string) (string, error) {
+			stage := llm.CallMetadataFromContext(ctx).Stage
+			s.stages = append(s.stages, stage)
+			switch {
+			case stage == "rule_repair":
+				return s.detection, nil
+			case strings.HasPrefix(system, groundingRepairSystemPrompt):
+				if s.repairOutage == len(s.repairs)+1 {
+					s.repairOutage = 0
+					return "", errors.New("provider unavailable")
+				}
 				s.repairs = append(s.repairs, prompt)
-			} else {
+				if s.repaired != "" {
+					return s.repaired, nil
+				}
+			default:
 				s.assemblies++
 			}
 			return s.brief, nil
 		},
-		generateJSON: func(_ context.Context, _, system string, out any) error {
+		generateJSON: func(ctx context.Context, _, system string, out any) error {
+			s.stages = append(s.stages, llm.CallMetadataFromContext(ctx).Stage)
 			if system != groundingSystem {
 				return fmt.Errorf("unexpected JSON system: %s", system)
 			}

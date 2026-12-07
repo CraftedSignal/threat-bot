@@ -87,16 +87,26 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return holdStaleRecheck()
 		}
 	}
+	// secondRound marks a retained candidate that gets one more repair for a
+	// finding its re-check raised for the first time.
+	secondRound := false
 	if state.GroundingRecheckFailed && len(state.Issues) > 0 {
 		// A retained finding that a repair was already asked to fix has
 		// survived that repair: quarantine it without more paid work. One the
 		// re-check raised for the first time has never been repaired and gets
 		// its one repair below, within the attempt budget.
 		repairedBefore := state.GroundingRepairedIssues
-		if len(repairedBefore) == 0 {
-			// A checkpoint written before repaired findings were recorded
-			// cannot show which case it is. Its finding is in the history the
-			// failed re-check wrote, so it keeps the earlier outcome.
+		secondRound = len(repairedBefore) > 0 && !staleRecheck && !rejectGenericCVEBrief(state.Item, state.BriefYAML)
+		if !secondRound {
+			// Three candidates keep the earlier outcome instead, in which the
+			// history the failed re-check wrote holds the retained finding.
+			// One has no record of repaired findings: an earlier version
+			// wrote its checkpoint, or none of the findings its repairs were
+			// asked to fix has an identity. One waits for a fresh check after
+			// an evidence correction, where a failed call ends in a durable
+			// hold. One is a CVE brief whose repair removed its only affected
+			// product: preparing it again would restore the rejected product
+			// or drop the candidate without a quarantine row.
 			repairedBefore = state.GroundingIssueHistory
 		}
 		_, repeated := trackGroundingIssueCycle(repairedBefore, state.Issues)
@@ -121,10 +131,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		p.logger.Info("backfilled affected vendor/product into assembled brief", "source_id", item.SourceID, "stages", stages)
 	}
 	// Feed the Sigma parser's errors back to the LLM for rules it got wrong;
-	// validation rejects any rule that is still invalid.
-	briefYAML, repairNotes, repairErr := p.assembler.RepairRules(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
-	if repairErr != nil {
-		return repairErr
+	// validation rejects any rule that is still invalid. The rules of a brief
+	// in its second repair round went through this before its first check, so
+	// that round pays for its repair and re-check only.
+	var repairNotes []string
+	if !secondRound {
+		var repairErr error
+		briefYAML, repairNotes, repairErr = p.assembler.RepairRules(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
+		if repairErr != nil {
+			return repairErr
+		}
 	}
 
 	// Inject the originating scraper name so the publisher's classifier

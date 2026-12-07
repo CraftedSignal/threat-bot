@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -196,6 +197,10 @@ func TestPublishBriefMarkdownRetriesSHAMissing422(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r.Method == "GET" {
+			if strings.Contains(r.URL.Path, "/site/static/briefs/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			gets++
 			if gets == 1 {
 				w.WriteHeader(http.StatusNotFound)

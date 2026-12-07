@@ -455,6 +455,22 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 }
 
 func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
+	// An operator abandoned the paid batch work this item waited for. The
+	// tombstone stays, so its request can never be answered: deferring the
+	// item again would revisit it every few minutes without end. Record the
+	// decision once and consume the item.
+	var review *llm.BatchReviewError
+	if errors.As(err, &review) && review.Reason == "abandoned" {
+		if dropErr := p.dropAbandonedBatchItem(item); dropErr != nil {
+			p.decisions.record(outcomeFailed)
+			p.logger.Error("pipeline error", "source_id", item.SourceID,
+				"source", item.Source, "error_class", llm.ErrorStatus(dropErr), "error", dropErr)
+			return
+		}
+		p.logger.Warn("item dropped: its paid batch work was abandoned by an operator", "source_id", item.SourceID,
+			"source", item.Source, "error_class", "batch_abandoned", "reference", review.Reference)
+		return
+	}
 	// Waiting for a paid remote batch prevents duplicate inference. The item
 	// stays unconsumed and resumes once the answer exists.
 	var pending *llm.PendingBatchError
@@ -473,6 +489,16 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	p.decisions.record(outcomeFailed)
 	p.logger.Error("pipeline error", "source_id", item.SourceID,
 		"source", item.Source, "error_class", llm.ErrorStatus(err), "error", err)
+}
+
+func (p *Pipeline) dropAbandonedBatchItem(item scraper.RawItem) error {
+	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, "", "paid batch work abandoned by an operator; the item was not processed"); err != nil {
+		return err
+	}
+	if err := p.markSeen(item); err != nil {
+		return fmt.Errorf("recording seen item: %w", err)
+	}
+	return nil
 }
 
 // finishShutdown releases batch state and publishes work completed before the

@@ -26,7 +26,7 @@ An apparently read-only database command can open/create SQLite or apply schema 
 
 ## Reviewed corrections
 
-`efficiency --keys KEY1,KEY2 --expected-ref REF --reconcile-job JOB` reconciles explicitly selected durable batch requests with a Vertex job after checking remote ownership. It requires Vertex provider/model/project/location and the batch bucket; it contacts Google and updates SQLite. Use the exact keys and observed reference from the report. `--abandon` replaces `--reconcile-job` to retain an unknown-work tombstone locally; it does not authorize another paid inference. Invalid recovery flags fail before the database opens. Keep a backup before either recovery operation.
+`efficiency --keys KEY1,KEY2 --expected-ref REF --reconcile-job JOB` reconciles explicitly selected durable batch requests with a Vertex job after checking remote ownership. It requires Vertex provider/model/project/location and the batch bucket; it contacts Google and updates SQLite. Use the exact keys and observed reference from the report. `--abandon` replaces `--reconcile-job` to retain an unknown-work tombstone locally; it does not authorize another paid inference, and the item waiting for that work is recorded in `pipeline_quarantine` and dropped on its next visit. Invalid recovery flags fail before the database opens. Keep a backup before either recovery operation.
 
 Preview an amendment to an approved draft:
 

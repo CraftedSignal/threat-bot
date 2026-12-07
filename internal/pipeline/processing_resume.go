@@ -49,6 +49,8 @@ type processingCandidate struct {
 	// Bump the digest contract whenever merge grounding transport or validation changes.
 	MergeRejectedDigest     string            `yaml:",omitempty"`
 	MergeOriginalExtraction *ExtractionResult `yaml:",omitempty"`
+	MergeReviewEvidence     string            `yaml:",omitempty"`
+	MergeReviewDuplicate    string            `yaml:",omitempty"`
 	MergeAttempts           int
 	GroundingFailure        *processingGroundingFailure
 	ClaimAssessment         *processingClaimAssessment

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"gopkg.in/yaml.v3"
@@ -198,7 +199,7 @@ func (p *Pipeline) mergeSameIncidentAssembledProductBrief(ctx context.Context, b
 	// production configurations may otherwise need a second connection while
 	// the first still owns the iterator.
 	if len(matches) > 1 {
-		if err := p.convergeSameIncidentDrafts(matches, briefYAML, item); err != nil {
+		if err := p.convergeSameIncidentDrafts(ctx, matches, briefYAML, item); err != nil {
 			return false, err
 		}
 	} else if err := p.mergeAssembledBriefIntoDraftWithNarrative(canonical.draft.ID, briefYAML, item, canonical.preferIncoming); err != nil {
@@ -211,7 +212,7 @@ func (p *Pipeline) mergeSameIncidentAssembledProductBrief(ctx context.Context, b
 	return true, nil
 }
 
-func (p *Pipeline) convergeSameIncidentDrafts(matches []sameIncidentMatch, incomingYAML string, item scraper.RawItem) error {
+func (p *Pipeline) convergeSameIncidentDrafts(ctx context.Context, matches []sameIncidentMatch, incomingYAML string, item scraper.RawItem) error {
 	retirer, ok := p.publisher.(BriefRetirementPublisher)
 	if !p.autoPublish || !ok {
 		return fmt.Errorf("%w: multiple approved incident briefs require a retirement-capable publisher", errSameIncidentDecisionUnavailable)
@@ -245,6 +246,48 @@ func (p *Pipeline) convergeSameIncidentDrafts(matches []sameIncidentMatch, incom
 	for _, match := range matches[1:] {
 		duplicateItem := scraper.RawItem{Source: match.draft.Source, Title: "same-incident duplicate convergence"}
 		if err := p.mergeAssembledBriefIntoDraftWithNarrative(canonical.draft.ID, match.draft.BriefYAML, duplicateItem, false); err != nil {
+			var held *syntheticPublicationHold
+			if errors.As(err, &held) {
+				cp, cpErr := p.db.GetProcessingCheckpoint(item.SourceID)
+				if cpErr != nil {
+					return cpErr
+				}
+				if cp == nil || cp.InputKey != p.processingInputKey(item) {
+					return fmt.Errorf("cannot retain synthetic merge review without the incoming checkpoint")
+				}
+				var state processingCandidate
+				if cpErr = yaml.Unmarshal([]byte(cp.Payload), &state); cpErr != nil {
+					return cpErr
+				}
+				attemptID := llm.CallMetadataFromContext(ctx).AttemptID
+				if state.Item.SourceID != item.SourceID || state.EvidenceKey != p.processingKey(item) || attemptID == "" || state.AttemptID != attemptID {
+					return fmt.Errorf("cannot retain synthetic merge review for different incoming evidence")
+				}
+				state.MergeDraftID = held.draftID
+				state.MergeTargetKey = held.targetKey
+				state.MergeReviewEvidence = held.candidate
+				state.MergeReviewDuplicate = match.draft.BriefYAML
+				state.Issues = []string{held.reason}
+				state.BriefYAML = incomingYAML
+				state.ReviewHold = true
+				payload, cpErr := yaml.Marshal(state)
+				if cpErr != nil {
+					return cpErr
+				}
+				next := *cp
+				next.Payload = string(payload)
+				next.RetryAt = time.Time{}
+				updated, cpErr := p.db.ReplaceProcessingCheckpointIfUnchanged(*cp, next)
+				if cpErr != nil {
+					return cpErr
+				}
+				if !updated {
+					return fmt.Errorf("incoming checkpoint changed before synthetic merge hold")
+				}
+				if cpErr = p.ensureMergeReviewVisible(cp.InputKey, state, held.reason); cpErr != nil {
+					return cpErr
+				}
+			}
 			return fmt.Errorf("merging duplicate draft %s: %w", match.draft.ID, err)
 		}
 	}

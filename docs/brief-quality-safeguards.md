@@ -150,6 +150,15 @@ rather than on every intake cycle.
 Grounding attempts, including provider errors, consume a persistent bounded
 budget. The default is five passes with 15 minutes between failed passes. Retry
 resumes the candidate and known failed verdict rather than repeating assembly.
+The candidate records the findings every repair was asked to fix. A retained
+finding among them has survived its repair and is quarantined when the retry
+comes due, without another model call. A finding the re-check raised for the
+first time gets one repair and one re-check on the retained brief, and no second
+rule repair. A retained candidate keeps the earlier outcome, quarantine when the
+retry comes due, if its checkpoint has no such record, if it waits for a fresh
+check after an evidence correction, or if its repair left a CVE brief without an
+affected product. A check interrupted by a restart runs again and can repair a
+finding a second time.
 Successful processing clears the live counter while retaining 90 days of history.
 A revision of a source that already backs a canonical brief never replaces its
 narrative automatically. A revision that keeps the title and text the brief

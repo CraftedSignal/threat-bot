@@ -130,21 +130,26 @@ func TestPipelineQuarantinesWhenGroundingRecheckCycles(t *testing.T) {
 	item := scraper.RawItem{SourceID: "grounding-cycle:teamcity", Source: "research", URL: "https://vendor.example/teamcity", Title: "TeamCity security advisory", Content: strings.Repeat("TeamCity security advisory. ", 30), Enriched: true}
 	key := p.processingInputKey(item)
 	state := processingCandidate{Item: item, BriefYAML: validWindowsPathBriefYAML, Score: 5, Confidence: 1}
-	if err := p.processCandidate(context.Background(), key, state); err != nil {
-		t.Fatal(err)
+	// Round 1 repairs the TeamCity finding and its re-check raises the
+	// JetBrains one. Round 2 repairs that, and its re-check raises TeamCity
+	// again. Round 3 must recognise a finding that was already repaired and
+	// stop without another paid call.
+	for round := 1; round <= 3; round++ {
+		if round > 1 {
+			checkpoint, err := db.GetProcessingCheckpoint(item.SourceID)
+			if err != nil || checkpoint == nil {
+				t.Fatalf("round %d: failed recheck did not retain a checkpoint: %+v %v", round, checkpoint, err)
+			}
+			if err := yaml.Unmarshal([]byte(checkpoint.Payload), &state); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.processCandidate(context.Background(), key, state); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
 	}
-	checkpoint, err := db.GetProcessingCheckpoint(item.SourceID)
-	if err != nil || checkpoint == nil {
-		t.Fatalf("initial failed recheck did not retain a checkpoint: %+v %v", checkpoint, err)
-	}
-	if err := yaml.Unmarshal([]byte(checkpoint.Payload), &state); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.processCandidate(context.Background(), key, state); err != nil {
-		t.Fatal(err)
-	}
-	if checks != 2 || repairs != 1 {
-		t.Fatalf("repeated failed recheck bought more paid work: checks=%d repairs=%d, want 2 and 1", checks, repairs)
+	if checks != 3 || repairs != 2 {
+		t.Fatalf("cycling recheck used checks=%d repairs=%d, want 3 and 2: each finding is repaired once", checks, repairs)
 	}
 	if _, ok, err := db.PipelineQuarantineReason(item.SourceID); err != nil || !ok {
 		t.Fatalf("repeated finding was not quarantined: ok=%v err=%v", ok, err)

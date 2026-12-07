@@ -198,7 +198,7 @@ func TestLegacyFindingMigrationKeepsBudgetAndClearsOldHistory(t *testing.T) {
 	item := scraper.RawItem{SourceID: "legacy:history", Source: "cisa-kev", Title: "Vendor notice", Content: strings.Repeat("Vendor confirms detection evidence. ", 10)}
 	item.Revision = item.ContentRevision()
 	key := p.processingInputKey(item)
-	state := processingCandidate{Item: item, Extraction: &ExtractionResult{}, BriefYAML: validWindowsPathBriefYAML, GroundingIssueHistory: []string{"recommendation:widget"}}
+	state := processingCandidate{Item: item, Extraction: &ExtractionResult{}, BriefYAML: validWindowsPathBriefYAML, GroundingIssueHistory: []string{"recommendation:widget"}, GroundingRepairedIssues: []string{"recommendation:widget"}}
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +218,9 @@ func TestLegacyFindingMigrationKeepsBudgetAndClearsOldHistory(t *testing.T) {
 	}
 	if saved.GroundingFindingPolicy != groundingFindingPolicyVersion || len(saved.GroundingIssueHistory) != 0 {
 		t.Fatalf("old finding history survived migration: %+v", saved.GroundingIssueHistory)
+	}
+	if len(saved.GroundingRepairedIssues) != 0 {
+		t.Fatalf("old repaired findings survived migration: %+v", saved.GroundingRepairedIssues)
 	}
 	if n, err := db.RecordGroundingAttempt(item.SourceID); err != nil || n != 3 {
 		t.Fatalf("existing and recheck attempts were not preserved: n=%d err=%v", n, err)

@@ -41,6 +41,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		// existing durable attempt budget instead of buying a new assembly.
 		state.Issues = nil
 		state.GroundingIssueHistory = nil
+		state.GroundingRepairedIssues = nil
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
 	if hasStaleCNAFinding(state) || state.CNAEndpointRecheckPending {
@@ -86,8 +87,29 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return holdStaleRecheck()
 		}
 	}
+	// secondRound marks a retained candidate that gets one more repair for a
+	// finding its re-check raised for the first time.
+	secondRound := false
 	if state.GroundingRecheckFailed && len(state.Issues) > 0 {
-		_, repeated := trackGroundingIssueCycle(state.GroundingIssueHistory, state.Issues)
+		// A retained finding that a repair was already asked to fix has
+		// survived that repair: quarantine it without more paid work. One the
+		// re-check raised for the first time has never been repaired and gets
+		// its one repair below, within the attempt budget.
+		repairedBefore := state.GroundingRepairedIssues
+		secondRound = len(repairedBefore) > 0 && !staleRecheck && !rejectGenericCVEBrief(state.Item, state.BriefYAML)
+		if !secondRound {
+			// Three candidates keep the earlier outcome instead, in which the
+			// history the failed re-check wrote holds the retained finding.
+			// One has no record of repaired findings: an earlier version
+			// wrote its checkpoint, or none of the findings its repairs were
+			// asked to fix has an identity. One waits for a fresh check after
+			// an evidence correction, where a failed call ends in a durable
+			// hold. One is a CVE brief whose repair removed its only affected
+			// product: preparing it again would restore the rejected product
+			// or drop the candidate without a quarantine row.
+			repairedBefore = state.GroundingIssueHistory
+		}
+		_, repeated := trackGroundingIssueCycle(repairedBefore, state.Issues)
 		if repeated {
 			attempts := max(1, state.GroundingAttemptCount)
 			p.logger.Warn("quarantining repeated grounding finding", "source_id", state.Item.SourceID, "attempt", attempts, "issues", state.Issues)
@@ -109,10 +131,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		p.logger.Info("backfilled affected vendor/product into assembled brief", "source_id", item.SourceID, "stages", stages)
 	}
 	// Feed the Sigma parser's errors back to the LLM for rules it got wrong;
-	// validation rejects any rule that is still invalid.
-	briefYAML, repairNotes, repairErr := p.assembler.RepairRules(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
-	if repairErr != nil {
-		return repairErr
+	// validation rejects any rule that is still invalid. The rules of a brief
+	// in its second repair round went through this before its first check, so
+	// that round pays for its repair and re-check only.
+	var repairNotes []string
+	if !secondRound {
+		var repairErr error
+		briefYAML, repairNotes, repairErr = p.assembler.RepairRules(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
+		if repairErr != nil {
+			return repairErr
+		}
 	}
 
 	// Inject the originating scraper name so the publisher's classifier
@@ -268,6 +296,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
 		state.Issues = groundingResult.Issues
+		// Record what this repair is asked to fix, so a re-check that raises
+		// the same finding again can be told from one that raises a new one.
+		state.GroundingRepairedIssues, _ = trackGroundingIssueCycle(state.GroundingRepairedIssues, groundingResult.Issues)
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
@@ -357,13 +388,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return fmt.Errorf("clearing grounding attempts: %w", err)
 	}
 
-	state.Issues = nil
-	state.GroundingIssueHistory = nil
-	state.GroundingAttemptCount = 0
-	state.GroundingRecheckFailed = false
-	state.SploitusPoCRecheckPending = false
-	state.CNAEndpointRecheckPending = false
-	state.BriefYAML = cleanedYAML
+	state.groundingPassed(cleanedYAML)
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
 	}

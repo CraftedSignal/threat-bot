@@ -393,7 +393,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 			if err := validateMaterialOmission(issue, source, briefYAML); err != nil {
 				return nil, fmt.Errorf("grounding completeness evidence: %w", err)
 			}
-			if sourceRatingAlreadyPresent(issue, sourceTitle, briefYAML) {
+			if titleRatingAlreadyInBrief(issue, sourceTitle, briefYAML) {
 				g.logger.Info("material omission already satisfied: source rating", "field", issue.Field)
 				continue
 			}
@@ -720,10 +720,13 @@ var pipelineOwnedTopLevelFields = []string{"has_poc", "poc_references", "exploit
 // placeholders before enrichment, authoritative values after it), the
 // pipeline-derived has_poc, poc_references and exploited, and an exploitation
 // state of unknown, which asserts nothing. Enrichment is a source of claims,
-// not something to ground against the article. The severity label stays
-// visible: the pipeline only ever lowers it, so an LLM label can be published.
-// Every LLM-authored claim is left untouched. If the YAML cannot be parsed the
-// brief is returned unchanged.
+// not something to ground against the article. The model's severity label
+// stays visible: the pipeline only ever lowers it, so an LLM label can be
+// published. A label the pipeline derived from a rating, a score or a policy
+// is hidden with its basis, except the CERT-Bund rating: the checker reads it
+// in the advisory title and reported a brief without it as omitting the
+// source's rating. Every LLM-authored claim is left untouched. If the YAML
+// cannot be parsed the brief is returned unchanged.
 func groundingView(briefYAML, itemURL string) string {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &doc); err != nil || doc == nil {
@@ -766,7 +769,9 @@ func groundingView(briefYAML, itemURL string) string {
 	if basis, ok := asStringMap(doc["severity_basis"]); ok {
 		switch fmt.Sprint(basis["kind"]) {
 		case "operational_policy", "source_cvss", "source_severity":
-			delete(doc, "severity")
+			if fmt.Sprint(basis["rule"]) != certBundRatingRule {
+				delete(doc, "severity")
+			}
 		}
 		delete(doc, "severity_basis")
 	}

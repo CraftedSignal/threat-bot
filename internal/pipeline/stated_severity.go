@@ -101,10 +101,11 @@ var statedCVSSParenthesis = regexp.MustCompile(`(?i)\b(CVE-\d{4}-\d{4,})[ \t]*[(
 // and an optional qualitative word. Anything else in the parenthesis (a second
 // score, a list of scores, a vector) leaves it unread, because the score could
 // then belong to another version or another CVE.
-var statedCVSSScore = regexp.MustCompile(`(?i)^\s*CVSS(?:\s*v?\s*(?:2(?:\.0)?|3(?:\.[01])?|4(?:\.0)?))?(?:\s+base)?(\s+score)?\s*(:|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*(?:/|out\s+of)\s*10(?:\.0)?)?(?:\s*[,;]?\s*(?:critical|high|medium|low)(?:\s+severity)?)?\s*$`)
+var statedCVSSScore = regexp.MustCompile(`(?i)^\s*CVSS(?:\s*v?\s*(?:2(?:\.0)?|3(?:\.[01])?|4(?:\.0)?))?(?:\s+base)?(\s+score)?\s*(?::|=|\bof\b|\bis\b)?\s*(\d{1,2}(?:\.\d)?)(?:\s*(?:/|out\s+of)\s*10(?:\.0)?)?(?:\s*[,;]?\s*(?:critical|high|medium|low)(?:\s+severity)?)?\s*$`)
 
-// cvssVersionNumbers are the numbers that name a CVSS version. Written bare
-// after "CVSS" ("CVSS 4.0", "CVSS4"), such a number is the version, not a score.
+// cvssVersionNumbers are the numbers that name a CVSS version. Without the
+// word "score" ("CVSS 4.0", "CVSS4", "CVSS:3.1"), such a number is taken as
+// the version, not a score.
 var cvssVersionNumbers = map[string]bool{"2": true, "2.0": true, "3": true, "3.0": true, "3.1": true, "4": true, "4.0": true}
 
 // statedCVSSBandOf returns the band of the single CVSS score a parenthesis
@@ -114,10 +115,10 @@ func statedCVSSBandOf(parenthesis string) string {
 	if m == nil {
 		return ""
 	}
-	if m[1] == "" && m[2] == "" && cvssVersionNumbers[m[3]] {
+	if m[1] == "" && cvssVersionNumbers[m[2]] {
 		return ""
 	}
-	score, err := strconv.ParseFloat(m[3], 64)
+	score, err := strconv.ParseFloat(m[2], 64)
 	if err != nil {
 		return ""
 	}

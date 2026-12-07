@@ -22,7 +22,7 @@ func TestGroundingEvidenceRetainsSyntheticTargetFactsBeforeLongArticle(t *testin
 	v.cache["CVE-2099-4001"] = &CVEMeta{Exists: true, Verification: CVEVerification{Status: "verified", Source: "cve_program"}, CNAFacts: facts, CNAGap: gap}
 	p := &Pipeline{cveVerifier: v}
 	item := scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: strings.Repeat("Article background. ", 3000)}
-	source := p.groundingEvidence(item, syntheticIncompleteBrief)
+	source := p.groundingEvidence(item, nil, syntheticIncompleteBrief)
 	visible := truncateUTF8(item.Title+"\n\n"+source, maxSourceLen)
 	for _, fact := range []string{"2.3", "2.4", "PR:L", "cveawg.mitre.org/api/cve/CVE-2099-4001"} {
 		if !strings.Contains(visible, fact) {
@@ -40,7 +40,7 @@ func TestGroundingEvidenceSupportsGeneratedBriefBeforeCVEEnrichment(t *testing.T
 	// generatedBrief excludes pipeline-owned cves; enrichment adds them later.
 	brief := strings.Replace(syntheticIncompleteBrief, "cves: [CVE-2099-4001]\n", "", 1)
 	p := &Pipeline{cveVerifier: v}
-	source := p.groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: "Example Harbor permits object injection."}, brief)
+	source := p.groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: "Example Harbor permits object injection."}, nil, brief)
 	if !strings.Contains(source, "2.4") {
 		t.Fatal("new generated brief lost primary evidence before cves were enriched")
 	}
@@ -51,7 +51,7 @@ func TestGroundingEvidenceCannotLegitimizeAnUnassertedCVE(t *testing.T) {
 	v.cache["CVE-2099-4002"] = &CVEMeta{Exists: true, Verification: CVEVerification{Status: "verified", Source: "cve_program"}, CNAFacts: []cnaSourceFact{{CVEID: "CVE-2099-4002", Product: "ExampleBridge", Kind: "solution", Text: "ExampleBridge is fixed in 9.9.9."}}}
 	p := &Pipeline{cveVerifier: v}
 	item := scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: syntheticCompletenessSource}
-	source := p.groundingEvidence(item, syntheticIncompleteBrief+"references: [https://example.com/CVE-2099-4002]\n")
+	source := p.groundingEvidence(item, nil, syntheticIncompleteBrief+"references: [https://example.com/CVE-2099-4002]\n")
 	if strings.Contains(source, "9.9.9") || strings.Contains(source, "CVE-2099-4002") {
 		t.Fatalf("unasserted cached identity leaked into source: %s", source)
 	}
@@ -61,7 +61,7 @@ func TestGroundingEvidenceKeepsMissingAndCrossRecordCoverageExplicit(t *testing.
 	v := NewCVEVerifier(nil, nil)
 	v.cache["CVE-2099-4001"] = &CVEMeta{Exists: true, Verification: CVEVerification{Status: "verified", Source: "nvd"}, CNAGap: "unknown: optional CNA request unavailable", CNAFacts: []cnaSourceFact{{CVEID: "CVE-2099-4002", Kind: "solution", Text: "ExampleBridge fixed in 9.9.9."}, {CVEID: "CVE-2099-4001", Kind: "description", Text: "Compare CVE-2099-4002, fixed in 9.9.9."}}}
 	p := &Pipeline{cveVerifier: v}
-	source := p.groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: syntheticCompletenessSource}, syntheticIncompleteBrief)
+	source := p.groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: syntheticCompletenessSource}, nil, syntheticIncompleteBrief)
 	if !strings.Contains(source, "unknown") || strings.Contains(source, "9.9.9") {
 		t.Fatalf("missing or cross-record evidence became a fact: %s", source)
 	}

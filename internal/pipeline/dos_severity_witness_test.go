@@ -31,7 +31,7 @@ func TestDoSSeverityWitnessInitialResumeAndGroundingVisibility(t *testing.T) {
 	if err != nil || !capped {
 		t.Fatalf("cap=%v err=%v", capped, err)
 	}
-	normalized := p.normalizeSeverity(validated, item)
+	normalized := p.normalizeSeverity(validated, item, nil)
 	state.BriefYAML = normalized
 	p.recordDoSSeverityWitness(&state, capped, nil, false)
 	normalized = state.BriefYAML
@@ -108,7 +108,7 @@ func TestDoSSeverityWitnessRepairAndFalseClaimRemainChecked(t *testing.T) {
 	if err != nil || !capped {
 		t.Fatal("initial cap missing")
 	}
-	state.BriefYAML = p.normalizeSeverity(raw, item)
+	state.BriefYAML = p.normalizeSeverity(raw, item, nil)
 	p.recordDoSSeverityWitness(&state, capped, nil, false)
 	if !p.validDoSSeverityWitness(state) {
 		t.Fatal("initial witness invalid")
@@ -119,7 +119,7 @@ func TestDoSSeverityWitnessRepairAndFalseClaimRemainChecked(t *testing.T) {
 	if err != nil || capped {
 		t.Fatal("resumed medium was incorrectly recapped")
 	}
-	state.BriefYAML = p.normalizeSeverity(raw, item)
+	state.BriefYAML = p.normalizeSeverity(raw, item, nil)
 	p.recordDoSSeverityWitness(&state, capped, &prior, false)
 	if !p.validDoSSeverityWitness(state) {
 		t.Fatal("unchanged candidate lost witness")
@@ -134,7 +134,7 @@ func TestDoSSeverityWitnessRepairAndFalseClaimRemainChecked(t *testing.T) {
 	if err != nil || !capped {
 		t.Fatal("repaired high was not capped")
 	}
-	state.BriefYAML = p.normalizeSeverity(raw, item)
+	state.BriefYAML = p.normalizeSeverity(raw, item, nil)
 	p.recordDoSSeverityWitness(&state, capped, nil, false)
 	view := p.groundingViewWithDoSSeverity(state.BriefYAML, state)
 	client := referenceTestLLM{respond: func(_ context.Context, prompt, _ string, _ *llm.Schema, out any) error {
@@ -253,7 +253,7 @@ func TestDoSSeverityWitnessDoesNotMaskStrongerSourceEvidence(t *testing.T) {
 			if err != nil || !capped {
 				t.Fatal("expected actual draft cap")
 			}
-			state := processingCandidate{Item: item, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(item), BriefYAML: p.normalizeSeverity(validated, item)}
+			state := processingCandidate{Item: item, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(item), BriefYAML: p.normalizeSeverity(validated, item, nil)}
 			p.recordDoSSeverityWitness(&state, capped, nil, false)
 			view := p.groundingViewWithDoSSeverity(state.BriefYAML, state)
 			client := referenceTestLLM{respond: func(_ context.Context, prompt, _ string, _ *llm.Schema, out any) error {
@@ -401,7 +401,7 @@ func TestDoSSeverityWitnessFailsClosedForModelSourceAndChanges(t *testing.T) {
 	if err != nil || capped {
 		t.Fatalf("model medium cap=%v err=%v", capped, err)
 	}
-	model := mk(p.normalizeSeverity(medium, item), capped)
+	model := mk(p.normalizeSeverity(medium, item, nil), capped)
 	if model.DoSSeverityWitness != nil {
 		t.Fatal("model medium attributed to policy")
 	}
@@ -413,7 +413,7 @@ func TestDoSSeverityWitnessFailsClosedForModelSourceAndChanges(t *testing.T) {
 	if err != nil || !capped {
 		t.Fatal("expected actual cap")
 	}
-	base := mk(p.normalizeSeverity(high, item), capped)
+	base := mk(p.normalizeSeverity(high, item, nil), capped)
 	if !p.validDoSSeverityWitness(base) {
 		t.Fatal("expected valid witness")
 	}
@@ -460,7 +460,7 @@ func TestDoSSeverityWitnessFailsClosedForModelSourceAndChanges(t *testing.T) {
 		t.Fatal("missing witness hid severity or asserted a policy")
 	}
 	source := scraper.RawItem{SourceID: "nvd:1", Source: "nvd", Metadata: map[string]string{"cvss": "8.7"}}
-	sourceState := processingCandidate{Item: source, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(source), BriefYAML: p.normalizeSeverity(high, source)}
+	sourceState := processingCandidate{Item: source, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(source), BriefYAML: p.normalizeSeverity(high, source, nil)}
 	p.recordDoSSeverityWitness(&sourceState, true, nil, false)
 	if sourceState.DoSSeverityWitness != nil {
 		t.Fatal("source severity override attributed to cap")
@@ -468,7 +468,7 @@ func TestDoSSeverityWitnessFailsClosedForModelSourceAndChanges(t *testing.T) {
 	// An independently verified primary score likewise supersedes the earlier cap.
 	verified := statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 8.7})
 	cveDraft := high + "cves:\n  - id: CVE-2026-50001\n"
-	cveState := processingCandidate{Item: item, PolicyKey: verified.processingPolicyKey(), EvidenceKey: verified.processingKey(item), BriefYAML: verified.normalizeSeverity(cveDraft, item)}
+	cveState := processingCandidate{Item: item, PolicyKey: verified.processingPolicyKey(), EvidenceKey: verified.processingKey(item), BriefYAML: verified.normalizeSeverity(cveDraft, item, nil)}
 	verified.recordDoSSeverityWitness(&cveState, true, nil, false)
 	if cveState.DoSSeverityWitness != nil || !strings.Contains(cveState.BriefYAML, "severity: high") {
 		t.Fatal("verified CVSS override did not take precedence")

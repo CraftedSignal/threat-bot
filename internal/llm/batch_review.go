@@ -48,6 +48,49 @@ func reviewRequests(reqs []Request, ref, reason string) *BatchReviewError {
 	return &BatchReviewError{Reference: ref, Reason: reason, Pending: pendingRequests(reqs, nil)}
 }
 
+// AbandonedBatchWork reports whether the request that returned err is itself
+// abandoned, and returns its hold.
+//
+// A prefetch round keeps one pending error for all of its requests, and that
+// error's cause carries every hold of the round. A request that only waits for
+// a running job returns the shared error, so a hold found somewhere inside an
+// error can belong to another request. A request's own hold is returned by the
+// lookup of its own stored reference and is the outermost batch error: nothing
+// pending wraps it.
+func AbandonedBatchWork(err error) (*BatchReviewError, bool) {
+	var review *BatchReviewError
+	if !errors.As(err, &review) || review.Reason != "abandoned" {
+		return nil, false
+	}
+	var pending *PendingBatchError
+	if errors.As(err, &pending) && pending != review.Pending {
+		return nil, false
+	}
+	return review, true
+}
+
+// batchReviews returns every review hold err carries. A round joins the errors
+// of all of its jobs, so one error can hold several.
+func batchReviews(err error) []*BatchReviewError {
+	var reviews []*BatchReviewError
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *BatchReviewError:
+			reviews = append(reviews, e)
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				walk(child)
+			}
+		case interface{ Unwrap() error }:
+			walk(e.Unwrap())
+		}
+	}
+	walk(err)
+	return reviews
+}
+
 // BatchJobReferenceState is suitable for operational inspection/counts.
 func BatchJobReferenceState(ref string) string {
 	switch {

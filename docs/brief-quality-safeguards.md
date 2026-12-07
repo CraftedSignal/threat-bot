@@ -30,9 +30,18 @@ scope cannot be reintroduced by later deterministic/CPE enrichment. Severity
 records whether its basis is a source rating, an operational policy, or model
 judgment; a source that omits a rating does not trigger an endless repair loop.
 Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
-rating, or the agreed CVSS band of an exploit tracker's primary CVE records) the
-pipeline sets it after every assembly and repair, so the model cannot override
-it. Affected products a primary CVE record lists are added with their ranges
+rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
+CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234
+(CVSS score: 9.3)") the pipeline sets it after every assembly and repair, so the
+model cannot override it. Only known news, research and social sources take a
+score from their text, and only for a CVE their title or feed metadata names:
+authoritative advisories, KEV entries, detection rules and sources the authority
+table does not list keep their own handling. The score of a CVE the source only
+cross-references is not used, and
+the label stays with the model when subjects' stated scores fall in different
+bands or a parenthesis cannot be read as one score (a list of scores, two
+scores, or only a CVSS version such as "CVSS 4.0"). The pure denial-of-service
+cap matches "crash", "hang" and "freeze" as whole words only. Affected products a primary CVE record lists are added with their ranges
 before grounding, up to 25 entries; the remainder is named in a source gap.
 
 The grounding checker's contract is enforced in code: a material omission that
@@ -225,7 +234,15 @@ threat-bot -config /path/config.yaml efficiency --keys KEY1,KEY2 --expected-ref 
 ```
 
 Both actions reject stale references. Abandonment does not allow another inference
-for unknown paid work. Reconciliation of a terminal-output hold can only attach
+for unknown paid work: it gives the item up. On its next visit the item is
+recorded in `pipeline_quarantine` and consumed, so it is no longer revisited.
+Use it when the retained output is gone for good, for example a terminal-output
+hold on a job older than the batch bucket's object retention. Only the item
+whose own request was abandoned is given up; items that wait for a running job
+in the same round stay deferred. A hold is logged as an error when it is created
+and once per process on the first blocked visit; later visits log at info, and
+abandoned work never logs as an error.
+Reconciliation of a terminal-output hold can only attach
 the original GET-verified job; it does not restore deleted output or establish
 that the output is usable. Inspect the retained output before reconciling, or
 the next recovery will record the same hold again. Editorial publication failures are retained in

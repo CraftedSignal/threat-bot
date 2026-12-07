@@ -112,6 +112,7 @@ type PrefetchClient struct {
 	pending    map[string]error
 
 	mu           sync.Mutex
+	reviewHolds  map[string]struct{} // review references already reported as an error
 	answers      map[string]prefetchedAnswer
 	batchResults map[uint64]struct{}
 	served       map[uint64]struct{}
@@ -149,6 +150,7 @@ func newPrefetchClient(live Client, runner batchRunner, maxPrompts int, logger *
 		maxPrompts:   maxPrompts,
 		logger:       loggerOrDefault(logger),
 		pending:      make(map[string]error),
+		reviewHolds:  make(map[string]struct{}),
 		answers:      make(map[string]prefetchedAnswer),
 		batchResults: make(map[uint64]struct{}),
 		served:       make(map[uint64]struct{}),
@@ -231,11 +233,18 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	c.mu.Unlock()
 	if err != nil {
 		if pending != nil {
-			var review *BatchReviewError
-			if errors.As(err, &review) {
-				c.logger.Error("batch requests require review; inference blocked", "reference", review.Reference, "reason", review.Reason, "requests", len(pending.Keys), "answered", len(answers))
-			} else {
-				c.logger.Info("batch requests remain pending; live duplication deferred", "requests", len(pending.Keys), "answered", len(answers))
+			reviews := batchReviews(err)
+			held := 0
+			for _, review := range reviews {
+				requests := 0
+				if review.Pending != nil {
+					requests = len(review.Pending.Keys)
+				}
+				held += requests
+				c.reportReviewHold(review, requests, len(answers))
+			}
+			if waiting := len(pending.Keys) - held; waiting > 0 || len(reviews) == 0 {
+				c.logger.Info("batch requests remain pending; live duplication deferred", "requests", max(waiting, 0), "answered", len(answers))
 			}
 			return
 		}
@@ -247,6 +256,26 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 		return
 	}
 	c.logger.Info("batch prefetch finished", "requests", len(missing), "answered", len(answers), "duration", time.Since(start).Round(time.Second))
+}
+
+// reportReviewHold logs the requests blocked by one review hold. The hold is
+// durable and the service revisits its item every few minutes, so the error is
+// logged once per hold and process: repeated on every visit it kept an alert
+// open that no operator action could close. Work an operator abandoned is
+// their recorded decision, not an error.
+func (c *PrefetchClient) reportReviewHold(review *BatchReviewError, requests, answered int) {
+	level, msg := slog.LevelError, "batch requests require review; inference blocked"
+	c.mu.Lock()
+	_, reported := c.reviewHolds[review.Reference]
+	c.reviewHolds[review.Reference] = struct{}{}
+	c.mu.Unlock()
+	switch {
+	case BatchJobReferenceState(review.Reference) == "abandoned":
+		level, msg = slog.LevelInfo, "batch requests were abandoned by an operator; inference blocked"
+	case reported:
+		level, msg = slog.LevelInfo, "batch requests remain held for review; inference blocked"
+	}
+	c.logger.Log(context.Background(), level, msg, "reference", review.Reference, "reason", review.Reason, "requests", requests, "answered", answered)
 }
 
 // answer returns a prefetched or persistently cached text for req.

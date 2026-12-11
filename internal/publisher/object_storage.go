@@ -50,7 +50,7 @@ func (p *Publisher) fetchObject(ref ObjectReference) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading feed object: %w", err)
 	}
-	defer resp.Body.Close()
+	defer discardClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("reading feed object: GCS HTTP %d", resp.StatusCode)
 	}
@@ -114,7 +114,7 @@ func (p *Publisher) storeObject(raw []byte) (*ObjectReference, error) {
 		return nil, fmt.Errorf("creating immutable feed object: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
+	discardClose(resp.Body)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusPreconditionFailed {
 		return nil, fmt.Errorf("creating immutable feed object: GCS HTTP %d", resp.StatusCode)
 	}

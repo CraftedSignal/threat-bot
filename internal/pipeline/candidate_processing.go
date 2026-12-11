@@ -13,6 +13,24 @@ import (
 )
 
 func (p *Pipeline) processCandidate(ctx context.Context, key string, state processingCandidate) (resultErr error) {
+	if state.GroundingAcceptedDigest != "" {
+		// Rehydrate authoritative facts before comparing a persisted accepted
+		// check. A restart/cache miss or source outage is not changed evidence.
+		if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if saveErr := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); saveErr != nil {
+				return saveErr
+			}
+			return durableGroundingHoldError{err: err}
+		}
+		if p.acceptedGroundingCurrent(state) {
+			p.logger.Info("resuming grounded candidate finalization", "source_id", state.Item.SourceID)
+			return p.finishGroundedCandidate(ctx, key, state, state.GroundingValidationNotes)
+		}
+		state.GroundingAcceptedDigest, state.GroundingValidationNotes = "", nil
+	}
 	if state.GroundingFailure != nil && (state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold || state.GroundingFailure.Kind == cnaEndpointRecheckBudgetHold) {
 		return durableGroundingHoldError{err: fmt.Errorf("%s", state.GroundingFailure.Detail)}
 	}
@@ -117,8 +135,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		state.GroundingRecheckFailed = false
 	}
-	item, extraction, preCVEs := state.Item, state.Extraction, state.PreCVEs
-	score, confidence, briefYAML := state.Score, state.Confidence, state.BriefYAML
+	item, extraction := state.Item, state.Extraction
+	briefYAML := state.BriefYAML
 	var err error
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
@@ -389,12 +407,23 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 
 	state.groundingPassed(cleanedYAML)
+	state.GroundingAcceptedDigest = p.acceptedGroundingDigest(state)
+	state.GroundingValidationNotes = append([]string(nil), validationNotes...)
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
 	}
 	if err := p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "accepted"); err != nil {
 		return err
 	}
+	return p.finishGroundedCandidate(ctx, key, state, validationNotes)
+}
+
+// finishGroundedCandidate repeats only deterministic enrichment and the
+// publication/merge step that deferred the already checked candidate.
+func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, state processingCandidate, validationNotes []string) error {
+	item, extraction, preCVEs := state.Item, state.Extraction, state.PreCVEs
+	score, confidence, cleanedYAML := state.Score, state.Confidence, state.BriefYAML
+	var err error
 
 	// CVE enrichment: add EPSS, CVSS, KEV data per CVE.
 	subjects := candidateSubjectCVEs(item, extraction)

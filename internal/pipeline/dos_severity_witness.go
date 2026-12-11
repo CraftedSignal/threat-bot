@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -39,31 +38,9 @@ func dosPolicyInputs(raw string) (string, bool) {
 	return doSSHA(string(encoded)), true
 }
 
-func (p *Pipeline) currentDoSEvidence(s processingCandidate) bool {
-	if s.PolicyKey == "" || s.PolicyKey != p.processingPolicyKey() || s.EvidenceKey == "" || s.Item.SourceID == "" {
-		return false
-	}
-	if p.processingKey(s.Item) == s.EvidenceKey {
-		return true
-	}
-	item := s.Item
-	// nilEmptyCollections traverses pointers. Copy them so the comparison does
-	// not mutate the source item shared by the candidate and caller.
-	if item.Discovery != nil {
-		discovery := *item.Discovery
-		item.Discovery = &discovery
-	}
-	if item.SigmaRule != nil {
-		rule := *item.SigmaRule
-		item.SigmaRule = &rule
-	}
-	nilEmptyCollections(reflect.ValueOf(&item).Elem())
-	return p.processingKey(item) == s.EvidenceKey
-}
-
 func (p *Pipeline) validDoSSeverityWitness(s processingCandidate) bool {
 	w := s.DoSSeverityWitness
-	if w == nil || w.Rule != dosSeverityRule || w.SourceID != s.Item.SourceID || w.PolicyKey != s.PolicyKey || w.EvidenceKey != s.EvidenceKey || !p.currentDoSEvidence(s) || w.BriefDigest != doSSHA(s.BriefYAML) {
+	if w == nil || w.Rule != dosSeverityRule || w.SourceID != s.Item.SourceID || w.PolicyKey != s.PolicyKey || w.EvidenceKey != s.EvidenceKey || !p.currentCandidateEvidence(s) || w.BriefDigest != doSSHA(s.BriefYAML) {
 		return false
 	}
 	input, ok := dosPolicyInputs(s.BriefYAML)
@@ -82,7 +59,7 @@ func (p *Pipeline) validDoSSeverityWitness(s processingCandidate) bool {
 // witnessed candidate may establish provenance. Source severity overrides win.
 func (p *Pipeline) recordDoSSeverityWitness(s *processingCandidate, capped bool, prior *processingCandidate, modelAuthored bool) {
 	s.DoSSeverityWitness = nil
-	if !p.currentDoSEvidence(*s) {
+	if !p.currentCandidateEvidence(*s) {
 		return
 	}
 	input, ok := dosPolicyInputs(s.BriefYAML)

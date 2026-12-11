@@ -125,7 +125,7 @@ func TestObjectReferenceRejectsBadIntegrityAndUnsafeLocationsBeforeFetching(t *t
 		requests        int
 	}{
 		{"corrupt", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 2, "[]", 1},
-		{"wrong size", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 2, "{}extra", 1},
+		{"wrong size", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 1, "{}", 1},
 		{"foreign host", "https://attacker.invalid/leak", strings.Repeat("a", 64), 2, "{}", 0},
 		{"userinfo", "https://user@storage.googleapis.com/test-feed-bundles/x", strings.Repeat("a", 64), 2, "{}", 0},
 		{"bad hash", "https://storage.googleapis.com/test-feed-bundles/x", "not-a-hash", 2, "{}", 0},

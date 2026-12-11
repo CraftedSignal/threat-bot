@@ -54,9 +54,12 @@ func (p *Publisher) fetchObject(ref ObjectReference) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("reading feed object: GCS HTTP %d", resp.StatusCode)
 	}
-	raw, err := readFeedFile(resp.Body, ref.Size, maxFeedFileBytes)
+	raw, err := readFeedFile(resp.Body, ref.Size, ref.Size)
 	if err != nil {
 		return nil, fmt.Errorf("reading feed object: %w", err)
+	}
+	if int64(len(raw)) != ref.Size {
+		return nil, fmt.Errorf("feed object size mismatch: got %d bytes, want %d", len(raw), ref.Size)
 	}
 	if ComputeChecksum(raw) != ref.SHA256 {
 		return nil, fmt.Errorf("feed object SHA-256 mismatch")

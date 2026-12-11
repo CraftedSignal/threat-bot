@@ -1,6 +1,8 @@
 package publisher
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -296,6 +298,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 	mergedByID := make(map[string]BundleBrief, len(p.pending))
 	type mergedSegment struct {
 		existing SegmentContent
+		original SegmentContent
 		sha      string
 		briefs   []BundleBrief
 	}
@@ -308,6 +311,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		if fetchErr != nil {
 			return fmt.Errorf("fetching segment %s: %w", key, fetchErr)
 		}
+		original := *existingSeg
 
 		// Get all briefs for this segment from the manifest.
 		existingSeg.Briefs = excludeRetiredBriefs(existingSeg.Briefs, p.pendingRetirements)
@@ -339,7 +343,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		for _, brief := range merged {
 			mergedByID[brief.ID] = brief
 		}
-		mergedSegments[key] = mergedSegment{existing: *existingSeg, sha: segSHA, briefs: merged}
+		mergedSegments[key] = mergedSegment{existing: *existingSeg, original: original, sha: segSHA, briefs: merged}
 	}
 
 	// Every rejection is known now. With nothing left to publish, skip the
@@ -358,6 +362,18 @@ func (p *Publisher) flushSegmentedRelease() error {
 		segContent := &SegmentContent{
 			Briefs:  merged,
 			Digests: mergeDigests(existingSeg.Digests, digestsBySegment[key]),
+		}
+		before, err := json.Marshal(mergedSegments[key].original)
+		if err != nil {
+			return fmt.Errorf("comparing existing segment %s: %w", key, err)
+		}
+		after, err := json.Marshal(segContent)
+		if err != nil {
+			return fmt.Errorf("comparing pending segment %s: %w", key, err)
+		}
+		if segSHA != "" && bytes.Equal(before, after) {
+			p.logger.Info("segment unchanged; retaining encrypted payload", "key", key)
+			continue
 		}
 
 		encrypted, encErr := EncryptSegment(segContent, bundleVersion(), now, p.publicKey)

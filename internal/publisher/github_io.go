@@ -52,6 +52,20 @@ func (p *Publisher) fetchBundle() (*BundleContent, string, error) {
 // only after the last attempt. Other 4xx responses (e.g. 409 stale SHA, 422
 // validation failure) are returned immediately.
 func (p *Publisher) putFile(path string, manifest *BundleManifest, sha, message string) (string, error) {
+	if p.settings.ObjectBucket != "" {
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			return "", err
+		}
+		ref, err := p.storeObject(raw)
+		if err != nil {
+			return "", err
+		}
+		if err := p.putJSONFile(path, ref, sha, message); err != nil {
+			return "", err
+		}
+		return ref.SHA256, nil
+	}
 	// Marshal the small fields once; the content goes between them. Content
 	// is base64, which JSON never escapes, so the streamed bytes equal
 	// json.Marshal(manifest).
@@ -569,6 +583,18 @@ func decodeSegment(raw []byte, publicKey string) (*SegmentContent, error) {
 // fetchJSONFile fetches a file from GitHub and returns the raw bytes and SHA.
 // Returns (nil, "", nil) on 404.
 func (p *Publisher) fetchJSONFile(path string) ([]byte, string, error) {
+	raw, sha, err := p.fetchGitJSONFile(path)
+	if err != nil || raw == nil {
+		return raw, sha, err
+	}
+	raw, err = p.resolveObjectReference(raw)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolving %s: %w", path, err)
+	}
+	return raw, sha, nil
+}
+
+func (p *Publisher) fetchGitJSONFile(path string) ([]byte, string, error) {
 	if staged, ok := p.stagedGitFile(path); ok {
 		if staged.deleted {
 			return nil, "", nil

@@ -43,13 +43,14 @@ const retirementOutboxPrefix = "retire:"
 // Mutating methods require serial calls, as provided by the service main loop;
 // NewestPublicBrief separately synchronizes concurrent health-monitor reads.
 type Publisher struct {
-	settings  PublicationSettings
-	repoSlug  string        // "owner/repo"
-	publicKey string        // hex-encoded public key for bundle encryption
-	tokenFn   func() string // GitHub App installation token
-	apiURL    string        // GitHub API base URL (for testing)
-	client    *http.Client
-	logger    *slog.Logger
+	settings     PublicationSettings
+	repoSlug     string        // "owner/repo"
+	publicKey    string        // hex-encoded public key for bundle encryption
+	tokenFn      func() string // GitHub App installation token
+	apiURL       string        // GitHub API base URL (for testing)
+	client       *http.Client
+	objectClient *http.Client // lazily initialized ADC client for private GCS
+	logger       *slog.Logger
 	// Blob download tuning; zero values mean the defaults below.
 	blobDeadlineBase time.Duration   // fixed part of a blob download's deadline
 	blobRate         int64           // assumed worst-case bytes per second

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type objectTransport func(*http.Request) (*http.Response, error)
@@ -125,7 +126,8 @@ func TestObjectReferenceRejectsBadIntegrityAndUnsafeLocationsBeforeFetching(t *t
 		requests        int
 	}{
 		{"corrupt", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 2, "[]", 1},
-		{"wrong size", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 1, "{}", 1},
+		{"declared too small", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 1, "{}", 1},
+		{"declared too large", "https://storage.googleapis.com/test-feed-bundles/objects/sha256/44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a.json", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", 3, "{}", 1},
 		{"foreign host", "https://attacker.invalid/leak", strings.Repeat("a", 64), 2, "{}", 0},
 		{"userinfo", "https://user@storage.googleapis.com/test-feed-bundles/x", strings.Repeat("a", 64), 2, "{}", 0},
 		{"bad hash", "https://storage.googleapis.com/test-feed-bundles/x", "not-a-hash", 2, "{}", 0},
@@ -181,5 +183,76 @@ func TestExistingImmutableObjectMustMatchBeforeReferenceCommit(t *testing.T) {
 	})
 	if err == nil || repo.refUpdates != 0 {
 		t.Fatalf("corrupt preexisting object published: %v", err)
+	}
+}
+
+func TestSTIXPayloadsUseObjectReferencesAndUnchangedExportsNeverRewriteObjects(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	p.settings.ObjectBucket = "test-feed-bundles"
+	objects := map[string][]byte{}
+	uploads := 0
+	p.objectClient = &http.Client{Transport: objectTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			uploads++
+			name := req.URL.Query().Get("name")
+			if _, ok := objects[name]; ok {
+				return objectResponse(http.StatusPreconditionFailed, nil), nil
+			}
+			objects[name], _ = io.ReadAll(req.Body)
+			return objectResponse(http.StatusOK, []byte(`{}`)), nil
+		}
+		name := strings.TrimPrefix(req.URL.Path, "/test-feed-bundles/")
+		data, ok := objects[name]
+		if !ok {
+			return objectResponse(http.StatusNotFound, nil), nil
+		}
+		return objectResponse(http.StatusOK, data), nil
+	})}
+	now := time.Now().UTC().Add(-time.Minute)
+	p.pending = []BundleBrief{{ID: "stix-offload", EventID: "stix-offload", Slug: "stix-offload", Title: "STIX offload", PublishedAt: now.Format(time.RFC3339)}}
+	if err := p.FlushSegmented(); err != nil {
+		t.Fatal(err)
+	}
+	refs := map[string]string{}
+	for path, raw := range repo.files {
+		if path != "site/static/stix.json" && !strings.HasPrefix(path, "site/static/stix/") {
+			continue
+		}
+		if path == "site/static/stix/index.json" {
+			if bytes.Contains(raw, []byte(`"type":"craftedsignal.feed-object"`)) {
+				t.Fatal("STIX index must remain inline")
+			}
+			continue
+		}
+		var ref ObjectReference
+		if err := json.Unmarshal(raw, &ref); err != nil {
+			t.Fatal(err)
+		}
+		if ref.Type != "craftedsignal.feed-object" || len(raw) > 1024 {
+			t.Fatalf("STIX payload remained in Git: %s (%d bytes)", path, len(raw))
+		}
+		data, _, err := p.fetchJSONFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateSTIX(data, 1); err != nil {
+			t.Fatalf("resolved %s: %v", path, err)
+		}
+		refs[path] = string(raw)
+	}
+	if len(refs) < 4 {
+		t.Fatalf("missing rolling/monthly/immutable STIX paths: %v", refs)
+	}
+	firstUploads := uploads
+	if err := p.PublishSTIXBundle(); err != nil {
+		t.Fatal(err)
+	}
+	if uploads != firstUploads {
+		t.Fatalf("unchanged STIX export rewrote GCS objects: before=%d after=%d", firstUploads, uploads)
+	}
+	for path, before := range refs {
+		if string(repo.files[path]) != before {
+			t.Fatalf("unchanged STIX pointer changed: %s", path)
+		}
 	}
 }

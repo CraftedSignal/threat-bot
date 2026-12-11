@@ -15,7 +15,7 @@ const FeedObjectType = "craftedsignal.feed-object"
 
 // ObjectReference replaces a large Git file with an immutable GCS object.
 // Checksums in the segment manifest cover the referenced bytes, not this ref.
-// Objects contain the existing encrypted JSON format, with identical bytes.
+// Objects contain encrypted feed JSON or public STIX JSON, with identical bytes.
 type ObjectReference struct {
 	Type    string `json:"type"`
 	Version int    `json:"version"`

@@ -12,7 +12,7 @@ type PublicationSettings struct {
 	Branch      string
 	AuthorName  string
 	AuthorEmail string
-	// ObjectBucket stores encrypted payloads outside Git history. Empty keeps
+	// ObjectBucket stores large feed payloads outside Git history. Empty keeps
 	// the legacy inline format for portable standalone deployments.
 	ObjectBucket string
 	ObjectPrefix string

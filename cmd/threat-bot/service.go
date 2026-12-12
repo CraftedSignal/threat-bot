@@ -34,7 +34,7 @@ func runScraper() {
 	defer cancel()
 
 	// GitHub token source: either GitHub App or static GITHUB_TOKEN env var.
-	ghTokenFn, err := newGitHubTokenFn(cfg.GitHub, logger)
+	ghTokenFn, err := publicationTokenFn(cfg, logger)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error setting up GitHub auth: %v\n", err)
 		os.Exit(1)
@@ -154,7 +154,7 @@ func runScraper() {
 
 	// Publisher (for auto-publish)
 	var pub *publisher.Publisher
-	if cfg.Pipeline.AutoPublish && cfg.Publish.RepoSlug != "" && ghTokenFn != nil {
+	if cfg.Pipeline.AutoPublish && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || ghTokenFn != nil) {
 		pub = newServicePublisher(cfg, ghTokenFn, logger, llmClient, db)
 		pub.UseSegmented = true
 		flushRestored(pub, logger)

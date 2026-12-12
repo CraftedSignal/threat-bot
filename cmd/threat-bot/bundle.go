@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/craftedsignal/threat-bot/internal/publisher"
+	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
 func runBundle(args []string) {
@@ -23,20 +23,27 @@ func runBundle(args []string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	if cfg.Publish.RepoSlug == "" || cfg.Publish.FeedPublicKey == "" {
-		fmt.Fprintln(os.Stderr, "error: bundle command requires publish.repo_slug and publish.feed_public_key in config")
+	if !publicationConfigured(cfg) {
+		fmt.Fprintln(os.Stderr, "error: bundle command requires a configured publication backend and feed_public_key")
 		os.Exit(1)
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseLogLevel()}))
 
-	ghTokenFn, err := newGitHubTokenFn(cfg.GitHub, logger)
+	var journal *storage.DB
+	if cfg.DB.Path != "" {
+		journal, err = storage.Open(cfg.DB.Path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error opening publication journal: %v\n", err)
+			os.Exit(1)
+		}
+		defer func() { _ = journal.Close() }()
+	}
+	pub, err := newCommandPublisher(cfg, logger, journal, nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error setting up GitHub auth: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error setting up publication: %v\n", err)
 		os.Exit(1)
 	}
-
-	pub := publisher.New(cfg.Publish.RepoSlug, cfg.Publish.FeedPublicKey, ghTokenFn, logger, publicationSettings(cfg))
 
 	switch args[0] {
 	case "migrate":
@@ -101,7 +108,11 @@ func runBundle(args []string) {
 			fmt.Fprintf(os.Stderr, "error building LLM client: %v\n", err)
 			os.Exit(1)
 		}
-		pubLLM := publisher.New(cfg.Publish.RepoSlug, cfg.Publish.FeedPublicKey, ghTokenFn, logger, publicationSettings(cfg), publisher.WithLLMClient(clients.Primary))
+		pubLLM, err := newCommandPublisher(cfg, logger, journal, clients.Primary)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error setting up publication: %v\n", err)
+			os.Exit(1)
+		}
 
 		var slugs []string
 		for _, s := range strings.Split(slugList, ",") {

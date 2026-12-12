@@ -61,6 +61,9 @@ func immutableSTIXPath(month string, data []byte) string {
 // publication grows the tree the site build checks out. Files that do not
 // follow the release naming contract are left for the site build to reject.
 func (p *Publisher) removeUnreferencedSTIXReleases(referenced map[string]bool) error {
+	if p.backend == "gcs" {
+		return nil
+	}
 	if p.publication == nil {
 		return fmt.Errorf("no active Git publication")
 	}
@@ -96,7 +99,7 @@ func (p *Publisher) publishSTIXBundle() error {
 		return fmt.Errorf("fetching manifest for STIX export: %w", err)
 	}
 
-	now := time.Now().UTC()
+	now := p.publicationTime()
 	generated := now.Format("2006-01-02T15:04:05.000Z")
 	monthEntries := make([]stixIndexEntry, 0, 4)
 	recent30, err := p.forEachSTIXMonth(manifest, now, func(month string, briefs []BundleBrief) error {
@@ -247,6 +250,10 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 	if entry.Month != "" {
 		aliasRepoPath = "site/static/stix/" + entry.Month + ".json"
 	}
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(aliasRepoPath, data)
+		return err
+	}
 	if p.publication != nil {
 		// Both paths can name the exact same immutable Git blob. Preserve the
 		// alias metadata read/conflict tracking, then reference that validated
@@ -276,6 +283,10 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 // and retry with the branch's actual current SHA. Stale-SHA conflicts are also
 // retried after a fresh lookup; other client errors remain terminal.
 func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, data)
+		return err
+	}
 	if p.settings.ObjectBucket != "" {
 		ref, err := p.storeObject(data)
 		if err != nil {
@@ -324,6 +335,10 @@ func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, mess
 // STIX is public data; storing its immutable bytes alongside encrypted feed
 // payloads keeps every large publication projection out of Git history.
 func (p *Publisher) putSTIXPayload(path string, data []byte, sha, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, data)
+		return err
+	}
 	if p.settings.ObjectBucket == "" {
 		return p.putMarkdownFile(path, data, sha, message)
 	}

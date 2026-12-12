@@ -612,6 +612,10 @@ func preserveExistingPublicIdentity(incoming BundleBrief, existing []byte) (Bund
 
 // putMarkdownFile uploads raw bytes to the GitHub Contents API.
 func (p *Publisher) putMarkdownFile(path string, content []byte, sha, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, content)
+		return err
+	}
 	if p.publication != nil {
 		_, err := p.stageGitFile(path, content)
 		return err
@@ -702,6 +706,9 @@ func (p *Publisher) readMaintenanceSegment(path string) (*SegmentContent, error)
 // BackfillMarkdown, limited to the requested slugs or immutable brief IDs.
 // An empty selection keeps the original full-corpus behavior.
 func (p *Publisher) BackfillMarkdownSlugs(slugs []string) error {
+	if p.backend == "gcs" {
+		return p.backfillStorageMarkdown(slugs)
+	}
 	selection := newBackfillSelection(slugs)
 	entries, err := p.listDir("output/briefs")
 	if err != nil {

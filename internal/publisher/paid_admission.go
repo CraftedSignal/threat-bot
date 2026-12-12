@@ -2,6 +2,7 @@ package publisher
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +24,44 @@ type paidPublicationAdmission struct {
 	depth          int
 	proof          bool
 	proofToken     string
+	context        context.Context
+	ackTransport   http.RoundTripper
+	migrationSink  string
 }
 
 // WithPaidAdmission shares one gate with every paid service caller. Initialize
 // must run before restoring work or constructing any paid startup smoke call.
 func WithPaidAdmission(gate *paidadmission.Gate) PublisherOption {
-	return func(p *Publisher) { p.admission = gate; p.admissionState = &paidPublicationAdmission{} }
+	return func(p *Publisher) {
+		var migration string
+		if p.admissionState != nil {
+			migration = p.admissionState.migrationSink
+		}
+		p.admission = gate
+		p.admissionState = &paidPublicationAdmission{migrationSink: migration}
+	}
+}
+
+// WithPaidAdmissionMigrationSink permits only the explicitly reviewed old
+// authority to move to the configured GCS authority. Empty is the fail-closed
+// default; another Git repository can never use this migration permission.
+func WithPaidAdmissionMigrationSink(reviewedOldSink string) PublisherOption {
+	return func(p *Publisher) {
+		if p.admissionState == nil {
+			p.admissionState = &paidPublicationAdmission{}
+		}
+		p.admissionState.migrationSink = reviewedOldSink
+	}
+}
+func (p *Publisher) paidServedAuthorityAllowed() error {
+	s := p.admissionState
+	if p.backend != "gcs" {
+		return errors.New("served admission requires GCS authority")
+	}
+	if s.hold != nil && s.hold.Sink != p.paidAdmissionSink() && (s.migrationSink == "" || s.hold.Sink != s.migrationSink) {
+		return errors.New("paid admission migration authority is not explicitly reviewed")
+	}
+	return nil
 }
 func (p *Publisher) paidAdmissionNow() time.Time {
 	if p.admissionNow != nil {
@@ -56,6 +89,12 @@ func (p *Publisher) InitializePaidAdmission() error {
 	}
 	if p.journal == nil {
 		return errors.New("paid admission requires a durable publication journal")
+	}
+	if migration := p.admissionState.migrationSink; migration != "" {
+		raw, err := hex.DecodeString(migration)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != migration {
+			return errors.New("invalid paid admission migration sink fingerprint")
+		}
 	}
 	h, token, err := p.journal.LoadPaidAdmission()
 	if err != nil {
@@ -137,6 +176,38 @@ func (p *Publisher) beginPaidPublication() (func(*error), error) {
 }
 func (p *Publisher) releasePaidAdmissionAfterProgress() error {
 	s := p.admissionState
+	incident, receipts, err := p.journal.LoadPaidServedReceipts()
+	if err != nil {
+		p.admission.Hold()
+		return err
+	}
+	if len(receipts) != 0 {
+		p.admission.Hold()
+		if p.backend != "gcs" || s.hold == nil || s.token == "" {
+			return paidadmission.ErrDeferred
+		}
+		if err := p.paidServedAuthorityAllowed(); err != nil {
+			return err
+		}
+		ctx := s.context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err = p.verifyPaidServedReceipts(ctx, receipts); err != nil {
+			return err
+		}
+		cleared, err := p.journal.ClearPaidServedAdmissionIfDrained(s.token, incident)
+		if err != nil {
+			return err
+		}
+		if !cleared {
+			return paidadmission.ErrDeferred
+		}
+		s.hold = nil
+		s.token = ""
+		p.admission.Release()
+		return nil
+	}
 	if s.hold == nil {
 		if !p.admission.Closed() {
 			return nil
@@ -292,6 +363,8 @@ func (p *Publisher) RetryPaidAdmission(ctx context.Context) error {
 		return paidadmission.ErrDeferred
 	}
 	s.probe = true
+	s.context = ctx
+	defer func() { s.context = nil }()
 	s.stopped = false
 	result := func() (err error) {
 		done, err := p.beginPaidPublication()
@@ -316,7 +389,7 @@ func (p *Publisher) RetryPaidAdmission(ctx context.Context) error {
 // receipt, through the existing read-only fence/ancestry protocol. A saved
 // unrelated historical root or wrong digest cannot acknowledge current work.
 func (p *Publisher) verifiedPaidStorageReceipt(a *storage.PublicationAttempt) (bool, error) {
-	if p.admission == nil || p.admissionState.hold == nil {
+	if p.admission == nil {
 		return false, nil
 	}
 	if a.Fingerprint != p.storageFingerprint() {
@@ -340,5 +413,15 @@ func (p *Publisher) verifiedPaidStorageReceipt(a *storage.PublicationAttempt) (b
 	if actual.Status != "committed" || actual.Root != receipt.Root || actual.Sequence != receipt.Sequence {
 		return false, errors.New("paid admission publication receipt mismatch")
 	}
+
+	if err := p.requirePaidServedAdmission(); err != nil {
+		return false, err
+	}
+	s := p.admissionState
+	token, err := p.journal.SavePaidServedReceipt(s.token, a)
+	if err != nil {
+		return false, fmt.Errorf("persist owed served receipt: %w", err)
+	}
+	s.token = token
 	return true, nil
 }

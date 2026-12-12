@@ -16,7 +16,7 @@ import (
 
 const paidAdmissionID = paidadmission.ControlID
 const paidAdmissionKind = paidadmission.ControlKind
-const maxPaidAdmissionPayload = 2048
+const maxPaidAdmissionPayload = 64 << 10
 
 var ErrPaidAdmissionConflict = errors.New("paid admission changed")
 var errInvalidPaidAdmission = errors.New("invalid paid admission control record")
@@ -25,8 +25,9 @@ var errReservedAdmissionControl = errors.New("reserved paid admission control id
 // Nonce binds even byte-identical holds after deletion/reinsertion and SQLite
 // sequence reuse. CAS updates retain it; a new incident always gets a new one.
 type paidAdmissionWire struct {
-	Nonce string             `json:"nonce"`
-	Hold  paidadmission.Hold `json:"hold"`
+	Nonce  string              `json:"nonce"`
+	Hold   paidadmission.Hold  `json:"hold"`
+	Served *paidServedEnvelope `json:"served,omitempty"`
 }
 type admissionQuerier interface {
 	Query(string, ...any) (*sql.Rows, error)
@@ -64,6 +65,9 @@ func loadPaidAdmission(q admissionQuerier) (*paidAdmissionWire, string, error) {
 		nonce, err := hex.DecodeString(decoded.Nonce)
 		if err != nil || len(nonce) != 32 || hex.EncodeToString(nonce) != decoded.Nonce || decoded.Hold.Validate() != nil {
 			return nil, "", errInvalidPaidAdmission
+		}
+		if err := validateServedEnvelope(&decoded); err != nil {
+			return nil, "", err
 		}
 		// Only this adapter writes the format. Canonical encoding also rejects
 		// duplicate fields, alternate aliases and ambiguous control records.
@@ -158,7 +162,7 @@ func (d *DB) ClearPaidAdmissionIfDrained(expectedToken string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if wire == nil || current != expectedToken {
+	if wire == nil || current != expectedToken || wire.Served != nil {
 		return false, nil
 	}
 	var pending bool

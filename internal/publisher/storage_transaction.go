@@ -80,7 +80,12 @@ func (p *Publisher) initializeStorage() error {
 
 // RecoverPublication runs before restoring any outbox inputs. An unresolved GCS
 // attempt also blocks legacy rollback; it is never reinterpreted as Git work.
-func (p *Publisher) RecoverPublication() error {
+func (p *Publisher) RecoverPublication() (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 	if p.journal == nil {
 		if p.backend == "gcs" {
 			return fmt.Errorf("gcs publication requires a durable journal")
@@ -171,7 +176,7 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	}
 	rows := []storage.OutboxRow{}
 	if p.captureOutbox {
-		for id, seq := range p.outboxSeq {
+		for id, seq := range p.outboxSnapshot() {
 			row, ok := p.outboxRows[id]
 			if !ok || row.Seq != seq {
 				return fmt.Errorf("missing exact buffered outbox identity: %s", id)
@@ -299,6 +304,10 @@ func (p *Publisher) confirmStorageAttempt(a *storage.PublicationAttempt, out fee
 	return p.finishStorageAttempt(a)
 }
 func (p *Publisher) finishStorageAttempt(a *storage.PublicationAttempt) error {
+	verified, err := p.verifiedPaidStorageReceipt(a)
+	if err != nil {
+		return err
+	}
 	var plan storagePlan
 	if err := json.Unmarshal(a.Plan, &plan); err != nil {
 		return err
@@ -366,7 +375,13 @@ func (p *Publisher) finishStorageAttempt(a *storage.PublicationAttempt) error {
 			}
 		}
 	}
-	return p.journal.CompletePublicationAttempt(a.ID)
+	if err := p.journal.CompletePublicationAttempt(a.ID); err != nil {
+		return err
+	}
+	if verified {
+		p.admissionState.proof = true
+	}
+	return nil
 }
 func (p *Publisher) storageHead() (*feedstore.Head, error) {
 	if p.storageTx != nil {

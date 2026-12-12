@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -46,6 +47,9 @@ const retirementOutboxPrefix = "retire:"
 // Mutating methods require serial calls, as provided by the service main loop;
 // NewestPublicBrief separately synchronizes concurrent health-monitor reads.
 type Publisher struct {
+	admissionState *paidPublicationAdmission
+	admission      *paidadmission.Gate
+	admissionNow   func() time.Time
 	backend        string
 	journal        *storage.DB
 	feedStore      *feedstore.Store
@@ -235,7 +239,12 @@ func (p *Publisher) validRules(brief *BundleBrief) []BundleRule {
 
 // Flush encrypts all pending briefs into the bundle and pushes a single commit.
 // When UseSegmented is true, it delegates to FlushSegmented instead.
-func (p *Publisher) Flush() error {
+func (p *Publisher) Flush() (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 	if p.backend != "gcs" {
 		if err := p.RecoverPublication(); err != nil {
 			return err
@@ -310,7 +319,12 @@ const putFileMaxAttempts = 3
 var putFileRetryDelays = []time.Duration{2 * time.Second, 4 * time.Second}
 
 // PublishDigest generates a digest and pushes it as an encrypted JSON file to the feed repo.
-func (p *Publisher) PublishDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) error {
+func (p *Publisher) PublishDigest(ctx context.Context, db *storage.DB, cfg DigestConfig) (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 	cfg.LLMClient = p.llmClient
 	digest, err := GenerateDigest(ctx, db, cfg)
 	if err != nil {

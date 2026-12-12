@@ -11,6 +11,11 @@ import (
 // ErrDeferred is an expected admission result, not a model failure.
 var ErrDeferred = errors.New("publication backpressure: paid work deferred")
 
+// ControlID and ControlKind identify the recognized outbox control protocol.
+// Publication data readers must exclude either identity, including malformed rows.
+const ControlID = "control:paid-admission:v1"
+const ControlKind = "paid_admission"
+
 // Hold is the durable known-quota incident. Sink is an authority hash, never a credential.
 type Hold struct {
 	Version  int       `json:"version"`

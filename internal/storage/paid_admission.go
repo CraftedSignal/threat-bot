@@ -14,8 +14,8 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
-const paidAdmissionID = "control:paid-admission:v1"
-const paidAdmissionKind = "paid_admission"
+const paidAdmissionID = paidadmission.ControlID
+const paidAdmissionKind = paidadmission.ControlKind
 const maxPaidAdmissionPayload = 2048
 
 var ErrPaidAdmissionConflict = errors.New("paid admission changed")

@@ -878,6 +878,9 @@ func (p *Publisher) putJSONFile(path string, v interface{}, sha, message string)
 // network errors, respects context cancellation, and observes the rate-limit
 // floor between attempts.
 func (p *Publisher) putContentsWithRetry(ctx context.Context, path string, payload []byte, description string) error {
+	if err := p.checkPaidPublication(); err != nil {
+		return err
+	}
 	if p.backend == "gcs" {
 		return fmt.Errorf("gcs cannot write Git contents")
 	}
@@ -917,7 +920,7 @@ func (p *Publisher) putContentsWithRetry(ctx context.Context, path string, paylo
 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, githubErrorBodyBytes))
 		_ = resp.Body.Close()
-		lastErr = &githubAPIError{status: resp.StatusCode, body: string(respBody)}
+		lastErr = p.captureRepositoryQuota(&githubAPIError{status: resp.StatusCode, body: string(respBody)})
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			// Honor Retry-After if present, otherwise fall through to

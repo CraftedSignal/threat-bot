@@ -13,7 +13,12 @@ import (
 // FlushSegmented publishes all encrypted segments, indexes, public Markdown,
 // and STIX artifacts through one branch ref update. Pending state is retained
 // unless that ref update succeeds.
-func (p *Publisher) FlushSegmented() error {
+func (p *Publisher) FlushSegmented() (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 	if p.backend == "gcs" {
 		if err := p.RecoverPublication(); err != nil {
 			return err

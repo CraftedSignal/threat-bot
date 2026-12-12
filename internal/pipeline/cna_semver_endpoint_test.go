@@ -164,7 +164,10 @@ func TestCNASemverEndpointsRejectAmbiguity(t *testing.T) {
 	for name, versions := range map[string]string{
 		"endpoint within range": `[{"version":"0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.4","status":"unaffected","versionType":"semver"}]`,
 		"different type":        `[{"version":"0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"git"}]`,
-		"non-open lower bound":  `[{"version":"3.0.0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
+		"equal lower bound":     `[{"version":"4.7.5","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
+		"reversed lower bound":  `[{"version":"5.0.0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
+		"ambiguous lower bound": `[{"version":"3.00.0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
+		"overflowing lower":     `[{"version":"18446744073709551616.0.0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
 		"multiple affected":     `[{"version":"0","status":"affected","versionType":"semver","lessThan":"4.7.5"},{"version":"5.0.0","status":"affected","versionType":"semver","lessThan":"6.0.0"},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
 		"prerelease":            `[{"version":"0","status":"affected","versionType":"semver","lessThan":"4.7.5-rc1"},{"version":"4.7.5-rc1","status":"unaffected","versionType":"semver"}]`,
 		"changes":               `[{"version":"0","status":"affected","versionType":"semver","lessThan":"4.7.5","changes":[{"at":"2.0.0","status":"unaffected"}]},{"version":"4.7.5","status":"unaffected","versionType":"semver"}]`,
@@ -177,6 +180,64 @@ func TestCNASemverEndpointsRejectAmbiguity(t *testing.T) {
 			}
 			if got, ok := entry.ranges(); ok || len(entry.exclusiveReleaseBounds()) != 0 {
 				t.Fatalf("ambiguous range accepted: %v", got)
+			}
+		})
+	}
+}
+
+// These numeric semver intervals and explicit unaffected endpoints are from
+// the primary CNA records observed in production on 2026-12-12. Rejecting a
+// nonzero lower bound produced a contradictory machine gap, then paid repair
+// rejected the fixed release the shared release-bound policy supports.
+func TestCNANumericSemverIntervalEndpointKeepsSourceScopeConsistent(t *testing.T) {
+	for _, tc := range []struct{ cve, product, lower, fixed string }{
+		{"CVE-2026-150323", "incus", "7.0.0", "7.7.0"},
+		{"CVE-2026-150316", "incus", "6.0.0", "6.0.8"},
+		{"CVE-2026-147791", "OpenL Studio", "5.25.0", "7.0.0"},
+		{"CVE-2099-4001", "Numeric ordering", "7.9.0", "7.10.0"},
+	} {
+		t.Run(tc.cve, func(t *testing.T) {
+			entry := cnaAffectedEntry{Product: tc.product, DefaultStatus: "unaffected", Versions: []cnaAffectedVersion{
+				{Version: tc.lower, LessThan: tc.fixed, Status: "affected", VersionType: "semver"},
+				{Version: tc.fixed, Status: "unaffected", VersionType: "semver"},
+			}}
+			raw, err := json.Marshal(entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record cnaSourceRecord
+			if err := json.Unmarshal([]byte(`{"affected":[`+string(raw)+`]}`), &record); err != nil {
+				t.Fatal(err)
+			}
+			facts, gap := record.sourceFacts(tc.cve)
+			if strings.Contains(gap, "usable remediation is not present") {
+				t.Fatalf("coverage contradicts the stated exclusive endpoint: %s", gap)
+			}
+			primary := primaryRecordFacts{Included: facts}
+			wantRange := ">= " + tc.lower + ", < " + tc.fixed
+			if got, ok := entry.ranges(); !ok || !slices.Equal(got, []string{wantRange}) {
+				t.Fatalf("numeric semver source range lost: %v, %v", got, ok)
+			}
+			if gaps := unresolvedPrimaryScopeGaps(primary, nil); len(gaps) != 0 {
+				t.Fatalf("a literal interval was labeled unmappable: %v", gaps)
+			}
+			if guidance := releaseBoundRemediationGuidance(primary); !strings.Contains(guidance, "fixed release "+tc.fixed+" (affected "+wantRange+")") {
+				t.Fatalf("assembly/checker lack the same endpoint evidence: %s", guidance)
+			}
+			brief := "title: " + tc.cve + "\naffected_products: [" + tc.product + "]\n"
+			if got := renderedProducts(t, injectAffectedRanges(brief, scraper.RawItem{Source: "nvd"}, primary)); !slices.Equal(got, []string{tc.product + " (" + wantRange + ")"}) {
+				t.Fatalf("deterministic applicability lost its lower bound: %v", got)
+			}
+			for name, unsafe := range map[string]primaryRecordFacts{
+				"truncated":        {Included: facts, Truncated: true},
+				"multiple entries": {Included: append(append([]cnaSourceFact(nil), facts...), facts[0])},
+				"incomplete entry": {Included: facts, Incomplete: facts},
+			} {
+				t.Run(name, func(t *testing.T) {
+					if guidance := releaseBoundRemediationGuidance(unsafe); guidance != "" {
+						t.Fatalf("partial or ambiguous record produced fixed-release guidance: %s", guidance)
+					}
+				})
 			}
 		})
 	}

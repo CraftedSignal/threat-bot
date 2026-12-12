@@ -510,3 +510,57 @@ func TestFenceRejectsMissingWebSource(t *testing.T) {
 		t.Fatal("accepted missing source root")
 	}
 }
+
+type holdHead struct {
+	base    http.RoundTripper
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *holdHead) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == "POST" && strings.HasSuffix(r.URL.Query().Get("name"), "head/current.json") {
+		h.once.Do(func() { close(h.entered); <-h.release })
+	}
+	return h.base.RoundTrip(r)
+}
+func TestCASConflictKeepsWinningSnapshot(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	token := func(context.Context) (string, error) { return "test", nil }
+	hold := &holdHead{base: http.DefaultTransport, entered: make(chan struct{}), release: make(chan struct{})}
+	slow, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: hold})
+	fast, _ := NewTestStore("test", srv.URL, token, srv.Client())
+	ctx := context.Background()
+	result := make(chan error, 1)
+	go func() {
+		_, e := slow.Commit(ctx, Feed, nil, 0, Operation{ID: "slow", PayloadSHA256: strings.Repeat("1", 64)}, nil, nil)
+		result <- e
+	}()
+	<-hold.entered
+	winner, e := fast.Commit(ctx, Feed, nil, 0, Operation{ID: "fast", PayloadSHA256: strings.Repeat("2", 64)}, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	close(hold.release)
+	if e = <-result; !errors.Is(e, ErrConflict) {
+		t.Fatalf("want conflict: %v", e)
+	}
+	h, _, e := fast.ReadHead(ctx, Feed)
+	if e != nil || h.Root != winner.Root {
+		t.Fatalf("winner lost: %+v %v", h, e)
+	}
+}
+func TestStageRejectsOversize(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	_, e := s.Stage(context.Background(), Feed, "public-input", "text/plain", io.LimitReader(zeroReader{}, MaxArtifact+1))
+	if e == nil {
+		t.Fatal("accepted oversized artifact")
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }

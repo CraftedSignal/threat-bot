@@ -47,8 +47,13 @@ func (c *Config) ValidateFor(command string) error {
 	if err := c.LLM.Validate(needLLM); err != nil {
 		return err
 	}
-	if err := c.GitHub.Validate(); err != nil {
-		return err
+	// GCS publication does not consume GitHub App settings. Its optional source
+	// authentication is selected independently at service startup; obsolete App
+	// fields must not prevent publication preflight. Git keeps strict validation.
+	if c.Publish.Backend != "gcs" {
+		if err := c.GitHub.Validate(); err != nil {
+			return err
+		}
 	}
 	if err := validateDurations(reflect.ValueOf(*c), ""); err != nil {
 		return err

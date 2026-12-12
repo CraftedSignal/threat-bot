@@ -33,8 +33,8 @@ func runScraper() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// GitHub token source: either GitHub App or static GITHUB_TOKEN env var.
-	ghTokenFn, err := publicationTokenFn(cfg, logger)
+	// Source polling can use optional GitHub auth independently of publication.
+	sourceTokenFn, publishTokenFn, err := serviceGitHubTokenFns(cfg, logger)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error setting up GitHub auth: %v\n", err)
 		os.Exit(1)
@@ -126,7 +126,7 @@ func runScraper() {
 	// Register scrapers
 	runner := scraper.NewRunner(db, logger, cfg.Pipeline.InitialLookback)
 
-	registerScrapers(runner, cfg, ghTokenFn, kevSource, logger)
+	registerScrapers(runner, cfg, sourceTokenFn, kevSource, logger)
 	for source, maxInterval := range cfg.Pipeline.AdaptivePolling {
 		if !runner.SetAdaptivePolling(source, maxInterval) {
 			logger.Warn("adaptive polling configured for unknown or disabled source", "source", source)
@@ -154,8 +154,8 @@ func runScraper() {
 
 	// Publisher (for auto-publish)
 	var pub *publisher.Publisher
-	if cfg.Pipeline.AutoPublish && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || ghTokenFn != nil) {
-		pub = newServicePublisher(cfg, ghTokenFn, logger, llmClient, db)
+	if cfg.Pipeline.AutoPublish && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || publishTokenFn != nil) {
+		pub = newServicePublisher(cfg, publishTokenFn, logger, llmClient, db)
 		pub.UseSegmented = true
 		flushRestored(pub, logger)
 		logger.Info("auto-publish enabled", "repo", cfg.Publish.RepoSlug)

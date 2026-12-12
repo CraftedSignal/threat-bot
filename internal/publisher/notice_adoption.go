@@ -1,7 +1,9 @@
 package publisher
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -165,7 +167,14 @@ func (p *Publisher) adoptNoticeManifest(ctx context.Context, b *storage.NoticeBo
 	for _, r := range rows {
 		byID[r.ID] = r
 	}
+	projections := map[string]storage.NoticePublicRevision{}
 	for _, row := range b.Backlog {
+		if row.Classification == "already-public" {
+			if err := p.verifyAlreadyPublicNoticeRow(ctx, *b, row, byID[row.ID]); err != nil {
+				return err
+			}
+			continue
+		}
 		if row.Classification != "owed-first-publication" && row.Classification != "owed-l3" {
 			continue
 		}
@@ -238,11 +247,88 @@ func (p *Publisher) adoptNoticeManifest(ctx context.Context, b *storage.NoticeBo
 				return err
 			}
 		}
+		md, identity, err := noticeMechanicalProjection(*brief, existing)
+		if err != nil {
+			return err
+		}
+		if identity.ID != row.BriefID {
+			return errors.New("adopted public revision has different identity")
+		}
+		sourceKey, err := canonicalNoticeSource(a.SourceYAML)
+		if err != nil {
+			return err
+		}
+		projections[row.ID] = storage.NoticePublicRevision{BriefID: identity.ID, PublicPath: row.PublicPath, Ref: feedstore.Ref{SHA256: ComputeChecksum(md), Size: int64(len(md))}, EquivalentSource: func(prior string) (bool, error) {
+			key, err := canonicalNoticeSource(prior)
+			return key == sourceKey, err
+		}}
 	}
 	if install {
-		return p.journal.InstallNoticeBootstrapAndAdoptLocked(*b, rows)
+		return p.journal.InstallNoticeBootstrapAndAdoptLocked(*b, rows, projections)
 	}
-	return p.journal.AdoptNoticeBacklogLocked(authority, manifestDigest, rows)
+	return p.journal.AdoptNoticeBacklogLocked(authority, manifestDigest, rows, projections)
+}
+
+// A historical classification must be about these exact source bytes. This
+// mechanical projection applies no new editorial contract to historical data.
+// Missing pages/tombstones or incompatible aliases remain unresolved.
+func (p *Publisher) verifyAlreadyPublicNoticeRow(ctx context.Context, b storage.NoticeBootstrap, row storage.NoticeBacklogRow, frozen storage.OutboxRow) error {
+	if frozen.ID != row.ID || frozen.Kind != storage.OutboxKindBrief || frozen.Seq != row.Seq || storage.NoticeHash(frozen.Payload) != row.PayloadSHA256 {
+		return errors.New("already-public source row changed")
+	}
+	payload, err := decodeDraftOutboxPayload(frozen.Payload)
+	if err != nil {
+		return err
+	}
+	brief, err := ParseBriefYAML(payload.BriefYAML)
+	if err != nil {
+		return err
+	}
+	if brief.ID != row.ID || publicMarkdownPath(*brief) != row.PublicPath {
+		return errors.New("already-public source identity/path mismatch")
+	}
+	entry, existing, err := p.feedStore.Resolve(ctx, feedstore.Feed, b.Baseline.Root, row.PublicPath)
+	if err != nil {
+		return fmt.Errorf("already-public exact baseline page required: %w", err)
+	}
+	projected, err := preserveExistingPublicIdentity(*brief, existing)
+	if err != nil {
+		return err
+	}
+	if projected.ID != row.BriefID || publicMarkdownPath(projected) != row.PublicPath {
+		return errors.New("already-public preserved identity mismatch")
+	}
+	md, _, err := noticeMechanicalProjection(projected, existing)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(md, existing) || entry.Ref.SHA256 != ComputeChecksum(md) || entry.Ref.Size != int64(len(md)) {
+		return errors.New("already-public source projection differs from exact baseline revision")
+	}
+	return nil
+}
+
+// These are pure transformations, with no new editorial contract or I/O.
+func noticeMechanicalProjection(brief BundleBrief, existing []byte) ([]byte, BundleBrief, error) {
+	projected, err := preserveExistingPublicIdentity(brief, existing)
+	if err != nil {
+		return nil, projected, err
+	}
+	projected.CVEs, err = normalizePublicCVERows(projected.CVEs)
+	if err != nil {
+		return nil, projected, err
+	}
+	projected.AffectedProducts = pipeline.CleanProductList(projected.AffectedProducts)
+	md, err := briefToMarkdown(projected)
+	return md, projected, err
+}
+func canonicalNoticeSource(source string) (string, error) {
+	brief, err := ParseBriefYAML(source)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(NormalizePublicationMetadata(*brief))
+	return string(raw), err
 }
 
 // ExportNoticeBacklog performs no provider calls, publication or delivery.

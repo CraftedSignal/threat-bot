@@ -269,8 +269,8 @@ func TestDurableDrainCaptureConflictAndCrossHandleLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("permanent conflict did not surface: %v", err)
 	}
 	if err := p.DrainNotifications(context.Background()); err != nil {
 		t.Fatal(err)

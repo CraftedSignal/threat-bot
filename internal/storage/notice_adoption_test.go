@@ -41,7 +41,7 @@ func TestNoticeAdoptionRequiresExactReviewedBacklogAndNeverSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows); err == nil {
+	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows, adoptionTestProjections(b)); err == nil {
 		t.Fatal("extra current row was omitted from adoption")
 	}
 	unlock()
@@ -57,7 +57,7 @@ func TestNoticeAdoptionRequiresExactReviewedBacklogAndNeverSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows); err != nil {
+	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows, adoptionTestProjections(b)); err != nil {
 		t.Fatal(err)
 	}
 	unlock()
@@ -80,7 +80,7 @@ func TestNoticeAdoptionRequiresExactReviewedBacklogAndNeverSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows); err != nil {
+	if err := d.AdoptNoticeBacklogLocked("authority", b.ManifestDigest, rows, adoptionTestProjections(b)); err != nil {
 		t.Fatal(err)
 	}
 	unlock()
@@ -173,7 +173,7 @@ func TestNoticeAdoptionFailureRollsBackBootstrapAndAllEventCaptures(t *testing.T
 		t.Fatal(err)
 	}
 	defer unlock()
-	if err := d.InstallNoticeBootstrapAndAdoptLocked(b, rows); err == nil {
+	if err := d.InstallNoticeBootstrapAndAdoptLocked(b, rows, adoptionTestProjections(b)); err == nil {
 		t.Fatal("partial adoption accepted")
 	}
 	for _, table := range []string{"notice_intents", "notice_bootstrap", "notice_backlog_adoptions", "publication_intents"} {
@@ -182,4 +182,12 @@ func TestNoticeAdoptionFailureRollsBackBootstrapAndAllEventCaptures(t *testing.T
 			t.Fatalf("partial adoption left %s: %d %v", table, n, err)
 		}
 	}
+}
+
+func adoptionTestProjections(b NoticeBootstrap) map[string]NoticePublicRevision {
+	out := map[string]NoticePublicRevision{}
+	for _, r := range b.Backlog {
+		out[r.ID] = NoticePublicRevision{BriefID: r.BriefID, PublicPath: r.PublicPath, Ref: feedstore.Ref{SHA256: strings.Repeat("d", 64), Size: 128}, EquivalentSource: func(string) (bool, error) { return false, nil }}
+	}
+	return out
 }

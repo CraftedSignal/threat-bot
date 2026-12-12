@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -100,5 +101,72 @@ func TestNoticeOperatorDigestIsOfflineAndManifestParsingIsStrict(t *testing.T) {
 		if _, err := readNoticeManifest(file); err == nil {
 			t.Fatalf("ambiguous manifest accepted: %s", invalid)
 		}
+	}
+}
+
+func TestNoticeHeldInspectionIsBoundedReadOnlyAndExcludesPrivateSource(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "held.db")
+	db, err := storage.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ id, state, authority string }{{strings.Repeat("a", 64), "conflict", "old-authority"}, {strings.Repeat("b", 64), "accepted", "active"}, {strings.Repeat("c", 64), "conflict", "active"}} {
+		if _, err := raw.Exec(`INSERT INTO notice_intents(event_id,kind,draft_id,revision,source_yaml,summary,source,authority,created_at) VALUES(?,'new','owner','revision','PRIVATE SOURCE','PRIVATE SUMMARY','source',?,'2026-12-12T00:00:00Z')`, row.id, row.authority); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`INSERT INTO notice_delivery(event_id,state,attempts,reason) VALUES(?,?,1,'HTTP 409; operator action required')`, row.id, row.state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{DB: config.DBConfig{Path: file}}
+	var out bytes.Buffer
+	if err := runDraftNotifications(context.Background(), cfg, []string{"held", "--limit", "1"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var first struct {
+		Notices   []struct{ EventID, Authority, Reason string }
+		NextAfter string
+	}
+	if err := json.Unmarshal(out.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Notices) != 1 || first.Notices[0].EventID != strings.Repeat("a", 64) || first.Notices[0].Authority != "old-authority" || !strings.Contains(first.Notices[0].Reason, "409") || first.NextAfter != strings.Repeat("a", 64) {
+		t.Fatalf("held state invisible or unbounded: %s", out.String())
+	}
+	if strings.Contains(out.String(), "PRIVATE") {
+		t.Fatal("status exposed source or body")
+	}
+	out.Reset()
+	if err := runDraftNotifications(context.Background(), cfg, []string{"held", "--limit", "1", "--after", first.NextAfter}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Notices) != 1 || first.Notices[0].EventID != strings.Repeat("c", 64) {
+		t.Fatalf("cursor omitted held event: %s", out.String())
+	}
+	for _, args := range [][]string{{"held", "--limit", "0"}, {"held", "--limit", "101"}, {"held", "--after", "invalid"}, {"held", "--out", "unexpected"}} {
+		if err := runDraftNotifications(context.Background(), cfg, args, &out); err == nil {
+			t.Fatalf("invalid inspection accepted: %v", args)
+		}
+	}
+	cfg.DB.Path = filepath.Join(dir, "absent.db")
+	if err := runDraftNotifications(context.Background(), cfg, []string{"held"}, &out); err == nil {
+		t.Fatal("inspection created database")
+	}
+	if _, err := os.Stat(cfg.DB.Path); !os.IsNotExist(err) {
+		t.Fatal("read-only inspection wrote missing database")
 	}
 }

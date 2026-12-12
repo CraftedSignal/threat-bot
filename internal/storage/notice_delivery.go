@@ -264,3 +264,39 @@ func (d *DB) LockNotifications() (func(), error) {
 	}
 	return func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN); _ = f.Close() }, nil
 }
+
+// HeldNotice is a bounded operator status projection. Private source, request
+// body, credentials and subscriber data are deliberately absent.
+type HeldNotice struct {
+	EventID, DraftID, Authority, Kind, Reason string
+	Attempts                                  int
+}
+
+// ListHeldNotices reads all authority epochs so an authority transfer cannot
+// hide a permanent conflict. Event-ID pagination is stable across restarts.
+func (d *DB) ListHeldNotices(after string, limit int) ([]HeldNotice, error) {
+	if limit < 1 || limit > 100 || (after != "" && !validNoticeHash(after)) {
+		return nil, errors.New("held notice limit must be 1..100 and cursor a lowercase event hash")
+	}
+	var present int
+	if err := d.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='notice_delivery'`).Scan(&present); err != nil {
+		return nil, err
+	}
+	out := []HeldNotice{}
+	if present == 0 {
+		return out, nil
+	}
+	rows, err := d.db.Query(`SELECT i.event_id,i.draft_id,i.authority,i.kind,d.reason,d.attempts FROM notice_intents i JOIN notice_delivery d USING(event_id) WHERE d.state='conflict' AND i.event_id>? ORDER BY i.event_id LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer discardClose(rows)
+	for rows.Next() {
+		var n HeldNotice
+		if err := rows.Scan(&n.EventID, &n.DraftID, &n.Authority, &n.Kind, &n.Reason, &n.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}

@@ -89,7 +89,7 @@ func readNoticeManifest(file string) (storage.NoticeBootstrap, error) {
 	return b, nil
 }
 func runDraftNotifications(ctx context.Context, cfg *config.Config, args []string, out io.Writer) error {
-	const usage = "usage: threat-bot drafts notifications <export --out FILE | digest --manifest FILE | adopt --manifest FILE>"
+	const usage = "usage: threat-bot drafts notifications <export --out FILE | digest --manifest FILE | adopt --manifest FILE | held [--limit N] [--after EVENT_ID]>"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -97,7 +97,35 @@ func runDraftNotifications(ctx context.Context, cfg *config.Config, args []strin
 	fs.SetOutput(io.Discard)
 	output := fs.String("out", "", "new private snapshot JSON file")
 	manifest := fs.String("manifest", "", "reviewed canonical manifest JSON file")
+	limit := fs.Int("limit", 100, "maximum held notices (1..100)")
+	after := fs.String("after", "", "held-notice event cursor")
 	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	if args[0] == "held" {
+		if *output != "" || *manifest != "" {
+			return errors.New(usage)
+		}
+		db, err := storage.OpenReadOnly(cfg.DB.Path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
+		notices, err := db.ListHeldNotices(*after, *limit)
+		if err != nil {
+			return err
+		}
+		next := ""
+		if len(notices) == *limit {
+			next = notices[len(notices)-1].EventID
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Schema    string
+			Notices   []storage.HeldNotice
+			NextAfter string
+		}{"durable-notice-held-v1", notices, next})
+	}
+	if *limit != 100 || *after != "" {
 		return errors.New(usage)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

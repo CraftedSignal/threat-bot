@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 	"sort"
 	"time"
 )
@@ -25,6 +26,14 @@ type NoticeL3Qualification struct {
 	Cooldown, NotifyWithin             time.Duration
 	PublicationValidated               bool
 	KEVListings                        map[string]string
+}
+
+// NoticePublicRevision is the publisher-verified projection of the retained
+// source. It is not accepted from the operator manifest.
+type NoticePublicRevision struct {
+	BriefID, PublicPath string
+	Ref                 feedstore.Ref
+	EquivalentSource    func(string) (bool, error)
 }
 
 // NoticeManifestDigest excludes the derived authority fingerprint to avoid a
@@ -128,18 +137,18 @@ func compareNoticeBacklog(tx *sql.Tx, b NoticeBootstrap, expected []OutboxRow) e
 // The publisher holds LockPublication and verifies immutable Feed baseline and
 // original qualification before entering this transaction. No provider/HTTP call
 // occurs here. All current row bytes and owned source snapshots are checked again.
-func (d *DB) AdoptNoticeBacklogLocked(authority, digest string, expected []OutboxRow) error {
+func (d *DB) AdoptNoticeBacklogLocked(authority, digest string, expected []OutboxRow, projections map[string]NoticePublicRevision) error {
 	tx, err := d.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := d.adoptNoticeBacklogTx(tx, authority, digest, expected); err != nil {
+	if err := d.adoptNoticeBacklogTx(tx, authority, digest, expected, projections); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
-func (d *DB) InstallNoticeBootstrapAndAdoptLocked(b NoticeBootstrap, expected []OutboxRow) error {
+func (d *DB) InstallNoticeBootstrapAndAdoptLocked(b NoticeBootstrap, expected []OutboxRow, projections map[string]NoticePublicRevision) error {
 	if NoticeManifestDigest(b, b.History) != b.ManifestDigest {
 		return errors.New("canonical reviewed manifest digest mismatch")
 	}
@@ -151,12 +160,12 @@ func (d *DB) InstallNoticeBootstrapAndAdoptLocked(b NoticeBootstrap, expected []
 	if err := d.seedNoticeHistoryTx(tx, b, b.History); err != nil {
 		return err
 	}
-	if err := d.adoptNoticeBacklogTx(tx, b.Authority, b.ManifestDigest, expected); err != nil {
+	if err := d.adoptNoticeBacklogTx(tx, b.Authority, b.ManifestDigest, expected, projections); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
-func (d *DB) adoptNoticeBacklogTx(tx *sql.Tx, authority, digest string, expected []OutboxRow) error {
+func (d *DB) adoptNoticeBacklogTx(tx *sql.Tx, authority, digest string, expected []OutboxRow, projections map[string]NoticePublicRevision) error {
 	if authority == "" || authority != d.NoticeCaptureAuthority() {
 		return errors.New("adoption authority mismatch")
 	}
@@ -214,13 +223,45 @@ func (d *DB) adoptNoticeBacklogTx(tx *sql.Tx, authority, digest string, expected
 				return errors.New("original L3 cooldown provenance differs from saved acceptance")
 			}
 		}
+		projection, ok := projections[row.ID]
+		if !ok || projection.BriefID != row.BriefID || projection.PublicPath != row.PublicPath || !validNoticeHash(projection.Ref.SHA256) || projection.Ref.Size <= 0 || projection.EquivalentSource == nil {
+			return errors.New("verified adoption public revision missing")
+		}
 		var attempts int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM notice_intents i JOIN notice_delivery d USING(event_id) WHERE i.draft_id=? AND i.revision=? AND d.attempts>0`, a.DraftID, a.Revision).Scan(&attempts); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM notice_intents i JOIN notice_delivery d USING(event_id) LEFT JOIN notice_bindings b USING(event_id) WHERE (d.attempts>0 OR d.state='accepted') AND (i.revision=? OR (json_extract(b.binding,'$.BriefID')=? AND json_extract(b.binding,'$.PublicPath')=? AND (?='new' OR (json_extract(b.binding,'$.Ref.sha256')=? AND json_extract(b.binding,'$.Ref.size')=?))))`, a.Revision, projection.BriefID, projection.PublicPath, a.Kind, projection.Ref.SHA256, projection.Ref.Size).Scan(&attempts); err != nil {
 			return err
 		}
 		if attempts != 0 {
 			return errors.New("HTTP-attempted source revision cannot acquire replacement event ID")
 		}
+		// Owners/epochs and YAML formatting cannot erase an attempted public event.
+		// The callback is a pure publisher projection; no I/O occurs in this transaction.
+		priorRows, err := tx.Query(`SELECT i.source_yaml FROM notice_intents i JOIN notice_delivery d USING(event_id) JOIN notice_bindings b USING(event_id) WHERE (d.attempts>0 OR d.state='accepted') AND json_extract(b.binding,'$.BriefID')=? AND json_extract(b.binding,'$.PublicPath')=?`, projection.BriefID, projection.PublicPath)
+		if err != nil {
+			return err
+		}
+		for priorRows.Next() {
+			var priorSource string
+			if err := priorRows.Scan(&priorSource); err != nil {
+				_ = priorRows.Close()
+				return err
+			}
+			same, err := projection.EquivalentSource(priorSource)
+			if err != nil {
+				_ = priorRows.Close()
+				return err
+			}
+			if same {
+				_ = priorRows.Close()
+				return errors.New("HTTP-attempted equivalent public source cannot acquire replacement event ID")
+			}
+		}
+		err = priorRows.Err()
+		_ = priorRows.Close()
+		if err != nil {
+			return err
+		}
+
 		summary, sourceName := "", ""
 		if a.L3 != nil {
 			summary, sourceName = a.L3.Summary, a.L3.Source

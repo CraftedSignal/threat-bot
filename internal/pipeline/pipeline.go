@@ -70,6 +70,7 @@ type Pipeline struct {
 	watchlist              *Watchlist
 	correlator             *Correlator
 	publisher              BriefPublisher
+	noticeVerifier         NoticeServedVerifier
 	sigmaIdx               *sigma.Index
 	logger                 *slog.Logger
 	sourceConfidence       map[string]float64
@@ -105,12 +106,13 @@ type Config struct {
 	// MaxGroundingAttempts quarantines an item after this many failed
 	// grounding passes. <= 0 uses defaultMaxGroundingAttempts.
 	MaxGroundingAttempts   int
-	ProcessingPolicy       string             // configured model identities; invalidates durable candidates
-	RetryBackoff           time.Duration      // zero defaults to 15m; negative disables delays for deterministic tests
-	TrustedSources         []string           // deprecated: use SourceConfidence instead
-	SourceConfidence       map[string]float64 // per-source confidence multiplier (0.0-1.0)
-	SourceSignalThresholds map[string]int     // opt-in deterministic pre-LLM gate by source
-	Publisher              BriefPublisher     // nil = no auto-publish
+	ProcessingPolicy       string               // configured model identities; invalidates durable candidates
+	RetryBackoff           time.Duration        // zero defaults to 15m; negative disables delays for deterministic tests
+	TrustedSources         []string             // deprecated: use SourceConfidence instead
+	SourceConfidence       map[string]float64   // per-source confidence multiplier (0.0-1.0)
+	SourceSignalThresholds map[string]int       // opt-in deterministic pre-LLM gate by source
+	Publisher              BriefPublisher       // nil = no auto-publish
+	NoticeVerifier         NoticeServedVerifier // model-free GCS notice recovery/serving proof only
 	AutoPublish            bool
 	RoundupConsolidation   bool // fold patch-cycle vendor CVEs into one monthly roundup brief (default off)
 	CampaignConsolidation  bool // fold known campaign/technique families (ClickFix, Shai-Hulud) into one umbrella brief (default off)
@@ -332,6 +334,7 @@ func New(cfg Config) *Pipeline {
 		correlator:             correlator,
 		watchlist:              cfg.Watchlist,
 		publisher:              cfg.Publisher,
+		noticeVerifier:         cfg.NoticeVerifier,
 		sigmaIdx:               cfg.SigmaIdx,
 		logger:                 cfg.Logger,
 		sourceConfidence:       confidence,

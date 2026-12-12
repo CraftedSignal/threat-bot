@@ -151,13 +151,7 @@ func runScraper() {
 		logger.Info("watchlist configured", "vendors", len(watchlist.Vendors), "products", len(watchlist.Products), "keywords", len(watchlist.Keywords))
 	}
 
-	// Publisher (for auto-publish)
-	var pub *publisher.Publisher
-	if (cfg.Pipeline.AutoPublish || cfg.Publish.Backend == "gcs") && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || publishTokenFn != nil) {
-		pub = newServicePublisher(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
-		pub.UseSegmented = true
-		logger.Info("auto-publish enabled", "repo", cfg.Publish.RepoSlug)
-	}
+	pub, noticeVerifier := newServicePublishers(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
 
 	if err := initializeServiceAdmission(ctx, pub, db, admission, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing publication admission: %v\n", err)
@@ -198,6 +192,7 @@ func runScraper() {
 		SourceConfidence:       cfg.Pipeline.SourceConfidence,
 		SourceSignalThresholds: cfg.Pipeline.SourceSignalThresholds,
 		Publisher:              briefPublisherOrNil(pub),
+		NoticeVerifier:         noticeVerifier,
 		AutoPublish:            cfg.Pipeline.AutoPublish,
 		RoundupConsolidation:   cfg.Pipeline.RoundupConsolidation,
 		CampaignConsolidation:  cfg.Pipeline.CampaignConsolidation,

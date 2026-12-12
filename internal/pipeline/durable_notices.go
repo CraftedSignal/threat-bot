@@ -17,7 +17,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type noticeServedVerifier interface {
+// NoticeServedVerifier proves committed/current publication without authorizing writes.
+type NoticeServedVerifier interface {
 	RecoverNoticeBindings(context.Context) error
 	VerifyNoticeServed(context.Context, storage.NoticeBinding) error
 }
@@ -60,6 +61,9 @@ func (p *Pipeline) prepareL3Notice(draft *storage.Draft, sourceYAML, summary, so
 		return nil
 	}
 	projector, ok := p.publisher.(notificationProjector)
+	if explicit, yes := p.noticeVerifier.(notificationProjector); yes {
+		projector, ok = explicit, true
+	}
 	if !ok {
 		return nil
 	}
@@ -154,7 +158,7 @@ func postStoredNotice(ctx context.Context, endpoint, token string, body []byte) 
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusConflict || response.StatusCode == http.StatusRequestEntityTooLarge {
-		return errNoticeReceiverConflict
+		return fmt.Errorf("%w: HTTP %d", errNoticeReceiverConflict, response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("durable notifier HTTP %d", response.StatusCode)
@@ -178,8 +182,11 @@ func (p *Pipeline) DrainNotifications(ctx context.Context) error {
 	if err := p.db.NoticeActivationReady(p.notifierAuthority, p.notifierManifest); err != nil {
 		return err
 	}
-	gate, ok := p.publisher.(noticeServedVerifier)
-	if !ok {
+	gate := p.noticeVerifier
+	if gate == nil {
+		gate, _ = p.publisher.(NoticeServedVerifier)
+	}
+	if gate == nil {
 		return errors.New("durable notification served verifier unavailable")
 	}
 	unlock, err := p.db.LockNotifications()
@@ -241,7 +248,9 @@ func (p *Pipeline) DrainNotifications(ctx context.Context) error {
 		if err == nil {
 			err = p.db.AcceptNoticeExact(b, time.Now().UTC())
 		} else if errors.Is(err, errNoticeReceiverConflict) {
-			err = p.db.ConflictNoticeExact(b, "receiver conflict or oversized immutable event; operator action required")
+			reason := fmt.Sprintf("%v; operator action required; inspect drafts notifications held", err)
+			saved := p.db.ConflictNoticeExact(b, reason)
+			err = errors.Join(fmt.Errorf("durable notice %s held: %s", b.Intent.EventID, reason), saved)
 		} else {
 			backoff := time.Minute << min(notice.Attempts, 6)
 			err = p.db.ScheduleNoticeRetryExact(b, time.Now().UTC().Add(backoff), "receiver durable acceptance unconfirmed")

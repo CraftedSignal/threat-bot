@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPublicationJournalFrozenRowsAndExactCompletion(t *testing.T) {
@@ -152,5 +153,91 @@ func TestPublicationJournalLockCanonicalPath(t *testing.T) {
 			unlock()
 		}
 		t.Fatalf("symlink bypassed active publication lock: %v", err)
+	}
+}
+
+func TestWebPublicationJournalCompactTerminalLookup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.BeginWebPublicationAttempt("web-one", "policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Namespace != "web" || len(a.Rows) != 0 {
+		t.Fatalf("web rows: %+v", a)
+	}
+	if _, err = d.BeginPublicationAttempt("feed", "feed-one", "feed-policy", nil); err != nil {
+		t.Fatal(err)
+	}
+	plan := []byte(`{"sha256":"compact","size":99}`)
+	for _, err = range []error{d.SealPublicationAttempt(a.ID, plan, "digest"), d.MarkPublicationUnknown(a.ID), d.ConfirmPublicationAttempt(a.ID, []byte("receipt")), d.CompletePublicationAttempt(a.ID)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	got, err := d.LoadPublicationAttempt("web", a.ID)
+	if err != nil || got == nil || got.State != "complete" || string(got.Plan) != string(plan) || string(got.Receipt) != "receipt" {
+		t.Fatalf("terminal: %+v %v", got, err)
+	}
+	if got, err = d.LoadPublicationAttempt("feed", a.ID); err != nil || got != nil {
+		t.Fatalf("namespace leak: %+v %v", got, err)
+	}
+	if _, err = d.BeginPublicationAttempt("web", "bad", "policy", []OutboxRow{{ID: "x"}}); err == nil {
+		t.Fatal("web admitted feed rows")
+	}
+}
+
+func TestRestoreWebAttemptPreservesOriginalFrozenTime(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	rendered := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	plan := []byte(`{"sha256":"ref","size":8}`)
+	a, err := d.RestoreWebPublicationAttempt("restored", "policy", rendered, plan, "digest")
+	if err != nil || a.State != "sealed" || !a.RenderTime.Equal(rendered) {
+		t.Fatalf("restore %+v %v", a, err)
+	}
+	if _, err = d.RestoreWebPublicationAttempt("restored", "policy", rendered, plan, "digest"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.RestoreWebPublicationAttempt("restored", "policy", rendered.Add(time.Second), plan, "digest"); err == nil {
+		t.Fatal("restored clock changed")
+	}
+}
+
+func TestRestoreRepairsOnlyOriginalEmptyWebPreparingIdentity(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	a, err := d.BeginWebPublicationAttempt("original", "policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := []byte(`{"sha256":"sealed","size":99}`)
+	if _, err = d.RestoreWebPublicationAttempt(a.ID, a.Fingerprint, a.RenderTime.Add(time.Second), plan, "digest"); err == nil {
+		t.Fatal("another frozen clock repaired preparing attempt")
+	}
+	got, err := d.LoadPublicationAttempt("web", a.ID)
+	if err != nil || got.State != "preparing" || len(got.Plan) != 0 {
+		t.Fatalf("failed restore changed attempt %+v %v", got, err)
+	}
+	got, err = d.RestoreWebPublicationAttempt(a.ID, a.Fingerprint, a.RenderTime, plan, "digest")
+	if err != nil || got.State != "sealed" || string(got.Plan) != string(plan) {
+		t.Fatalf("exact original seal repair %+v %v", got, err)
 	}
 }

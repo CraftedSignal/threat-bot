@@ -1,6 +1,6 @@
 # Development
 
-Use Go **1.27.4** (the current pinned build toolchain), Python 3, Git, and Make. Docker or a compatible engine is needed only for container checks. The Go module is self-contained: no private sibling checkout, cloud identity, or model is needed for the default tests.
+Use Go **1.27.5** (the current pinned build toolchain), Python 3, Git, and Make. Docker or a compatible engine is needed only for container checks. The Go module is self-contained: no private sibling checkout, cloud identity, or model is needed for the default tests.
 
 ```sh
 make build

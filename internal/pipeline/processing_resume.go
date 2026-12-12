@@ -36,7 +36,11 @@ type processingCandidate struct {
 	DoSSeverityWitness     *dosSeverityWitness `yaml:",omitempty"`
 	Issues                 []string
 	GroundingFindingPolicy string
-	GroundingIssueHistory  []string
+	// An accepted factual check is retained separately from finalization.
+	// Publication/merge outages must not buy another check of identical input.
+	GroundingAcceptedDigest  string   `yaml:",omitempty"`
+	GroundingValidationNotes []string `yaml:",omitempty"`
+	GroundingIssueHistory    []string
 	// Identities of the findings a repair was already asked to fix. A finding
 	// that survives its repair is not repaired again; one a re-check raises
 	// for the first time is. Empty in checkpoints written before this record
@@ -323,6 +327,43 @@ func (p *Pipeline) groundingFailureContextDigest(state processingCandidate) stri
 }
 func (p *Pipeline) groundingFailureEvidenceDigest(state processingCandidate) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(p.groundingEvidence(state.Item, state.Extraction, state.BriefYAML))))
+}
+
+func (p *Pipeline) currentCandidateEvidence(s processingCandidate) bool {
+	if s.PolicyKey == "" || s.PolicyKey != p.processingPolicyKey() || s.EvidenceKey == "" || s.Item.SourceID == "" {
+		return false
+	}
+	if p.processingKey(s.Item) == s.EvidenceKey {
+		return true
+	}
+	item := s.Item
+	// nilEmptyCollections traverses pointers. Copy them so the comparison does
+	// not mutate the source item shared by the candidate and caller.
+	if item.Discovery != nil {
+		discovery := *item.Discovery
+		item.Discovery = &discovery
+	}
+	if item.SigmaRule != nil {
+		rule := *item.SigmaRule
+		item.SigmaRule = &rule
+	}
+	nilEmptyCollections(reflect.ValueOf(&item).Elem())
+	return p.processingKey(item) == s.EvidenceKey
+}
+
+func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
+	data, _ := json.Marshal([]any{p.processingPolicyKey(), groundingFindingPolicyVersion,
+		state.EvidenceKey, state.Item.SourceID, state.Item.Title, state.BriefYAML,
+		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
+		p.groundingViewWithDoSSeverity(state.BriefYAML, state)})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (p *Pipeline) acceptedGroundingCurrent(state processingCandidate) bool {
+	return state.GroundingAcceptedDigest != "" && state.GroundingFindingPolicy == groundingFindingPolicyVersion &&
+		state.GroundingFailure == nil && len(state.Issues) == 0 && !state.GroundingRecheckFailed &&
+		!state.SploitusPoCRecheckPending && !state.CNAEndpointRecheckPending && p.currentCandidateEvidence(state) &&
+		state.GroundingAcceptedDigest == p.acceptedGroundingDigest(state)
 }
 func (p *Pipeline) groundingFailureHeld(state processingCandidate) bool {
 	return state.GroundingFailure != nil && state.GroundingFailure.ContextDigest == p.groundingFailureContextDigest(state)

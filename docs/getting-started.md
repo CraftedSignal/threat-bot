@@ -1,6 +1,6 @@
 # Getting started
 
-The smallest useful setup is one local process, SQLite, Ollama, and publishing disabled. Use Go 1.27.4 and a supported local Ollama installation. Build from the repository root; no sibling checkout is required.
+The smallest useful setup is one local process, SQLite, Ollama, and publishing disabled. Use Go 1.27.5 and a supported local Ollama installation. Build from the repository root; no sibling checkout is required.
 
 ```sh
 make build

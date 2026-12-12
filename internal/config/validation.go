@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/pkg/publicfeed"
 )
 
 var repoSlugPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -85,6 +87,9 @@ func (c *Config) ValidateFor(command string) error {
 		}
 	}
 	configured := c.Publish.RepoSlug != "" || c.Publish.FeedPublicKey != "" || c.Publish.SiteURL != ""
+	if err := publicfeed.ValidateObjectStorage(c.Publish.ObjectBucket, c.Publish.ObjectPrefix); err != nil {
+		return fmt.Errorf("publish.%w", err)
+	}
 	if configured || needPublish {
 		if !repoSlugPattern.MatchString(c.Publish.RepoSlug) {
 			return fmt.Errorf("publish.repo_slug must be owner/repository")

@@ -290,8 +290,10 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 
 	roundupVendor := roundupVendorFromFrontmatter(fm)
 	campaignFamily := campaignFamilyFromFrontmatter(fm)
-	if _, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); probing && (roundupVendor != "" || campaignFamily != "") {
-		// Probe against this exact read before roundup normalization can write.
+	if _, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); probing &&
+		(campaignFamily != "" || (roundupVendor != "" && !isVendorAuthoritativeSource(item.Source, item.URL, roundupVendor))) {
+		// Recheck this exact read: a concurrent writer can change the umbrella.
+		// Non-authoritative roundup normalization can write before grounding.
 		return errMergeHeldDeltaChanged
 	}
 	if p.autoPublish && p.publisher != nil && roundupVendor != "" && isVendorAuthoritativeSource(item.Source, item.URL, roundupVendor) {

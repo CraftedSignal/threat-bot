@@ -145,7 +145,7 @@ func (p *Publisher) fetchPaidPublicAck(ctx context.Context) (paidPublicAck, erro
 	if e != nil {
 		return zero, e
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		return zero, fmt.Errorf("publication acknowledgment HTTP %d", response.StatusCode)
 	}

@@ -103,7 +103,7 @@ func TestPaidServedAckFailsClosed(t *testing.T) {
 					return
 				}
 				if kind == "redirect" {
-					http.Redirect(w, r, "/elsewhere", 302)
+					http.Redirect(w, r, "/elsewhere", http.StatusFound)
 					return
 				}
 				if kind == "timeout" {

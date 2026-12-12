@@ -106,9 +106,9 @@ func (s *Store) Reconcile(ctx context.Context, n Namespace, op Operation, intend
 	if f.Operation != op || intended != (Ref{}) && intended != f.Candidate {
 		return CommitOutcome{Status: "conflict"}, ErrOperation
 	}
-	h, _, e := s.ReadHead(ctx, n)
+	h, headGeneration, e := s.ReadHead(ctx, n)
 	if errors.Is(e, ErrNotFound) && f.Base == nil {
-		return CommitOutcome{Status: "conflict", Root: f.Candidate, Sequence: f.Sequence}, ErrConflict
+		return CommitOutcome{Status: "unknown", Root: f.Candidate, Sequence: f.Sequence}, ErrUnknown
 	}
 	if e != nil {
 		return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: %v", ErrUnknown, e)
@@ -126,6 +126,9 @@ func (s *Store) Reconcile(ctx context.Context, n Namespace, op Operation, intend
 			if seq != f.Sequence-1 {
 				return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: invalid base sequence", ErrUnknown)
 			}
+			if i == 0 && headGeneration == f.BaseGeneration {
+				return CommitOutcome{Status: "unknown", Root: f.Candidate, Sequence: f.Sequence}, ErrUnknown
+			}
 			return CommitOutcome{Status: "conflict", Root: f.Candidate, Sequence: f.Sequence}, ErrConflict
 		}
 		root, e := s.ReadRoot(ctx, n, r)
@@ -142,4 +145,35 @@ func (s *Store) Reconcile(ctx context.Context, n Namespace, op Operation, intend
 		seq--
 	}
 	return CommitOutcome{Status: "unknown"}, ErrUnknown
+}
+
+// Resume retries only the candidate and generation sealed by the operation fence.
+func (s *Store) Resume(ctx context.Context, n Namespace, op Operation, max int) (CommitOutcome, error) {
+	if max <= 0 || op.ID == "" || len(op.ID) > 256 || !validHash(op.PayloadSHA256) {
+		return CommitOutcome{Status: "unknown"}, ErrUnknown
+	}
+	f, e := s.readFence(ctx, n, op.ID)
+	if errors.Is(e, ErrNotFound) {
+		return CommitOutcome{}, ErrNotFound
+	}
+	if e != nil {
+		return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: fence: %v", ErrUnknown, e)
+	}
+	if f.Operation != op {
+		return CommitOutcome{Status: "conflict"}, ErrOperation
+	}
+	h := Head{Schema: "feedstore-head-v1", Namespace: n, Sequence: f.Sequence, Root: f.Candidate}
+	b, e := json.Marshal(h)
+	if e != nil {
+		return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: %v", ErrUnknown, e)
+	}
+	e = s.put(ctx, prefix(n)+"head/current.json", b, f.BaseGeneration)
+	if e == nil {
+		return CommitOutcome{Status: "committed", Root: f.Candidate, Sequence: f.Sequence}, nil
+	}
+	out, checkErr := s.Reconcile(ctx, n, op, f.Candidate, max)
+	if checkErr == nil || errors.Is(checkErr, ErrConflict) {
+		return out, checkErr
+	}
+	return CommitOutcome{Status: "unknown", Root: f.Candidate, Sequence: f.Sequence}, fmt.Errorf("%w: resume: %v; reconcile: %v", ErrUnknown, e, checkErr)
 }

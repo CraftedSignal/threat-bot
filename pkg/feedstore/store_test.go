@@ -674,3 +674,369 @@ func TestWebOpaqueUnicodeAndPercentPathsRoundTrip(t *testing.T) {
 		t.Fatal("accepted dot-component traversal")
 	}
 }
+
+type heldUncertainRequest struct {
+	entered <-chan struct{}
+	done    chan error
+}
+
+func (u heldUncertainRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != "POST" || !strings.HasSuffix(r.URL.Query().Get("name"), "head/current.json") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	go func() {
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		u.done <- err
+	}()
+	<-u.entered
+	return nil, fmt.Errorf("response unavailable while server retains accepted request")
+}
+func TestReconcileKeepsPendingCASUnknown(t *testing.T) {
+	for _, seeded := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bootstrap", true: "existing_base"}[seeded], func(t *testing.T) {
+			m := &memoryGCS{}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			block := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if block && r.Method == "POST" && strings.HasSuffix(r.URL.Query().Get("name"), "head/current.json") {
+					close(entered)
+					<-release
+				}
+				m.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			token := func(context.Context) (string, error) { return "test", nil }
+			normal, _ := NewTestStore("test", srv.URL, token, srv.Client())
+			ctx := context.Background()
+			var base *Head
+			var generation int64
+			if seeded {
+				_, err := normal.Commit(ctx, Feed, nil, 0, Operation{ID: "seed", PayloadSHA256: strings.Repeat("a", 64)}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, g, err := normal.ReadHead(ctx, Feed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base = &h
+				generation = g
+			}
+			block = true
+			done := make(chan error, 1)
+			uncertain, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: heldUncertainRequest{entered: entered, done: done}})
+			op := Operation{ID: "pending", PayloadSHA256: strings.Repeat("b", 64)}
+			_, commitErr := uncertain.Commit(ctx, Feed, base, generation, op, nil, nil)
+			if !errors.Is(commitErr, ErrUnknown) {
+				close(release)
+				t.Fatalf("want uncertain commit: %v", commitErr)
+			}
+			result, err := normal.Reconcile(ctx, Feed, op, Ref{}, 10)
+			close(release)
+			if remoteErr := <-done; remoteErr != nil {
+				t.Fatal(remoteErr)
+			}
+			final, finalErr := normal.Reconcile(ctx, Feed, op, Ref{}, 10)
+			if finalErr != nil || final.Status != "committed" {
+				t.Fatalf("final=%+v err=%v", final, finalErr)
+			}
+			if !errors.Is(err, ErrUnknown) {
+				t.Fatalf("after Commit returned ErrUnknown, recovery reported definitive result %+v err=%v before original remote CAS subsequently committed %+v", result, err, final)
+			}
+		})
+	}
+}
+
+func TestResumeExactFenceAfterUnsentCAS(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	token := func(context.Context) (string, error) { return "test", nil }
+	ctx := context.Background()
+	s, _ := NewTestStore("test", srv.URL, token, srv.Client())
+	blocked, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: failUpload{base: http.DefaultTransport, contains: "head/current.json"}})
+	op := Operation{ID: "resume", PayloadSHA256: strings.Repeat("d", 64)}
+	pending, e := blocked.Commit(ctx, Feed, nil, 0, op, nil, nil)
+	if !errors.Is(e, ErrUnknown) {
+		t.Fatalf("pending: %v", e)
+	}
+	if _, e = s.Reconcile(ctx, Feed, op, Ref{}, 10); !errors.Is(e, ErrUnknown) {
+		t.Fatalf("unchanged base: %v", e)
+	}
+	out, e := s.Resume(ctx, Feed, op, 10)
+	if e != nil || out.Root != pending.Root || out.Sequence != 1 {
+		t.Fatalf("resume %+v %v", out, e)
+	}
+	out, e = s.Resume(ctx, Feed, op, 10)
+	if e != nil || out.Root != pending.Root {
+		t.Fatalf("repeat %+v %v", out, e)
+	}
+}
+
+type recordRequests struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	urls []string
+}
+
+func (r *recordRequests) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.urls = append(r.urls, req.URL.String())
+	r.mu.Unlock()
+	return r.base.RoundTrip(req)
+}
+func TestLookupSelectedShardOnlyAndPinnedRoot(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	token := func(context.Context) (string, error) { return "test", nil }
+	ctx := context.Background()
+	s, _ := NewTestStore("test", srv.URL, token, srv.Client())
+	op := func(id string) Operation { return Operation{ID: id, PayloadSHA256: strings.Repeat("a", 64)} }
+	first, e := s.Commit(ctx, Feed, nil, 0, op("one"), nil, []Change{{Path: "a", Data: []byte("old"), MediaType: "text/plain", Kind: "public-input"}, {Path: "b", Data: []byte("other"), MediaType: "text/plain", Kind: "public-input"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, g, e := s.ReadHead(ctx, Feed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = s.Commit(ctx, Feed, &h, g, op("two"), nil, []Change{{Path: "a", Data: []byte("new"), MediaType: "text/plain", Kind: "public-input"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	rec := &recordRequests{base: http.DefaultTransport}
+	reader, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: rec})
+	entry, e := reader.Lookup(ctx, Feed, first.Root, "a")
+	if e != nil || entry.Ref != refFor([]byte("old")) {
+		t.Fatalf("lookup %+v %v", entry, e)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.urls) != 4 {
+		t.Fatalf("want root+selected shard metadata/media only, requests %v", rec.urls)
+	}
+	for _, u := range rec.urls {
+		if strings.Contains(u, "objects%2Fsha256") || strings.Contains(u, "objects/sha256") {
+			t.Fatalf("artifact fetched: %s", u)
+		}
+	}
+}
+
+func TestResumeConvergesWithHeldOriginal(t *testing.T) {
+	for _, seeded := range []bool{false, true} {
+		t.Run(strconv.FormatBool(seeded), func(t *testing.T) {
+			m := &memoryGCS{}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "POST" && strings.HasSuffix(r.URL.Query().Get("name"), "head/current.json") && r.Header.Get("X-Hold") == "yes" {
+					once.Do(func() { close(entered); <-release })
+				}
+				m.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			token := func(context.Context) (string, error) { return "test", nil }
+			ctx := context.Background()
+			normal, _ := NewTestStore("test", srv.URL, token, srv.Client())
+			var base *Head
+			var generation int64
+			if seeded {
+				_, e := normal.Commit(ctx, Feed, nil, 0, Operation{ID: "seed", PayloadSHA256: strings.Repeat("a", 64)}, nil, nil)
+				if e != nil {
+					t.Fatal(e)
+				}
+				h, g, e := normal.ReadHead(ctx, Feed)
+				if e != nil {
+					t.Fatal(e)
+				}
+				base = &h
+				generation = g
+			}
+			done := make(chan error, 1)
+			uncertain, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: heldMarkedRequest{entered: entered, done: done}})
+			op := Operation{ID: "held", PayloadSHA256: strings.Repeat("b", 64)}
+			pending, e := uncertain.Commit(ctx, Feed, base, generation, op, nil, nil)
+			if !errors.Is(e, ErrUnknown) {
+				close(release)
+				t.Fatalf("commit: %v", e)
+			}
+			resumed, e := normal.Resume(ctx, Feed, op, 10)
+			if e != nil || resumed.Root != pending.Root {
+				close(release)
+				t.Fatalf("resume %+v %v", resumed, e)
+			}
+			close(release)
+			if e = <-done; e != nil {
+				t.Fatal(e)
+			}
+			out, e := normal.Reconcile(ctx, Feed, op, Ref{}, 10)
+			if e != nil || out.Root != pending.Root || out.Sequence != resumed.Sequence {
+				t.Fatalf("reconcile %+v %v", out, e)
+			}
+		})
+	}
+}
+
+type heldMarkedRequest struct {
+	entered <-chan struct{}
+	done    chan error
+}
+
+func (h heldMarkedRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != "POST" || !strings.HasSuffix(r.URL.Query().Get("name"), "head/current.json") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	r.Header.Set("X-Hold", "yes")
+	go func() {
+		resp, e := http.DefaultTransport.RoundTrip(r)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		h.done <- e
+	}()
+	<-h.entered
+	return nil, fmt.Errorf("lost response")
+}
+
+func TestReconcileChangedGenerationFencesOldCAS(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	token := func(context.Context) (string, error) { return "test", nil }
+	ctx := context.Background()
+	s, _ := NewTestStore("test", srv.URL, token, srv.Client())
+	_, e := s.Commit(ctx, Feed, nil, 0, Operation{ID: "seed", PayloadSHA256: strings.Repeat("a", 64)}, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, g, e := s.ReadHead(ctx, Feed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	blocked, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: failUpload{base: http.DefaultTransport, contains: "head/current.json"}})
+	op := Operation{ID: "pending", PayloadSHA256: strings.Repeat("b", 64)}
+	_, e = blocked.Commit(ctx, Feed, &h, g, op, nil, nil)
+	if !errors.Is(e, ErrUnknown) {
+		t.Fatal(e)
+	}
+	body, _ := json.Marshal(h)
+	if e = s.put(ctx, prefix(Feed)+"head/current.json", body, g); e != nil {
+		t.Fatal(e)
+	}
+	_, e = s.Reconcile(ctx, Feed, op, Ref{}, 10)
+	if !errors.Is(e, ErrConflict) {
+		t.Fatalf("changed generation: %v", e)
+	}
+	_, e = s.Resume(ctx, Feed, op, 10)
+	if !errors.Is(e, ErrConflict) {
+		t.Fatalf("resume: %v", e)
+	}
+}
+
+func TestLookupRejectsInvalidAndWrongShardMetadata(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	op := Operation{ID: "id", PayloadSHA256: strings.Repeat("a", 64)}
+	out, e := s.Commit(ctx, Feed, nil, 0, op, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Lookup(ctx, Feed, out.Root, "../bad"); e == nil {
+		t.Fatal("accepted invalid path")
+	}
+	if _, e = s.Lookup(ctx, Feed, out.Root, "absent"); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("missing: %v", e)
+	}
+	idx := shardIndex("a")
+	sh := Shard{Schema: "feedstore-shard-v1", Namespace: Feed, Index: idx, Entries: map[string]Entry{"b": {Ref: refFor([]byte("x")), MediaType: "text/plain", Kind: "public-input"}}}
+	sr, e := s.writeMetadata(ctx, Feed, sh, MaxShard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rr, e := s.writeMetadata(ctx, Feed, Root{Schema: "feedstore-root-v1", Namespace: Feed, Sequence: 1, Operation: op, Shards: map[string]Ref{idx: sr}}, MaxMetadata)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Lookup(ctx, Feed, rr, "a"); e == nil {
+		t.Fatal("accepted wrong-shard metadata")
+	}
+	bad := rr
+	bad.SHA256 = strings.Repeat("0", 64)
+	if _, e = s.Lookup(ctx, Feed, bad, "a"); e == nil {
+		t.Fatal("accepted missing root")
+	}
+}
+
+func TestResumeBoundedUnknownDoesNotRepublish(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	first := Operation{ID: "first", PayloadSHA256: strings.Repeat("1", 64)}
+	o, e := s.Commit(ctx, Feed, nil, 0, first, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h, g, e := s.ReadHead(ctx, Feed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	latest, e := s.Commit(ctx, Feed, &h, g, Operation{ID: "later", PayloadSHA256: strings.Repeat("2", 64)}, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	out, e := s.Resume(ctx, Feed, first, 1)
+	if !errors.Is(e, ErrUnknown) || out.Status != "unknown" {
+		t.Fatalf("bounded %+v %v", out, e)
+	}
+	head, _, e := s.ReadHead(ctx, Feed)
+	if e != nil || head.Root != latest.Root || head.Sequence != 2 {
+		t.Fatalf("head %+v %v", head, e)
+	}
+	out, e = s.Reconcile(ctx, Feed, first, o.Root, 3)
+	if e != nil || out.Sequence != 1 {
+		t.Fatalf("full ancestry %+v %v", out, e)
+	}
+}
+
+func TestLookupMissingEntryInsideExistingShardAndMalformedShard(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	out, e := s.Commit(ctx, Feed, nil, 0, Operation{ID: "id", PayloadSHA256: strings.Repeat("a", 64)}, nil, []Change{{Path: "a", Data: []byte("x"), MediaType: "text/plain", Kind: "public-input"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	missing := ""
+	for i := 0; i < 10000; i++ {
+		p := fmt.Sprintf("other-%d", i)
+		if shardIndex(p) == shardIndex("a") {
+			missing = p
+			break
+		}
+	}
+	if missing == "" {
+		t.Fatal("no colliding path")
+	}
+	if _, e = s.Lookup(ctx, Feed, out.Root, missing); !errors.Is(e, ErrNotFound) {
+		t.Fatalf("missing entry: %v", e)
+	}
+	raw := []byte(`{"schema":"feedstore-shard-v1","namespace":"feed","index":"` + shardIndex("a") + `","entries":{},"extra":1}`)
+	sr := refFor(raw)
+	if e = s.immutable(ctx, metadataName(Feed, sr), raw, MaxShard); e != nil {
+		t.Fatal(e)
+	}
+	root, e := s.writeMetadata(ctx, Feed, Root{Schema: "feedstore-root-v1", Namespace: Feed, Sequence: 1, Operation: Operation{ID: "bad", PayloadSHA256: strings.Repeat("b", 64)}, Shards: map[string]Ref{shardIndex("a"): sr}}, MaxMetadata)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Lookup(ctx, Feed, root, "a"); e == nil {
+		t.Fatal("accepted malformed shard")
+	}
+}

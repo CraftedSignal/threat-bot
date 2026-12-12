@@ -90,30 +90,39 @@ func (s *Store) Walk(ctx context.Context, n Namespace, r Ref, maxEntries int) (m
 	}
 	return out, nil
 }
-func (s *Store) Resolve(ctx context.Context, n Namespace, r Ref, p string) (Entry, []byte, error) {
+
+// Lookup verifies one root and selected shard without fetching the artifact.
+func (s *Store) Lookup(ctx context.Context, n Namespace, r Ref, p string) (Entry, error) {
 	var z Entry
 	if e := validPath(p); e != nil {
-		return z, nil, e
+		return z, e
 	}
 	root, e := s.ReadRoot(ctx, n, r)
 	if e != nil {
-		return z, nil, e
+		return z, e
 	}
 	idx := shardIndex(p)
 	sr, ok := root.Shards[idx]
 	if !ok {
-		return z, nil, ErrNotFound
+		return z, ErrNotFound
 	}
 	var sh Shard
 	if e = s.readMetadata(ctx, n, sr, MaxShard, &sh); e != nil {
-		return z, nil, e
+		return z, e
 	}
 	if e = validateShard(sh, n, idx); e != nil {
-		return z, nil, e
+		return z, e
 	}
 	entry, ok := sh.Entries[p]
 	if !ok {
-		return z, nil, ErrNotFound
+		return z, ErrNotFound
+	}
+	return entry, nil
+}
+func (s *Store) Resolve(ctx context.Context, n Namespace, r Ref, p string) (Entry, []byte, error) {
+	entry, e := s.Lookup(ctx, n, r, p)
+	if e != nil {
+		return Entry{}, nil, e
 	}
 	b, _, e := s.get(ctx, objectName(n, entry.Ref), MaxArtifact)
 	if e == nil {
@@ -149,13 +158,7 @@ func (s *Store) Commit(ctx context.Context, n Namespace, base *Head, generation 
 		if existing.Operation != op || existing.BaseGeneration != generation || (existing.Base == nil) != (base == nil) || base != nil && *existing.Base != base.Root {
 			return CommitOutcome{Status: "conflict"}, ErrOperation
 		}
-		result, err := s.Reconcile(ctx, n, op, existing.Candidate, 10000)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.Is(err, ErrConflict) {
-			return result, err
-		}
+		return s.Resume(ctx, n, op, 10000)
 	}
 	head, g, e := s.ReadHead(ctx, n)
 	if errors.Is(e, ErrNotFound) {
@@ -170,7 +173,7 @@ func (s *Store) Commit(ctx context.Context, n Namespace, base *Head, generation 
 			if f.Operation != op || f.BaseGeneration != generation || (f.Base == nil) != (base == nil) || base != nil && *f.Base != base.Root {
 				return CommitOutcome{Status: "conflict"}, ErrOperation
 			}
-			return s.Reconcile(ctx, n, op, f.Candidate, 10000)
+			return s.Resume(ctx, n, op, 10000)
 		}
 		if !errors.Is(fe, ErrNotFound) {
 			return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: %v", ErrUnknown, fe)

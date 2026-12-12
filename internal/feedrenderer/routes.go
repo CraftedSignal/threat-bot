@@ -65,7 +65,7 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 	directories := map[string]bool{}
 	add := func(name, owner string) error {
 		if old, ok := owners[name]; ok {
-			if old != "\x00legacy:"+owner {
+			if old != "\x00reserved:"+owner {
 				return fmt.Errorf("output collision %q (%s,%s)", name, old, owner)
 			}
 		}
@@ -83,18 +83,43 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 		}
 		return nil
 	}
-	// Legacy reservations include absent owners: neither a new static file nor
-	// a newly colliding native term may take over an old bookmark.
+	reserve := func(base, owner string) error {
+		dir := strings.TrimSuffix(base, "index.html")
+		for _, file := range []string{"index.html", "feed.xml", "feed.json"} {
+			name := dir + file
+			claim := "\x00reserved:" + owner
+			if owners[name] == claim {
+				continue
+			}
+			if err := add(name, claim); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Every retained hash mapping/native owner reserves its formats even while
+	// absent. Only its exact native identity can consume these tombstones.
+	for _, m := range plan.State.Mappings {
+		base, err := outputPath(m.URL, false)
+		if err != nil {
+			return plan, err
+		}
+		if err := reserve(base, m.Path); err != nil {
+			return plan, err
+		}
+	}
+	for _, owner := range plan.State.Owners {
+		if err := reserve(owner.BasePath, owner.Path); err != nil {
+			return plan, err
+		}
+	}
 	for _, m := range plan.State.LegacyMappings {
 		base, err := legacyBase(m)
 		if err != nil {
 			return plan, err
 		}
-		dir := strings.TrimSuffix(base, "index.html")
-		for _, file := range []string{"index.html", "feed.xml", "feed.json"} {
-			if err := add(dir+file, "\x00legacy:"+m.Path); err != nil {
-				return plan, err
-			}
+		if err := reserve(base, m.Path); err != nil {
+			return plan, err
 		}
 	}
 	for _, p := range staticPaths {

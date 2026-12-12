@@ -45,17 +45,17 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) int {
 		return 2
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintln(diagnostics, "unexpected positional arguments")
+		_, _ = fmt.Fprintln(diagnostics, "unexpected positional arguments")
 		return 2
 	}
 	if previous != "" {
 		if !filepath.IsAbs(previous) {
-			fmt.Fprintln(diagnostics, "previous route state must be an absolute path")
+			_, _ = fmt.Fprintln(diagnostics, "previous route state must be an absolute path")
 			return 2
 		}
 		f, err := os.Open(previous)
 		if err != nil {
-			fmt.Fprintln(diagnostics, "previous route state:", err)
+			_, _ = fmt.Fprintln(diagnostics, "previous route state:", err)
 			return 2
 		}
 		o.PreviousRouteState, err = feedrenderer.ReadRouteState(f)
@@ -64,17 +64,17 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) int {
 			err = closeErr
 		}
 		if err != nil {
-			fmt.Fprintln(diagnostics, "previous route state:", err)
+			_, _ = fmt.Fprintln(diagnostics, "previous route state:", err)
 			return 2
 		}
 	}
 	report, err := feedrenderer.Build(ctx, o, diagnostics)
 	if err != nil {
-		fmt.Fprintln(diagnostics, "feed-renderer:", err)
+		_, _ = fmt.Fprintln(diagnostics, "feed-renderer:", err)
 		return 1
 	}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
-		fmt.Fprintln(diagnostics, "write offline report:", err)
+		_, _ = fmt.Fprintln(diagnostics, "write offline report:", err)
 		return 1
 	}
 	return 0

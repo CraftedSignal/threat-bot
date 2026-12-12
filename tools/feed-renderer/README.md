@@ -137,3 +137,11 @@ absolute prepared paths. It builds with the real local tools, verifies public
 artifacts, and proves an injected real contract failure prevents publication.
 Keep fixture/corpus inputs and build reports private; do not commit generated
 artifacts or claim cloud readiness from these checks.
+
+The brief-source boundary accepts `.md` files only; place non-content resources
+in `static`. Section `_index.md` files receive the same UTF-8/front-matter/HTML
+safety checks with section metadata rules. HTML safety renders an isolated
+fragment using the pinned Hugo Goldmark version, preserving inert code examples
+and real raw-HTML block context. Retained hash routes and native owners reserve
+all three feed formats while absent. Prepared relative links must resolve to the
+same corresponding file entirely inside the completed isolated project copy.

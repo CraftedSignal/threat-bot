@@ -25,6 +25,9 @@ import (
 	"github.com/craftedsignal/threat-bot/pkg/feedrelease"
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 	"github.com/craftedsignal/threat-bot/pkg/publicfeed"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	goldmarkhtml "github.com/yuin/goldmark/renderer/html"
 	"golang.org/x/net/html"
 	"gopkg.in/yaml.v3"
 )
@@ -429,6 +432,7 @@ func copyProject(ctx context.Context, source, destination string) ([]File, error
 		return nil, err
 	}
 	var inputs []File
+	var links []struct{ path, expected string }
 	err := filepath.WalkDir(source, func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -458,6 +462,16 @@ func copyProject(ctx context.Context, source, destination string) ([]File, error
 			if err != nil || filepath.IsAbs(target) || !within(source, resolved) {
 				return fmt.Errorf("prepared symlink escapes project: %s", rel)
 			}
+			// The same raw relative target must remain internal after copying;
+			// resolving into the old source is not an isolated dependency.
+			if !within(destination, filepath.Clean(filepath.Join(filepath.Dir(to), target))) {
+				return fmt.Errorf("copied symlink escapes isolated project: %s", rel)
+			}
+			targetRel, err := filepath.Rel(source, resolved)
+			if err != nil {
+				return err
+			}
+			links = append(links, struct{ path, expected string }{to, filepath.Join(destination, targetRel)})
 			if err := os.Symlink(target, to); err != nil {
 				return err
 			}
@@ -474,7 +488,17 @@ func copyProject(ctx context.Context, source, destination string) ([]File, error
 		inputs = append(inputs, entry)
 		return nil
 	})
-	return inputs, err
+	if err != nil {
+		return nil, err
+	}
+	// Resolve only after the complete copy exists, including npm link chains.
+	for _, link := range links {
+		resolved, err := filepath.EvalSymlinks(link.path)
+		if err != nil || !within(destination, resolved) || resolved != link.expected {
+			return nil, fmt.Errorf("copied symlink target changed or escaped isolated project: %s", link.path)
+		}
+	}
+	return inputs, nil
 }
 
 func validateConfig(project string) error {
@@ -498,7 +522,7 @@ func validateConfig(project string) error {
 		return fmt.Errorf("unsupported existing permalink configuration")
 	}
 	if regexp.MustCompile(`(?im)^\s*(?:\[|["']?)module\b`).Match(b) {
-		return fmt.Errorf("Hugo module configuration is unsupported; prepare all dependencies locally")
+		return fmt.Errorf("hugo module configuration is unsupported; prepare all dependencies locally")
 	}
 	return nil
 }
@@ -523,7 +547,7 @@ func loadBaseline(o Options) (*acceptedBaseline, error) {
 	if err != nil {
 		return nil, fmt.Errorf("accepted baseline: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, maxDiscoveryBytes+1))
 	if err != nil || len(b) > maxDiscoveryBytes {
 		return nil, fmt.Errorf("accepted baseline unreadable or oversized")
@@ -584,7 +608,7 @@ func loadLegacyRoutes(o Options, baseline *acceptedBaseline) (*LegacyBinding, Ro
 	if err != nil {
 		return nil, state, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, maxDiscoveryBytes+1))
 	if err != nil || len(b) > maxDiscoveryBytes || digest(b) != o.LegacyRoutesSHA256 {
 		return nil, state, fmt.Errorf("legacy manifest SHA-256 mismatch or unreadable/oversized input")
@@ -648,7 +672,7 @@ func checkBriefs(ctx context.Context, project string, baseline *acceptedBaseline
 		if firstIssue == "" {
 			firstIssue = path + ": " + code + ": " + message
 		}
-		fmt.Fprintf(log, "%s: %s %s: %s\n", path, code, field, message)
+		_, _ = fmt.Fprintf(log, "%s: %s %s: %s\n", path, code, field, message)
 	}
 	err := filepath.WalkDir(filepath.Join(project, "content", "briefs"), func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -657,9 +681,15 @@ func checkBriefs(ctx context.Context, project string, baseline *acceptedBaseline
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.IsDir() || filepath.Ext(name) != ".md" || filepath.Base(name) == "_index.md" {
+		if d.IsDir() {
 			return nil
 		}
+		// This contract admits public Markdown brief sources only. A different
+		// Hugo source extension must never avoid the strict brief checks.
+		if filepath.Ext(name) != ".md" {
+			return fmt.Errorf("unsupported brief source format: %s", name)
+		}
+
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("non-regular brief source: %s", name)
 		}
@@ -679,10 +709,18 @@ func checkBriefs(ctx context.Context, project string, baseline *acceptedBaseline
 		if err != nil {
 			return err
 		}
-		seen[rel] = true
-		count++
+		section := filepath.Base(name) == "_index.md"
+		if !section {
+			seen[rel] = true
+			count++
+		}
 		if err := briefSafety(rel, b); err != nil {
 			record(rel, "brief.safety", "body/frontmatter", err.Error())
+			return nil
+		}
+		// Section metadata is distinct from a brief identity, but its body and
+		// front matter receive the same path/UTF-8/active-HTML safety checks.
+		if section {
 			return nil
 		}
 		var old File
@@ -763,26 +801,15 @@ func briefSafety(path string, data []byte) error {
 	if err := yaml.Unmarshal(normalized[4:end], &front); err != nil || len(front) == 0 {
 		return fmt.Errorf("brief.frontmatter: invalid YAML object: %v", err)
 	}
-	body := string(normalized[end+5:])
-	var visible []string
-	fence := ""
-	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			marker := trimmed[:3]
-			if fence == "" {
-				fence = marker
-			} else if fence == marker {
-				fence = ""
-			}
-			continue
-		}
-		if fence == "" {
-			visible = append(visible, line)
-		}
+	// Use the same Goldmark version as the pinned Hugo. Rendering an isolated
+	// fragment preserves real HTML-block/code-fence context and escaped literal
+	// examples, unlike removing fence-looking or inline-code text heuristically.
+	var rendered bytes.Buffer
+	markdown := goldmark.New(goldmark.WithExtensions(extension.GFM, extension.DefinitionList, extension.Footnote), goldmark.WithRendererOptions(goldmarkhtml.WithUnsafe()))
+	if err := markdown.Convert(normalized[end+5:], &rendered); err != nil {
+		return fmt.Errorf("brief.active_html: Markdown fragment: %w", err)
 	}
-	text := regexp.MustCompile("`[^`\\n]*`").ReplaceAllString(strings.Join(visible, "\n"), "")
-	tokenizer := html.NewTokenizer(strings.NewReader(text))
+	tokenizer := html.NewTokenizer(bytes.NewReader(rendered.Bytes()))
 	for {
 		switch tokenizer.Next() {
 		case html.ErrorToken:
@@ -954,7 +981,9 @@ func runBuildToolOutput(ctx context.Context, log, output io.Writer, cwd string, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fmt.Fprintf(log, "stage: %s\n", stage)
+	if _, err := fmt.Fprintf(log, "stage: %s\n", stage); err != nil {
+		return fmt.Errorf("stage diagnostic: %w", err)
+	}
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = cwd, env, output, log
 	// Kill the process group, including Hugo children launched by Node gates.
@@ -1020,11 +1049,11 @@ func validateResolvedConfig(ctx context.Context, log io.Writer, project string, 
 		return fmt.Errorf("unsupported input directory staticdir")
 	}
 	if value, ok := config["theme"].([]any); ok && len(value) != 0 {
-		return fmt.Errorf("Hugo themes are unsupported; prepare source locally")
+		return fmt.Errorf("hugo themes are unsupported; prepare source locally")
 	}
 	if module, ok := config["module"].(map[string]any); ok {
 		if imports, ok := module["imports"].([]any); ok && len(imports) > 0 {
-			return fmt.Errorf("Hugo module imports are unsupported")
+			return fmt.Errorf("hugo module imports are unsupported")
 		}
 		defaults := map[string]string{"tailwind.config.js": "assets/_jsconfig/tailwind.config.js", "postcss.config.cjs": "assets/_jsconfig/postcss.config.cjs", "package.json": "assets/_jsconfig/package.json", "content": "content", "data": "data", "layouts": "layouts", "i18n": "i18n", "archetypes": "archetypes", "assets": "assets", "static": "static"}
 		if mounts, ok := module["mounts"].([]any); ok {
@@ -1059,7 +1088,7 @@ func readBuildDiscovery(name string) ([]DiscoveryPage, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	pages, err := ReadDiscovery(io.TeeReader(f, h))
 	return pages, hex.EncodeToString(h.Sum(nil)), err
@@ -1261,7 +1290,7 @@ func hashFile(ctx context.Context, name, rel, mediaType string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, contextReader{ctx, f})
 	return File{Path: rel, SHA256: hex.EncodeToString(h.Sum(nil)), Size: n, MediaType: mediaType}, err
@@ -1272,7 +1301,7 @@ func copyRegular(ctx context.Context, from, to, rel, mediaType string) (File, er
 	if err != nil {
 		return File{}, err
 	}
-	defer source.Close()
+	defer func() { _ = source.Close() }()
 	info, err := source.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return File{}, fmt.Errorf("not a regular input: %s", from)

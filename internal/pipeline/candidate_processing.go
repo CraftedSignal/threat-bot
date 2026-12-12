@@ -31,6 +31,12 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		if p.acceptedGroundingCurrent(state) {
 			p.logger.Info("resuming grounded candidate finalization", "source_id", state.Item.SourceID)
+			if err := p.checkPaidAdmission(); err != nil {
+				return err
+			}
+			if err := p.db.ClearGroundingAttempts(state.Item.SourceID); err != nil {
+				return fmt.Errorf("clearing accepted grounding attempts: %w", err)
+			}
 			return p.finishGroundedCandidate(ctx, key, state, state.GroundingValidationNotes)
 		}
 		state.GroundingAcceptedDigest, state.GroundingValidationNotes = "", nil
@@ -66,6 +72,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		state.GroundingRepairedIssues = nil
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
+	resumeGroundingRound := state.GroundingDeferredReservation != ""
+	if resumeGroundingRound {
+		token, err := p.db.GroundingAttemptToken(state.Item.SourceID, state.GroundingAttemptCount)
+		if err != nil {
+			return err
+		}
+		if token == "" || token != state.GroundingDeferredReservation || state.GroundingAttemptCount < 1 || state.GroundingAttemptCount > p.maxGroundingAttempts {
+			return durableGroundingHoldError{err: fmt.Errorf("deferred grounding reservation changed; candidate retained for review")}
+		}
+	}
 	if hasStaleCNAFinding(state) || state.CNAEndpointRecheckPending {
 		if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {
 			if ctx.Err() != nil {
@@ -105,7 +121,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 	if staleRecheck {
 		p.logger.Info("rechecking a finding after scoped evidence correction", "source_id", state.Item.SourceID)
-		if len(state.Issues) == 0 && state.GroundingAttemptCount >= p.maxGroundingAttempts {
+		if !resumeGroundingRound && len(state.Issues) == 0 && state.GroundingAttemptCount >= p.maxGroundingAttempts {
 			return holdStaleRecheck()
 		}
 	}
@@ -259,7 +275,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return err
 	}
 	var attempts int
-	if staleRecheck && len(state.Issues) == 0 {
+	if resumeGroundingRound {
+		attempts = state.GroundingAttemptCount
+	} else if staleRecheck && len(state.Issues) == 0 {
 		var reserved bool
 		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
 		if err == nil && !reserved {
@@ -281,7 +299,26 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 	retryDelay := p.groundingRetryDelay(attempts)
 	state.GroundingAttemptCount = attempts
-	if attempts > 1 {
+	reservationToken := ""
+	groundingRoundComplete := false
+	if p.admission != nil || resumeGroundingRound {
+		reservationToken, err = p.db.GroundingAttemptToken(item.SourceID, attempts)
+		if err != nil {
+			return err
+		}
+		if reservationToken == "" {
+			return durableGroundingHoldError{err: fmt.Errorf("grounding reservation changed before dispatch; candidate retained for review")}
+		}
+		state.GroundingDeferredReservation = ""
+		defer func() {
+			if !errors.Is(resultErr, paidadmission.ErrDeferred) || state.GroundingAcceptedDigest != "" || groundingRoundComplete {
+				return
+			}
+			state.GroundingDeferredReservation = reservationToken
+			resultErr = errors.Join(resultErr, p.saveCandidate(key, state, time.Time{}))
+		}()
+	}
+	if attempts > 1 || reservationToken != "" {
 		// Persist the longer delay before making a provider call so an outage
 		// or process restart cannot fall back to the first-attempt schedule.
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
@@ -331,6 +368,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
 		state.Issues = groundingResult.Issues
+		if err := p.checkPaidAdmission(); err != nil {
+			return err
+		}
 		// Record what this repair is asked to fix, so a re-check that raises
 		// the same finding again can be told from one that raises a new one.
 		state.GroundingRepairedIssues, _ = trackGroundingIssueCycle(state.GroundingRepairedIssues, groundingResult.Issues)
@@ -405,6 +445,13 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
 		}
 		if !groundingResult.Grounded {
+			groundingRoundComplete = true
+			if p.paidAdmissionClosed() {
+				state.Issues = groundingResult.Issues
+				state.GroundingRecheckFailed = true
+				state.GroundingDeferredReservation = ""
+				return errors.Join(paidadmission.ErrDeferred, p.saveCandidate(key, state, time.Time{}))
+			}
 			p.decisions.record(outcomeRejectedUngrounded)
 			history, repeated := trackGroundingIssueCycle(state.GroundingIssueHistory, groundingResult.Issues)
 			if repeated {
@@ -428,15 +475,17 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		p.logger.Info("repaired ungrounded brief", "source_id", item.SourceID)
 	}
-	if err := p.db.ClearGroundingAttempts(item.SourceID); err != nil {
-		return fmt.Errorf("clearing grounding attempts: %w", err)
-	}
-
 	state.groundingPassed(cleanedYAML)
 	state.GroundingAcceptedDigest = p.acceptedGroundingDigest(state)
 	state.GroundingValidationNotes = append([]string(nil), validationNotes...)
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
+	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
+	if err := p.db.ClearGroundingAttempts(item.SourceID); err != nil {
+		return fmt.Errorf("clearing grounding attempts: %w", err)
 	}
 	if err := p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "accepted"); err != nil {
 		return err

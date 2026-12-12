@@ -122,6 +122,9 @@ func (p *Publisher) enrichVendorProductRelease(ctx context.Context, slugs []stri
 		p.logger.Info("enrich: segment updated", "path", segPath, "changed", len(changed))
 		for _, b := range changed {
 			if err := p.publishBriefMarkdown(b); err != nil {
+				if p.backend == "gcs" {
+					return fmt.Errorf("required enrichment Markdown %s: %w", b.ID, err)
+				}
 				p.logger.Warn("enrich: markdown re-emit failed", "slug", b.Slug, "err", err)
 			}
 			// Pace re-emits so a 1000+ brief backfill doesn't trip GitHub's
@@ -138,6 +141,9 @@ func (p *Publisher) enrichVendorProductRelease(ctx context.Context, slugs []stri
 
 	if total > 0 {
 		if err := p.PublishSTIXBundle(); err != nil {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required enrichment STIX: %w", err)
+			}
 			p.logger.Warn("enrich: STIX republish failed", "err", err)
 		}
 	}

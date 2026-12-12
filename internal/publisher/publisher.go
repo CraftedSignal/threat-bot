@@ -3,6 +3,7 @@ package publisher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 )
 
 const bundlePath = "output/bundle.json"
@@ -43,14 +45,21 @@ const retirementOutboxPrefix = "retire:"
 // Mutating methods require serial calls, as provided by the service main loop;
 // NewestPublicBrief separately synchronizes concurrent health-monitor reads.
 type Publisher struct {
-	settings     PublicationSettings
-	repoSlug     string        // "owner/repo"
-	publicKey    string        // hex-encoded public key for bundle encryption
-	tokenFn      func() string // GitHub App installation token
-	apiURL       string        // GitHub API base URL (for testing)
-	client       *http.Client
-	objectClient *http.Client // lazily initialized ADC client for private GCS
-	logger       *slog.Logger
+	backend        string
+	journal        *storage.DB
+	feedStore      *feedstore.Store
+	storageTx      *storagePublication
+	captureOutbox  bool
+	outboxRows     map[string]storage.OutboxRow
+	completionRows map[string]storage.OutboxRow
+	settings       PublicationSettings
+	repoSlug       string        // "owner/repo"
+	publicKey      string        // hex-encoded public key for bundle encryption
+	tokenFn        func() string // GitHub App installation token
+	apiURL         string        // GitHub API base URL (for testing)
+	client         *http.Client
+	objectClient   *http.Client // lazily initialized ADC client for private GCS
+	logger         *slog.Logger
 	// Blob download tuning; zero values mean the defaults below.
 	blobDeadlineBase time.Duration   // fixed part of a blob download's deadline
 	blobRate         int64           // assumed worst-case bytes per second
@@ -226,6 +235,14 @@ func (p *Publisher) validRules(brief *BundleBrief) []BundleRule {
 // Flush encrypts all pending briefs into the bundle and pushes a single commit.
 // When UseSegmented is true, it delegates to FlushSegmented instead.
 func (p *Publisher) Flush() error {
+	if p.backend != "gcs" {
+		if err := p.RecoverPublication(); err != nil {
+			return err
+		}
+	}
+	if p.backend == "gcs" && !p.UseSegmented {
+		return fmt.Errorf("gcs publication requires segmented flush")
+	}
 	if p.UseSegmented {
 		return p.FlushSegmented()
 	}
@@ -328,15 +345,20 @@ func (p *Publisher) PublishDigest(ctx context.Context, db *storage.DB, cfg Diges
 		PublishedAt:   digest.GeneratedAt.Format(time.RFC3339),
 	}
 
-	manifest, err := EncryptDigest(&bundleDigest, bundleDigest.PublishedAt, p.publicKey)
-	if err != nil {
-		return fmt.Errorf("encrypting digest: %w", err)
-	}
+	var manifest *BundleManifest
+	var sha string
+	if p.backend != "gcs" {
+		manifest, err = EncryptDigest(&bundleDigest, bundleDigest.PublishedAt, p.publicKey)
+		if err != nil {
+			return fmt.Errorf("encrypting digest: %w", err)
+		}
 
-	// Check if digest already exists (get SHA for update).
-	sha, err := p.getFileSHA(path)
-	if err != nil {
-		return fmt.Errorf("checking existing digest: %w", err)
+		// Check if digest already exists (get SHA for update).
+		sha, err = p.getFileSHA(path)
+		if err != nil {
+			return fmt.Errorf("checking existing digest: %w", err)
+		}
+
 	}
 
 	// A successful acknowledgement requires the recoverable bundle work to be
@@ -350,6 +372,10 @@ func (p *Publisher) PublishDigest(ctx context.Context, db *storage.DB, cfg Diges
 	}
 	p.bufferDigest(bundleDigest)
 
+	if p.backend == "gcs" {
+		return nil
+	}
+
 	commitMsg := fmt.Sprintf("chore: publish threat intel digest for %s (%d briefs)", digest.Period, digest.TotalBriefs)
 	if _, err := p.putFile(path, manifest, sha, commitMsg); err != nil {
 		return fmt.Errorf("pushing digest: %w", err)
@@ -362,6 +388,13 @@ func (p *Publisher) PublishDigest(ctx context.Context, db *storage.DB, cfg Diges
 
 // getFileSHA retrieves the SHA of an existing file, or "" if not found.
 func (p *Publisher) getFileSHA(path string) (string, error) {
+	if p.backend == "gcs" {
+		e, err := p.storageLookup(path)
+		if errors.Is(err, feedstore.ErrNotFound) {
+			return "", nil
+		}
+		return e.Ref.SHA256, err
+	}
 	if staged, ok := p.stagedGitFile(path); ok {
 		return staged.sha, nil
 	}
@@ -519,6 +552,9 @@ func (p *Publisher) migrateBundleRelease() error {
 // one to compute the correct checksum and brief_count, then writes a corrected
 // manifest. Safe to run at any time; no segment files are modified.
 func (p *Publisher) RepairManifest() error {
+	if p.backend == "gcs" && p.storageTx == nil {
+		return p.withAtomicPublication("chore: repair segment manifest", p.RepairManifest)
+	}
 	entries, err := p.listDir("output/briefs")
 	if err != nil {
 		return fmt.Errorf("listing briefs dir: %w", err)
@@ -536,12 +572,18 @@ func (p *Publisher) RepairManifest() error {
 		segPath := "output/briefs/" + name
 		raw, _, fetchErr := p.fetchJSONFile(segPath)
 		if fetchErr != nil || raw == nil {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required segment %s unavailable: %v", segPath, fetchErr)
+			}
 			p.logger.Warn("skipping unreadable segment", "file", name, "err", fetchErr)
 			continue
 		}
 
 		var enc BundleManifest
 		if jsonErr := json.Unmarshal(raw, &enc); jsonErr != nil {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required segment %s invalid: %w", segPath, jsonErr)
+			}
 			p.logger.Warn("skipping non-manifest segment", "file", name)
 			continue
 		}
@@ -554,6 +596,9 @@ func (p *Publisher) RepairManifest() error {
 		if decErr == nil {
 			briefCount = len(seg.Briefs)
 		} else {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required segment %s decryption: %w", segPath, decErr)
+			}
 			p.logger.Warn("could not decrypt segment for brief count", "file", name)
 		}
 

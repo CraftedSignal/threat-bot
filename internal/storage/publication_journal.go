@@ -1,0 +1,210 @@
+package storage
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var ErrPublicationBusy = errors.New("publication journal is busy")
+
+// PublicationAttempt is an immutable logical input capture plus a sealed remote
+// plan. Terminal attempts remain as an audit trail; only one may be unresolved.
+type PublicationAttempt struct {
+	ID          string
+	Namespace   string
+	Fingerprint string
+	RenderTime  time.Time
+	State       string
+	Rows        []OutboxRow
+	Plan        []byte
+	Digest      string
+	Receipt     []byte
+}
+
+func migratePublicationJournal(db *sql.DB) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS publication_attempts (
+ id TEXT PRIMARY KEY, namespace TEXT NOT NULL, fingerprint TEXT NOT NULL,
+ render_time TEXT NOT NULL, state TEXT NOT NULL, frozen_rows BLOB NOT NULL,
+ plan BLOB, digest TEXT NOT NULL DEFAULT '', receipt BLOB);
+ CREATE UNIQUE INDEX IF NOT EXISTS publication_unresolved ON publication_attempts(namespace)
+ WHERE state NOT IN ('complete','aborted');`)
+	return err
+}
+
+// LockPublication is an OS advisory lock on a sidecar of the canonical database path, shared across
+// handles/processes and automatically released on process death. It deliberately
+// does not hold a SQLite transaction across provider calls. No memory DB fallback.
+func (d *DB) LockPublication() (func(), error) {
+	rows, err := d.db.Query(`PRAGMA database_list`)
+	if err != nil {
+		return nil, err
+	}
+	filename := ""
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err = rows.Scan(&seq, &name, &file); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if name == "main" {
+			filename = file
+		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if filename == "" {
+		return nil, fmt.Errorf("publication requires a file-backed durable journal")
+	}
+	f, err := os.OpenFile(filename+".publication.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, ErrPublicationBusy
+		}
+		return nil, err
+	}
+	return func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN); _ = f.Close() }, nil
+}
+func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected []OutboxRow) (*PublicationAttempt, error) {
+	if id == "" || namespace != "feed" || fingerprint == "" {
+		return nil, fmt.Errorf("invalid publication attempt identity")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err = tx.QueryRow(`SELECT COUNT(*) FROM publication_attempts WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count != 0 {
+		return nil, ErrPublicationBusy
+	}
+	// Compare full identities while holding the same transaction that freezes them.
+	for _, r := range expected {
+		var found int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM publish_outbox WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, r.ID, r.Kind, r.Seq, r.Payload).Scan(&found); err != nil {
+			return nil, err
+		}
+		if found != 1 {
+			return nil, fmt.Errorf("publication input changed: %s", r.ID)
+		}
+	}
+	a := &PublicationAttempt{ID: id, Namespace: namespace, Fingerprint: fingerprint, RenderTime: time.Now().UTC(), State: "preparing", Rows: expected}
+	raw, err := json.Marshal(expected)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(`INSERT INTO publication_attempts(id,namespace,fingerprint,render_time,state,frozen_rows) VALUES(?,?,?,?,'preparing',?)`, id, namespace, fingerprint, a.RenderTime.Format(time.RFC3339Nano), raw)
+	if err != nil {
+		return nil, err
+	}
+	return a, tx.Commit()
+}
+func (d *DB) UnresolvedPublicationAttempt(namespace string) (*PublicationAttempt, error) {
+	a := &PublicationAttempt{}
+	var raw []byte
+	var rendered string
+	err := d.db.QueryRow(`SELECT id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest,receipt FROM publication_attempts WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace).Scan(&a.ID, &a.Namespace, &a.Fingerprint, &rendered, &a.State, &raw, &a.Plan, &a.Digest, &a.Receipt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.RenderTime, err = time.Parse(time.RFC3339Nano, rendered)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, &a.Rows); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// SealPublicationAttempt is write-once. A retry may only repeat identical bytes.
+func (d *DB) SealPublicationAttempt(id string, plan []byte, digest string) error {
+	if len(plan) == 0 || digest == "" {
+		return fmt.Errorf("empty publication plan")
+	}
+	result, err := d.db.Exec(`UPDATE publication_attempts SET plan=?,digest=?,state='sealed' WHERE id=? AND state='preparing'`, plan, digest, id)
+	if err != nil {
+		return err
+	}
+	n, _ := result.RowsAffected()
+	if n == 1 {
+		return nil
+	}
+	var old []byte
+	var hash string
+	if err = d.db.QueryRow(`SELECT plan,digest FROM publication_attempts WHERE id=?`, id).Scan(&old, &hash); err != nil {
+		return err
+	}
+	if !bytes.Equal(old, plan) || hash != digest {
+		return fmt.Errorf("immutable publication plan mismatch")
+	}
+	return nil
+}
+func (d *DB) MarkPublicationUnknown(id string) error {
+	return d.transitionPublication(id, "sealed", "unknown", nil)
+}
+func (d *DB) ConfirmPublicationAttempt(id string, receipt []byte) error {
+	return d.transitionPublication(id, "unknown", "committed", receipt)
+}
+func (d *DB) CompletePublicationAttempt(id string) error {
+	return d.transitionPublication(id, "committed", "complete", nil)
+}
+
+// AbortPublicationAttempt is called only under the OS lock after proof of
+// noncommit. It retains frozen work and plan for audit; it never acknowledges rows.
+func (d *DB) AbortPublicationAttempt(id string) error {
+	result, err := d.db.Exec(`UPDATE publication_attempts SET state='aborted' WHERE id=? AND state IN ('preparing','sealed','unknown')`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := result.RowsAffected()
+	if n != 1 {
+		return fmt.Errorf("attempt cannot be aborted")
+	}
+	return nil
+}
+func (d *DB) transitionPublication(id, from, to string, receipt []byte) error {
+	result, err := d.db.Exec(`UPDATE publication_attempts SET state=?,receipt=COALESCE(?,receipt) WHERE id=? AND state=?`, to, receipt, id, from)
+	if err != nil {
+		return err
+	}
+	n, _ := result.RowsAffected()
+	if n != 1 {
+		return fmt.Errorf("invalid publication transition %s to %s", from, to)
+	}
+	return nil
+}
+
+// Exact comparisons include payload bytes, because seq resets on an empty table.
+func (d *DB) DeletePublishOutboxExact(r OutboxRow) error {
+	_, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, r.ID, r.Kind, r.Seq, r.Payload)
+	return err
+}
+func (d *DB) ReplacePublishOutboxExact(r OutboxRow, payload string) (bool, error) {
+	result, err := d.db.Exec(`UPDATE publish_outbox SET brief_yaml=? WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, payload, r.ID, r.Kind, r.Seq, r.Payload)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}

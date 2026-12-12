@@ -12,9 +12,8 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
-// newServicePublisher builds the long-running service's publisher. It alone
-// keeps a durable outbox and restores briefs a previous process buffered but
-// never flushed; CLI publishers flush synchronously and stay in memory.
+// newServicePublisher builds a publisher with durable outbox and idempotent
+// completion callbacks. GCS commands share this lifecycle and journal.
 func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *slog.Logger, llmClient llm.Client, db *storage.DB) *publisher.Publisher {
 	pub := publisher.New(cfg.Publish.RepoSlug, cfg.Publish.FeedPublicKey, ghTokenFn, logger, publicationSettings(cfg),
 		publisher.WithLLMClient(llmClient), publisher.WithOutbox(db),
@@ -141,4 +140,32 @@ func flushRestored(pub outboxRestorer, logger *slog.Logger) {
 	if err := pub.Flush(); err != nil {
 		logger.Error("flushing restored publish outbox failed; the main loop will retry", "count", n, "error", err)
 	}
+}
+
+// newCommandPublisher supplies the same durable recovery/completion behavior
+// for GCS publishing and maintenance commands as the long-running service.
+func newCommandPublisher(cfg *config.Config, logger *slog.Logger, db *storage.DB, client llm.Client) (*publisher.Publisher, error) {
+	if cfg.Publish.Backend == "gcs" && db == nil {
+		return nil, fmt.Errorf("gcs publishing commands require a durable SQLite journal")
+	}
+	token, err := publicationTokenFn(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Publish.Backend == "gcs" {
+		pub := newServicePublisher(cfg, token, logger, client, db)
+		pub.UseSegmented = true
+		if _, err = pub.RestoreOutbox(); err != nil {
+			return nil, err
+		}
+		return pub, nil
+	}
+	pub := publisher.New(cfg.Publish.RepoSlug, cfg.Publish.FeedPublicKey, token, logger, publicationSettings(cfg), publisher.WithLLMClient(client))
+	if db != nil {
+		publisher.WithPublicationJournal(db)(pub)
+		if err = pub.RecoverPublication(); err != nil {
+			return nil, err
+		}
+	}
+	return pub, nil
 }

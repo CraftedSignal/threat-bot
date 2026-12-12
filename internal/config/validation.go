@@ -47,8 +47,13 @@ func (c *Config) ValidateFor(command string) error {
 	if err := c.LLM.Validate(needLLM); err != nil {
 		return err
 	}
-	if err := c.GitHub.Validate(); err != nil {
-		return err
+	// GCS publication does not consume GitHub App settings. Its optional source
+	// authentication is selected independently at service startup; obsolete App
+	// fields must not prevent publication preflight. Git keeps strict validation.
+	if c.Publish.Backend != "gcs" {
+		if err := c.GitHub.Validate(); err != nil {
+			return err
+		}
 	}
 	if err := validateDurations(reflect.ValueOf(*c), ""); err != nil {
 		return err
@@ -86,12 +91,27 @@ func (c *Config) ValidateFor(command string) error {
 			return err
 		}
 	}
-	configured := c.Publish.RepoSlug != "" || c.Publish.FeedPublicKey != "" || c.Publish.SiteURL != ""
+	gcs := c.Publish.Backend == "gcs"
+	if c.Publish.Backend != "" && c.Publish.Backend != "git" && !gcs {
+		return fmt.Errorf("publish.backend must be git or gcs")
+	}
+	if gcs {
+		if c.Publish.ObjectBucket == "" {
+			return fmt.Errorf("publish.object_bucket is required for gcs")
+		}
+		if c.Publish.ObjectPrefix != "" || c.Publish.RepoSlug != "" {
+			return fmt.Errorf("gcs backend cannot use object_prefix or repo_slug")
+		}
+		if strings.TrimSpace(c.DB.Path) == "" {
+			return fmt.Errorf("gcs publication requires a durable db.path journal")
+		}
+	}
+	configured := gcs || c.Publish.RepoSlug != "" || c.Publish.FeedPublicKey != "" || c.Publish.SiteURL != ""
 	if err := publicfeed.ValidateObjectStorage(c.Publish.ObjectBucket, c.Publish.ObjectPrefix); err != nil {
 		return fmt.Errorf("publish.%w", err)
 	}
 	if configured || needPublish {
-		if !repoSlugPattern.MatchString(c.Publish.RepoSlug) {
+		if !gcs && !repoSlugPattern.MatchString(c.Publish.RepoSlug) {
 			return fmt.Errorf("publish.repo_slug must be owner/repository")
 		}
 		key, err := hex.DecodeString(c.Publish.FeedPublicKey)
@@ -112,7 +132,7 @@ func (c *Config) ValidateFor(command string) error {
 			return fmt.Errorf("publish.author_email must be an email address")
 		}
 	}
-	if needPublish && !c.GitHub.Configured() && strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == "" {
+	if needPublish && !gcs && !c.GitHub.Configured() && strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == "" {
 		return fmt.Errorf("publishing requires a complete GitHub App configuration or GITHUB_TOKEN")
 	}
 	return nil

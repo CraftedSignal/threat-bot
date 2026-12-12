@@ -28,6 +28,9 @@ type stagedGitFile struct {
 }
 
 func (p *Publisher) stageGitDelete(path string) error {
+	if p.backend == "gcs" {
+		return p.deleteStorageFile(path)
+	}
 	if p.publication == nil {
 		return fmt.Errorf("no active Git publication")
 	}
@@ -65,6 +68,12 @@ func (p *Publisher) withAtomicPublication(message string, publish func() error) 
 		return publish()
 	}
 
+	if p.backend != "" && p.backend != "git" {
+		return p.withStoragePublication(message, publish)
+	}
+	if err := p.RecoverPublication(); err != nil {
+		return err
+	}
 	tx, err := p.beginGitPublication(message)
 	if err != nil {
 		return fmt.Errorf("starting atomic publication: %w", err)
@@ -126,6 +135,9 @@ func (p *Publisher) beginGitPublication(message string) (*gitPublication, error)
 }
 
 func (p *Publisher) stageGitFile(path string, data []byte) (string, error) {
+	if p.backend == "gcs" {
+		return p.stageStorageFile(path, data)
+	}
 	if p.publication == nil {
 		return "", fmt.Errorf("no active Git publication")
 	}

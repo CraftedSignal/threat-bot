@@ -14,6 +14,11 @@ import (
 // and STIX artifacts through one branch ref update. Pending state is retained
 // unless that ref update succeeds.
 func (p *Publisher) FlushSegmented() error {
+	if p.backend == "gcs" {
+		if err := p.RecoverPublication(); err != nil {
+			return err
+		}
+	}
 	p.rejectedIDs = nil
 	if err := p.retryDraftCompletions(); err != nil {
 		return err
@@ -29,7 +34,9 @@ func (p *Publisher) FlushSegmented() error {
 	message := fmt.Sprintf("chore: publish threat feed release (%d briefs)", count)
 	publicationRetries := 0
 	for {
+		p.captureOutbox = true
 		err := p.withAtomicPublication(message, p.flushSegmentedRelease)
+		p.captureOutbox = false
 		if errors.Is(err, errRestartFlush) {
 			continue
 		}
@@ -93,6 +100,11 @@ func (p *Publisher) RejectedBriefIDs() []string {
 }
 
 func (p *Publisher) flushSegmentedRelease() error {
+	if p.backend == "gcs" {
+		if err := p.stagePendingStorageDigests(); err != nil {
+			return err
+		}
+	}
 	count := len(p.pending)
 	p.logger.Info("flushing segmented", "new_briefs", count, "new_digests", len(p.pendingDigests))
 
@@ -125,7 +137,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 			for _, digest := range legacy.Digests {
 				ts, parseErr := time.Parse(time.RFC3339, digest.PublishedAt)
 				if parseErr != nil {
-					ts = time.Now().UTC()
+					ts = p.publicationTime()
 				}
 				key := SegmentKey(ts)
 				modifiedSegments[key] = true
@@ -153,7 +165,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 	for _, digest := range p.pendingDigests {
 		ts, parseErr := time.Parse(time.RFC3339, digest.PublishedAt)
 		if parseErr != nil {
-			ts = time.Now().UTC()
+			ts = p.publicationTime()
 		}
 		key := SegmentKey(ts)
 		modifiedSegments[key] = true
@@ -293,7 +305,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 	}
 
 	// 4. For each modified segment, fetch existing, merge, encrypt, upload.
-	runTime := time.Now().UTC()
+	runTime := p.publicationTime()
 	now := runTime.Format(time.RFC3339)
 	mergedByID := make(map[string]BundleBrief, len(p.pending))
 	type mergedSegment struct {
@@ -429,6 +441,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 			brief = merged
 		}
 		if err := p.publishBriefMarkdown(brief); err != nil {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required public Markdown %s: %w", brief.ID, err)
+			}
 			p.logger.Error("public markdown emission failed", "brief", brief.ID, "err", err)
 			mdFail++
 			continue

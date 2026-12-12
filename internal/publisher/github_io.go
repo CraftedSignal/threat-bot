@@ -52,6 +52,14 @@ func (p *Publisher) fetchBundle() (*BundleContent, string, error) {
 // only after the last attempt. Other 4xx responses (e.g. 409 stale SHA, 422
 // validation failure) are returned immediately.
 func (p *Publisher) putFile(path string, manifest *BundleManifest, sha, message string) (string, error) {
+	if p.backend == "gcs" {
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			return "", err
+		}
+		_, err = p.stageStorageFile(path, raw)
+		return ComputeChecksum(raw), err
+	}
 	if p.settings.ObjectBucket != "" {
 		raw, err := json.Marshal(manifest)
 		if err != nil {
@@ -220,6 +228,9 @@ func (p *Publisher) listDir(dir string) ([]string, error) {
 // base commit, or nil when the directory does not exist. GitHub lists at most
 // 1,000 entries.
 func (p *Publisher) readDir(dir string) ([]repoDirEntry, error) {
+	if p.backend == "gcs" {
+		return p.storageReadDir(dir)
+	}
 	p.recordPublicationRead(dir)
 	url := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiURL, p.repoSlug, dir)
 	req, err := http.NewRequest("GET", url, nil)
@@ -256,6 +267,9 @@ func (p *Publisher) readDir(dir string) ([]repoDirEntry, error) {
 // subdirectory's Git tree because the Contents API stops listing at 1,000
 // entries.
 func (p *Publisher) listGitTreeFiles(parent, name string) ([]string, error) {
+	if p.backend == "gcs" {
+		return p.listDir(parent + "/" + name)
+	}
 	entries, err := p.readDir(parent)
 	if err != nil {
 		return nil, err
@@ -595,6 +609,9 @@ func (p *Publisher) fetchJSONFile(path string) ([]byte, string, error) {
 }
 
 func (p *Publisher) fetchGitJSONFile(path string) ([]byte, string, error) {
+	if p.backend == "gcs" {
+		return p.storageRead(path)
+	}
 	if staged, ok := p.stagedGitFile(path); ok {
 		if staged.deleted {
 			return nil, "", nil
@@ -800,6 +817,14 @@ func readFeedFile(r io.Reader, size, maxBytes int64) ([]byte, error) {
 
 // putJSONFile marshals v to JSON and uploads it as a plain (unencrypted) file.
 func (p *Publisher) putJSONFile(path string, v interface{}, sha, message string) error {
+	if p.backend == "gcs" {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = p.stageStorageFile(path, data)
+		return err
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshalling JSON: %w", err)
@@ -822,6 +847,9 @@ func (p *Publisher) putJSONFile(path string, v interface{}, sha, message string)
 // network errors, respects context cancellation, and observes the rate-limit
 // floor between attempts.
 func (p *Publisher) putContentsWithRetry(ctx context.Context, path string, payload []byte, description string) error {
+	if p.backend == "gcs" {
+		return fmt.Errorf("gcs cannot write Git contents")
+	}
 	url := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiURL, p.repoSlug, path)
 
 	var lastErr error

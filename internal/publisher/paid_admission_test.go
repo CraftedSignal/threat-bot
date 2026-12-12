@@ -350,6 +350,8 @@ func TestGCSMatchingReceiptCompletionAndDrainReleaseHold(t *testing.T) {
 	savedAdmissionHold(t, db, strings.Repeat("a", 64), now)
 	gate := paidadmission.New()
 	WithPaidAdmission(gate)(p)
+	WithPaidAdmissionMigrationSink(strings.Repeat("a", 64))(p)
+	paidLiveAck(t, p, s, true)
 	p.admissionNow = func() time.Time { return now }
 	if err := p.InitializePaidAdmission(); err != nil {
 		t.Fatal(err)
@@ -388,6 +390,9 @@ func TestGCSUnknownOrOldReceiptCannotReleaseHold(t *testing.T) {
 		savedAdmissionHold(t, db, strings.Repeat("a", 64), now)
 		gate := paidadmission.New()
 		WithPaidAdmission(gate)(p)
+		WithPaidAdmissionMigrationSink(strings.Repeat("a", 64))(p)
+		paidLiveAck(t, p, original, true)
+		goodSite := p.settings.SiteURL
 		p.admissionNow = func() time.Time { return now }
 		if err := p.InitializePaidAdmission(); err != nil {
 			t.Fatal(err)
@@ -407,7 +412,7 @@ func TestGCSUnknownOrOldReceiptCannotReleaseHold(t *testing.T) {
 			t.Fatal("wrong authority accepted")
 		}
 		assertAdmissionHeld(t, db, gate)
-		p.settings.SiteURL = "https://example.org"
+		p.settings.SiteURL = goodSite
 		p.feedStore = original
 		hold, _, _ = db.LoadPaidAdmission()
 		now = hold.RetryAt
@@ -431,6 +436,7 @@ func TestGCSUnknownOrOldReceiptCannotReleaseHold(t *testing.T) {
 		savedAdmissionHold(t, db, strings.Repeat("a", 64), now)
 		gate := paidadmission.New()
 		WithPaidAdmission(gate)(p)
+		WithPaidAdmissionMigrationSink(strings.Repeat("a", 64))(p)
 		p.admissionNow = func() time.Time { return now }
 		if err := p.InitializePaidAdmission(); err != nil {
 			t.Fatal(err)
@@ -462,6 +468,7 @@ func TestGCSWrongReceiptCannotReleaseHold(t *testing.T) {
 			savedAdmissionHold(t, db, strings.Repeat("a", 64), now)
 			gate := paidadmission.New()
 			WithPaidAdmission(gate)(p)
+			WithPaidAdmissionMigrationSink(strings.Repeat("a", 64))(p)
 			p.admissionNow = func() time.Time { return now }
 			if err = p.InitializePaidAdmission(); err != nil {
 				t.Fatal(err)

@@ -1,0 +1,143 @@
+package feedstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// A public catalog reader must have no path to private recipe bytes.
+func TestWebControlDurablePrivateChunks(t *testing.T) {
+	m := &memoryGCS{}
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	newStore := func() *Store {
+		s, e := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+	s := newStore()
+	ctx := context.Background()
+	raw := append(bytes.Repeat([]byte("a"), MaxShard), []byte("tail")...)
+	ref, e := s.WriteWebControl(ctx, raw)
+	if e != nil {
+		t.Fatal(e)
+	}
+	gotRef, got, e := newStore().ReadWebControl(ctx, ref.SHA256)
+	if e != nil || gotRef != ref || !bytes.Equal(got, raw) {
+		t.Fatalf("restart read: %v", e)
+	}
+	m.mu.Lock()
+	for name := range m.objects {
+		if strings.HasPrefix(name, "public-catalog/") {
+			t.Errorf("private recipe in public namespace %s", name)
+		}
+	}
+	m.mu.Unlock()
+	_, e = s.Lookup(ctx, Web, ref, "private-control/web-publication/recipes/sha256/"+ref.SHA256+".json")
+	if e == nil {
+		t.Fatal("control record exposed as catalog")
+	}
+	m.mu.Lock()
+	for name, obj := range m.objects {
+		if strings.Contains(name, "/chunks/") {
+			obj.b = []byte("corrupt")
+			m.objects[name] = obj
+			break
+		}
+	}
+	m.mu.Unlock()
+	if _, _, e = s.ReadWebControl(ctx, ref.SHA256); e == nil {
+		t.Fatal("corrupt chunk accepted")
+	}
+}
+
+func TestWebControlRejectsMalformedManifest(t *testing.T) {
+	m := &memoryGCS{}
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	ref, e := s.WriteWebControl(ctx, []byte("recipe"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	name := "private-control/web-publication/recipes/sha256/" + ref.SHA256 + ".json"
+	m.mu.Lock()
+	original := m.objects[name]
+	m.mu.Unlock()
+	var manifest map[string]any
+	if e = json.Unmarshal(original.b, &manifest); e != nil {
+		t.Fatal(e)
+	}
+	bad := []string{`{"schema":"x","schema":"x"}`, string(original.b) + "{}", strings.Replace(string(original.b), `"size":6`, `"size":7`, 1)}
+	for _, raw := range bad {
+		m.mu.Lock()
+		obj := original
+		obj.b = []byte(raw)
+		m.objects[name] = obj
+		m.mu.Unlock()
+		if _, _, e = s.ReadWebControl(ctx, ref.SHA256); e == nil {
+			t.Fatal("malformed manifest accepted")
+		}
+	}
+	if _, e = s.WriteWebControl(ctx, nil); e == nil {
+		t.Fatal("empty recipe accepted")
+	}
+	if _, _, e = s.ReadWebControl(ctx, strings.Repeat("a", 63)); e == nil {
+		t.Fatal("bad digest accepted")
+	}
+}
+
+func TestWebControlRejectsChunkManifestBounds(t *testing.T) {
+	m := &memoryGCS{}
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	raw := append(bytes.Repeat([]byte("a"), MaxShard), []byte("last")...)
+	ref, e := s.WriteWebControl(ctx, raw)
+	if e != nil {
+		t.Fatal(e)
+	}
+	name := "private-control/web-publication/recipes/sha256/" + ref.SHA256 + ".json"
+	m.mu.Lock()
+	original := m.objects[name]
+	m.mu.Unlock()
+	var good webControlManifest
+	if e = json.Unmarshal(original.b, &good); e != nil {
+		t.Fatal(e)
+	}
+	cases := map[string]func(*webControlManifest){
+		"duplicate": func(m *webControlManifest) { m.Chunks[1] = m.Chunks[0] },
+		"order":     func(m *webControlManifest) { m.Chunks[0], m.Chunks[1] = m.Chunks[1], m.Chunks[0] },
+		"truncated": func(m *webControlManifest) { m.Chunks = m.Chunks[:1] },
+		"oversize":  func(m *webControlManifest) { m.Recipe.Size = MaxWebControl + 1 },
+		"count": func(m *webControlManifest) {
+			for len(m.Chunks) <= 64 {
+				m.Chunks = append(m.Chunks, m.Chunks[0])
+			}
+		},
+	}
+	for n, edit := range cases {
+		t.Run(n, func(t *testing.T) {
+			candidate := good
+			candidate.Chunks = append([]Ref(nil), good.Chunks...)
+			edit(&candidate)
+			b, _ := json.Marshal(candidate)
+			m.mu.Lock()
+			obj := original
+			obj.b = b
+			m.objects[name] = obj
+			m.mu.Unlock()
+			if _, _, err := s.ReadWebControl(ctx, ref.SHA256); err == nil {
+				t.Fatal("bad chunk manifest accepted")
+			}
+		})
+	}
+}

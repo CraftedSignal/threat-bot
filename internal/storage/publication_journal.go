@@ -85,7 +85,7 @@ func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected
 			return nil, errReservedAdmissionControl
 		}
 	}
-	if id == "" || namespace != "feed" || fingerprint == "" {
+	if id == "" || (namespace != "feed" && namespace != "web") || namespace == "web" && len(expected) != 0 || fingerprint == "" {
 		return nil, fmt.Errorf("invalid publication attempt identity")
 	}
 	tx, err := d.db.Begin()
@@ -121,11 +121,25 @@ func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected
 	}
 	return a, tx.Commit()
 }
+
+// BeginWebPublicationAttempt freezes a web identity without feed outbox rows.
+func (d *DB) BeginWebPublicationAttempt(id, fingerprint string) (*PublicationAttempt, error) {
+	return d.BeginPublicationAttempt("web", id, fingerprint, nil)
+}
+
+// LoadPublicationAttempt includes terminal records and always scopes by namespace.
+func (d *DB) LoadPublicationAttempt(namespace, id string) (*PublicationAttempt, error) {
+	return d.loadPublicationAttempt(`WHERE namespace=? AND id=?`, namespace, id)
+}
+
 func (d *DB) UnresolvedPublicationAttempt(namespace string) (*PublicationAttempt, error) {
+	return d.loadPublicationAttempt(`WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace)
+}
+func (d *DB) loadPublicationAttempt(where string, args ...any) (*PublicationAttempt, error) {
 	a := &PublicationAttempt{}
 	var raw []byte
 	var rendered string
-	err := d.db.QueryRow(`SELECT id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest,receipt FROM publication_attempts WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace).Scan(&a.ID, &a.Namespace, &a.Fingerprint, &rendered, &a.State, &raw, &a.Plan, &a.Digest, &a.Receipt)
+	err := d.db.QueryRow(`SELECT id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest,receipt FROM publication_attempts `+where, args...).Scan(&a.ID, &a.Namespace, &a.Fingerprint, &rendered, &a.State, &raw, &a.Plan, &a.Digest, &a.Receipt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

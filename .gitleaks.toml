@@ -1,0 +1,17 @@
+title = "CraftedSignal secret scanning"
+
+[extend]
+useDefault = true
+
+# This exact reCAPTCHA Enterprise site key is a public browser identifier.
+# It is rendered in the subscribe form and enterprise.js URL. Changed values
+# require review; other values, paths and secret rules remain fully scanned.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Exact accepted public reCAPTCHA site identifier"
+condition = "AND"
+regexTarget = "line"
+paths = ['''(^|/)site/hugo\.toml$''']
+regexes = ['''^[ \t\r\n]*recaptchaSiteKey[ \t]*=[ \t]*"6Lf3Zs4sAAAAAG4CBo_segKlJ6oI6iRMHyjyXujw"[ \t\r\n]*$''']

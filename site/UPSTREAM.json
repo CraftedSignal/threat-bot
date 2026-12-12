@@ -1,0 +1,472 @@
+{
+  "schema": "craftedsignal-public-site-upstream-v1",
+  "repository": "https://github.com/CraftedSignal/threat-feed-live",
+  "revision": "e78ae8f01ffe08b8182d2add37be5fb6607a4680",
+  "license": "AGPL-3.0-only",
+  "included": [
+    {
+      "path": "site/.gitignore",
+      "sha256": "7326c03d43eba697fe8a55879d3d6d0bc9782751c2c9678d1cdbb270176f6fe8",
+      "size": 283
+    },
+    {
+      "path": "site/Makefile",
+      "sha256": "a680b2fdb5717b980379b6378dc4472163defe6333c6df434423aadac8d6c28f",
+      "size": 2339
+    },
+    {
+      "path": "site/assets/css/main.css",
+      "sha256": "7770b18b8c6043feb483329d408ad04a8117a8cfe6cf60f38d94569ba3fdec11",
+      "size": 24597
+    },
+    {
+      "path": "site/assets/js/app.js",
+      "sha256": "46cbb6e410aa9ea31d65c797c445eb5d79de8a3a81dd75e6873804c4e9b4a827",
+      "size": 32538
+    },
+    {
+      "path": "site/assets/js/brief-card-rendering.test.js",
+      "sha256": "417404973f92b31171d7a77229cba2cee1c1e0633c4e03a77f81b474ae23c68d",
+      "size": 1104
+    },
+    {
+      "path": "site/assets/js/brief-filters.js",
+      "sha256": "77f044da4de0d28987d02e8c0ff3548d1507c8cfc3d134a3c51aab7e8028f4db",
+      "size": 5914
+    },
+    {
+      "path": "site/assets/js/brief-filters.test.js",
+      "sha256": "7f60558885299d9133fc1a724773cd26978ca1df0d8ea7f6b339bbd730770752",
+      "size": 6565
+    },
+    {
+      "path": "site/assets/js/brief-groups.js",
+      "sha256": "251c6e02dc78f3c2eb30309e6028f507c7a84cb08a5519e997a84f2a7ba19f1b",
+      "size": 923
+    },
+    {
+      "path": "site/assets/js/brief-groups.test.js",
+      "sha256": "641945376d7c666982a10e78205b70bb9014224d88787574eacfb3fc97229dde",
+      "size": 1294
+    },
+    {
+      "path": "site/assets/js/build-info.js",
+      "sha256": "ad402d66150e24bda4d34beb8cf2f967549ad19d4efa7d5aacb71afbd56ff677",
+      "size": 793
+    },
+    {
+      "path": "site/assets/js/build-info.test.js",
+      "sha256": "f04b2b8fb3577680fc6e791526efc283b1aa9765cb7672552f6fa74c03f0893d",
+      "size": 1125
+    },
+    {
+      "path": "site/assets/js/subscribe.js",
+      "sha256": "73adf2e5f4b570b3936e80f05551e34b2955eb5985b94a66aa51641cbb2dd27f",
+      "size": 5060
+    },
+    {
+      "path": "site/assets/js/theme.js",
+      "sha256": "a236720febd1edf8a390cb7aefd60dacea7824bf9bdfd4b21f42740ff98668fa",
+      "size": 815
+    },
+    {
+      "path": "site/assets/js/vendor-filter.js",
+      "sha256": "9ceb647004b9e3990725625098b011bc98f085d62145dea69afb13f3b90056b3",
+      "size": 1113
+    },
+    {
+      "path": "site/assets/js/vendor-filter.test.js",
+      "sha256": "74d1094894891987cdd09d436ad1e773e7eb291c93b867a2865a0776465b7544",
+      "size": 1058
+    },
+    {
+      "path": "site/data/actor_aliases.yaml",
+      "sha256": "32d76f0e9a97adee243be562273160ca96d0114b5b07fc6b967100181bc7b211",
+      "size": 2183
+    },
+    {
+      "path": "site/hugo.toml",
+      "sha256": "7d13836e8d07d63dbe725075a7b84c692440dcdfc9e4e63ac7286334441cf19d",
+      "size": 3486
+    },
+    {
+      "path": "site/layouts/_default/baseof.html",
+      "sha256": "66198fd35e05b88bfb10dfcb617691602f9239568e48844187920846d9b0abc3",
+      "size": 751
+    },
+    {
+      "path": "site/layouts/_default/list.html",
+      "sha256": "663803c871cabfb2f56b320fe955ec52bac34ab44f0192359264083bc9ee568b",
+      "size": 9027
+    },
+    {
+      "path": "site/layouts/_default/list.jsonfeed.json",
+      "sha256": "30f4fa918c0193f49cfd49080a9ff7221ada93391f2e67e92f39d65fa49b48c7",
+      "size": 2580
+    },
+    {
+      "path": "site/layouts/_default/rss.xml",
+      "sha256": "156f6fd2c8e0c6655e8a1d7446f0fc767cd358f97fe8c4f8cdb0ace33b1afae8",
+      "size": 2834
+    },
+    {
+      "path": "site/layouts/_default/single.html",
+      "sha256": "723230a4f544ee91020478d22aed699f544603b4e4d7f1bf6afef9118a493d56",
+      "size": 381
+    },
+    {
+      "path": "site/layouts/_default/subscribe.html",
+      "sha256": "fc36f2e3cdf82e790dd5bf47ce0aafb1881789c9faf48b835ec5a9f9b9dd827d",
+      "size": 1170
+    },
+    {
+      "path": "site/layouts/_default/taxonomy.json",
+      "sha256": "53c9535b010e726397193d4a1a6af09a59c6aab6a5e42c87babfe6401fbd46ee",
+      "size": 423
+    },
+    {
+      "path": "site/layouts/_default/term.html",
+      "sha256": "db03881d6c80ec0ee5000c4a3d8d59c41247a45a6de2cb868009ddf7e1a44c1d",
+      "size": 3431
+    },
+    {
+      "path": "site/layouts/advisory/single.html",
+      "sha256": "50b163346d9685ed0334fa59bf2e49efff2025b74813e29f917e17eac74859ee",
+      "size": 18139
+    },
+    {
+      "path": "site/layouts/briefs/list.briefindex.json",
+      "sha256": "0ddb447359b141ba66d43b3b7806ecd9a21df2fe65c78583a4667a298483903a",
+      "size": 3174
+    },
+    {
+      "path": "site/layouts/briefs/list.html",
+      "sha256": "b1574b47b0319baa448132eb6250abaaa5dccd1973b79f37cd9248bdce5473ce",
+      "size": 9583
+    },
+    {
+      "path": "site/layouts/briefs/single.html",
+      "sha256": "c8c07fc2888a3cd9ce14bee0f9fbf24b78216e22b2da76352086ae80da65c31c",
+      "size": 16394
+    },
+    {
+      "path": "site/layouts/coverage/single.html",
+      "sha256": "54898da93bd69581b0028dce7494e9b96c130db069d68a8653eb78c5adc870f7",
+      "size": 16287
+    },
+    {
+      "path": "site/layouts/index.buildinfohtml.html",
+      "sha256": "04bf13d139a6e2e35cf62a3e5fb13f07d97ee6f319f21cfdad7d8eae112d3d7b",
+      "size": 550
+    },
+    {
+      "path": "site/layouts/index.buildinfojson.json",
+      "sha256": "ce8e900d204de70046ee2e0a2deb880951f17e7f84f86774cd4fa302eeb3da46",
+      "size": 226
+    },
+    {
+      "path": "site/layouts/index.html",
+      "sha256": "71ec65e2d40b5c2e8801ffebc238b91e772c47f676b0863055913f3f46568927",
+      "size": 3285
+    },
+    {
+      "path": "site/layouts/page/subscribe.html",
+      "sha256": "7df90d5ca1fe15953b3b56ec38ebc599c361eeeb0664e9b215831ee89cf88f3e",
+      "size": 827
+    },
+    {
+      "path": "site/layouts/partials/brief-card.html",
+      "sha256": "0cff52a47d59d38a6c4f642c2e49edadc54d3f8b99252314c3dc5417a09ee79a",
+      "size": 10247
+    },
+    {
+      "path": "site/layouts/partials/brief-cpes.html",
+      "sha256": "2255b38d77b17cc17336d8f64bfbee26afdfd81ece42688ad880ad996c15b959",
+      "size": 1560
+    },
+    {
+      "path": "site/layouts/partials/brief-cve-search-index.html",
+      "sha256": "c99dff160a51c68a3f1e461c88d36fcf6727f89ef3101a5d3c09cd4e711d75ca",
+      "size": 2652
+    },
+    {
+      "path": "site/layouts/partials/brief-product-group.html",
+      "sha256": "3f058fb6709f0ae8397abc7cb31c2083372fbd58b6ac2b3a26bdb1803fca557a",
+      "size": 393
+    },
+    {
+      "path": "site/layouts/partials/brief-product-identity.html",
+      "sha256": "e66682adc6458f19cf832391fe331e04b3ea5fdbd206d653a7531baa7cf4119a",
+      "size": 1670
+    },
+    {
+      "path": "site/layouts/partials/brief-response-plan.html",
+      "sha256": "1b145ab5768c59310e689f8f53225db04c3cfb1ad4bccd17c919ab368057e421",
+      "size": 3595
+    },
+    {
+      "path": "site/layouts/partials/brief-sidebar-toggle.html",
+      "sha256": "97c8205b24317a944bfbba6472c7f180ffd524d1edd51ef775e0b8a478c67393",
+      "size": 555
+    },
+    {
+      "path": "site/layouts/partials/brief-triage.html",
+      "sha256": "f2affeee38392df4e1d3307136cd84412b6e114453eb0ced04a8b62297b186e2",
+      "size": 6102
+    },
+    {
+      "path": "site/layouts/partials/briefs-pagination.html",
+      "sha256": "914be8a2d6887cbe6efdd07e6e1aca2968beffc7cd0d5cf1eeb0f81d28bf0c8c",
+      "size": 1032
+    },
+    {
+      "path": "site/layouts/partials/chart-strip.html",
+      "sha256": "326de63f075abd62b321d59c8441da55b765e053a49b10ac751704d5877ffb1a",
+      "size": 7884
+    },
+    {
+      "path": "site/layouts/partials/footer.html",
+      "sha256": "93303ba9bcfa3344490f12fd1bc6955f03e34d7ede3be813611a4fc30afd013c",
+      "size": 3263
+    },
+    {
+      "path": "site/layouts/partials/head.html",
+      "sha256": "d90fe18ca3e0683fe410cff8c82545898522c93ab53483c8fe4ff393585985c0",
+      "size": 4855
+    },
+    {
+      "path": "site/layouts/partials/header.html",
+      "sha256": "3ed9789a95ae238025951e2f22cc6e27828b5e8799baae0322b9e0e519c1db1f",
+      "size": 4523
+    },
+    {
+      "path": "site/layouts/partials/relative-time.html",
+      "sha256": "ba8c1f52a93c29f745b95f9650daff7071fe7a660f93fa060ab450e10b52f865",
+      "size": 401
+    },
+    {
+      "path": "site/layouts/partials/search.html",
+      "sha256": "5501df196df6ea0b21b2455d474b5789222b883a62a0750aa7ce19f62ea26559",
+      "size": 142
+    },
+    {
+      "path": "site/layouts/partials/subscribe-form.html",
+      "sha256": "0af48eb32a83b6320f95d3bd9f525633e38de60aa1ff4e1578d13af44ed6cd8f",
+      "size": 6144
+    },
+    {
+      "path": "site/layouts/partials/taxonomy-term-link.html",
+      "sha256": "56e7b355b40744e14a3e3ef8884274e585d0514af13715900ea13c75e3abadd9",
+      "size": 385
+    },
+    {
+      "path": "site/layouts/robots.txt",
+      "sha256": "fdd7d95936af79a1a00357d80f63e9d3bfaf5dc4f647c0e5d1bbfe60a7e68ea9",
+      "size": 186
+    },
+    {
+      "path": "site/layouts/rumour/single.html",
+      "sha256": "2455ef08972f113c55acc716fb42bc2359e42102abc99faa31de0fe968682d52",
+      "size": 16662
+    },
+    {
+      "path": "site/layouts/sitemap.xml",
+      "sha256": "15f61f6a4d493d0d1f240c22e3301b35556a53960c1611bb7d046d47f1bc53f3",
+      "size": 1057
+    },
+    {
+      "path": "site/layouts/threat/single.html",
+      "sha256": "e2d53f7cb907b0a8a1041a105075a86f8ae9f83b52ffa924dadb10e81a72d97d",
+      "size": 18143
+    },
+    {
+      "path": "site/package-lock.json",
+      "sha256": "003578cb176ce6919ff6f3b533c200a9a87aa92076f561cb41fa72d62d4b4839",
+      "size": 48417
+    },
+    {
+      "path": "site/package.json",
+      "sha256": "f4b6f58716b1fe6fe6cf9543e5294960f02eb20843eb23d8221e9ff7a46615b3",
+      "size": 1351
+    },
+    {
+      "path": "site/postcss.config.cjs",
+      "sha256": "323d21314f4ee8f2a44c196b2a0cfc87b98144ac5eae429c1749dd5a4da9da1f",
+      "size": 72
+    },
+    {
+      "path": "site/scripts/assert-detail-contract.mjs",
+      "sha256": "b56515de2d41558b91819e131518af0fbbfedf41f6f8439bce5c5d5cb3c35e0a",
+      "size": 1573
+    },
+    {
+      "path": "site/scripts/assert-public-contract.mjs",
+      "sha256": "0c3cec317fd0f274b283abd80baec0f68f833f91d4faecc837bf81f3f3bf9d05",
+      "size": 5477
+    },
+    {
+      "path": "site/scripts/shard_sitemap.py",
+      "sha256": "25f757cab7b46f83d262c453a01d8e48e1b5bafa2206d4fdb532de3b78e4279c",
+      "size": 6208
+    },
+    {
+      "path": "site/scripts/stage-current-stix-releases.mjs",
+      "sha256": "60c750e5f47e4cd3e77c1faaa16a2e823d4f6dc8d8a86ce35e78fa0eaaf80672",
+      "size": 2363
+    },
+    {
+      "path": "site/scripts/test_shard_sitemap.py",
+      "sha256": "ddbc6b37d143a425ba616ce781c1a13994352ce1efeb4d97a10a1f5c85c3fa54",
+      "size": 2777
+    },
+    {
+      "path": "site/static/CNAME",
+      "sha256": "a4e754d05dbf171585878aaabb3ac7f8ed09f22edd68127737a242fe93a5f575",
+      "size": 22
+    },
+    {
+      "path": "site/static/apple-touch-icon.png",
+      "sha256": "d824a057518c8ddf50ddee11dc72d9558ead48ba38440b8566298739ab5e0156",
+      "size": 4582
+    },
+    {
+      "path": "site/static/briefs/2026-10-emudhra-cert-compromise/index.html",
+      "sha256": "3debdab9d9c8650bbc1f8445167e41200447273f634c637ecd85bb276834246a",
+      "size": 618
+    },
+    {
+      "path": "site/static/favicon-16x16.png",
+      "sha256": "f98aff0528d26da94122d3989fc922a840d3363a502c272e3362453f1fca8d86",
+      "size": 503
+    },
+    {
+      "path": "site/static/favicon-32x32.png",
+      "sha256": "8b4a240e2614c10e1f5db19ed45a8d452d089054739415f1933226c66d27699d",
+      "size": 910
+    },
+    {
+      "path": "site/static/favicon.ico",
+      "sha256": "4316491626851cc253791028ae15721a6837ea2ff106f796d07e64ac5dfcc513",
+      "size": 932
+    },
+    {
+      "path": "site/static/favicon.svg",
+      "sha256": "c895d3770cb08eaa6590bbb226f1b224e5214a5c2f790ca2df01e6afd98eea25",
+      "size": 288
+    },
+    {
+      "path": "site/static/fonts/inter-latin-400-normal.woff2",
+      "sha256": "8909904ab6c872eb994093482a88a28eca2cd95912d7b6fecd72103b0dc07edc",
+      "size": 23664
+    },
+    {
+      "path": "site/static/fonts/inter-latin-500-normal.woff2",
+      "sha256": "f3779f1efccc4bdcdf9c0a02ab95bf6bd092ed09c48c08cedc725889edd1d19f",
+      "size": 24272
+    },
+    {
+      "path": "site/static/fonts/inter-latin-600-normal.woff2",
+      "sha256": "f9a06e79cd3a2a20951c0f0e28f66dd0e6d3fda73911d640a2125c8fcb78f21a",
+      "size": 24452
+    },
+    {
+      "path": "site/static/fonts/inter-latin-700-normal.woff2",
+      "sha256": "6f56409fd3d64bb85f7d070bce20749db2d66b6d63cec586cc22d1c761be2491",
+      "size": 24356
+    },
+    {
+      "path": "site/static/fonts/space-grotesk-latin-400-normal.woff2",
+      "sha256": "65fd17fcbd2e2f522940b5f67ead3d23329e02891aa5495e74d11a499c0b0673",
+      "size": 13388
+    },
+    {
+      "path": "site/static/fonts/space-grotesk-latin-500-normal.woff2",
+      "sha256": "1b1a8131d9edf975d9decee81e2f2bf504812f7a4f498e5500f28a613e22e64c",
+      "size": 13312
+    },
+    {
+      "path": "site/static/fonts/space-grotesk-latin-600-normal.woff2",
+      "sha256": "685bbbf69fa616df1ef81847c85fc76be097ddfb3468ff2257be54511ab3130f",
+      "size": 13284
+    },
+    {
+      "path": "site/static/fonts/space-grotesk-latin-700-normal.woff2",
+      "sha256": "35f8aec56cfd5cbfdb03cc68733a54a0b05bb3617ffcd5fd332badc0b045ca55",
+      "size": 12840
+    },
+    {
+      "path": "site/tailwind.config.js",
+      "sha256": "f3a17458b8188d1fd676dde119fdac4e26c1eed746ea3953c712c46a10a3501f",
+      "size": 1436
+    },
+    {
+      "path": "site/testdata/content/briefs/advisory-fixture.md",
+      "sha256": "ad3d2c1cbd73f5878e7c8594941e1d0f42f1e5bac33f5c41cbc8df676880187c",
+      "size": 1440
+    },
+    {
+      "path": "site/testdata/content/briefs/coverage-fixture.md",
+      "sha256": "a5cf4f64794b5b17ddb543d295c722fc1d4617475c7d8cd2509ed5d62d711cb4",
+      "size": 1440
+    },
+    {
+      "path": "site/testdata/content/briefs/generic-fixture.md",
+      "sha256": "1d21240ce62e57ff70148538db5909423914065b5a36ae0d4a3b65eab0057db2",
+      "size": 1403
+    },
+    {
+      "path": "site/testdata/content/briefs/rumour-fixture.md",
+      "sha256": "716d156ecc0bbdd3f530941c0a7ac6a61c9f31a74e2da8471b44e0046285f0be",
+      "size": 1428
+    },
+    {
+      "path": "site/testdata/content/briefs/threat-fixture.md",
+      "sha256": "699588bccee00d663acf9ae695568df87d2cab02d2390ab090a9b5fbbbbe36e0",
+      "size": 1428
+    },
+    {
+      "path": "site/tests/brief-product-groups.test.mjs",
+      "sha256": "88e91fb0de269a597258295d5073fb10dc91d4ab107a60cf9a6bd97c2e49c0b3",
+      "size": 5025
+    },
+    {
+      "path": "site/tests/build-info.test.mjs",
+      "sha256": "5daa6692921ee7d7400ffd9f2b1f4f58efbaa92f7b590397d993adfa98ab627c",
+      "size": 2568
+    },
+    {
+      "path": "site/tests/compiled-css.test.mjs",
+      "sha256": "60998496c76ee48e4eb865ef44a39f82ef2f21ce302b1806e134c6a2dd009fa3",
+      "size": 1046
+    },
+    {
+      "path": "site/tests/feed-retention.test.mjs",
+      "sha256": "92475de24391c50c16eecd31aef3a7c11f776adb25c039b841aaea7307e29ad3",
+      "size": 1971
+    },
+    {
+      "path": "site/tests/stage-current-stix-releases.test.mjs",
+      "sha256": "dcd7f685657101d23ced02d5c666898df0252c582b6d9d325ee21d1b4bc48b4b",
+      "size": 1990
+    }
+  ],
+  "excluded": [
+    "site/content/**",
+    "site/public/**",
+    "site/resources/**",
+    "site/node_modules/**",
+    "site/static/stix.json",
+    "site/static/stix/**",
+    "site/tools/**"
+  ],
+  "derivative_changes": {
+    "site/Makefile": {
+      "sha256": "01d34d27339497b66839f45db696b1430b1b51b8826378f92ee9063406813abd",
+      "reason": "Use npm ci exclusively and local Pagefind; no network install fallback during rendering."
+    },
+    "site/.gitignore": {
+      "sha256": "d76cea65d7efad6efa0dd51b6e19fa0d78426a838f88abcd3fe4391bc13f2644",
+      "reason": "Exclude local Python test caches from the adopted source bundle."
+    }
+  }
+}

@@ -538,25 +538,31 @@ func (p *Publisher) migrateBundleRelease() error {
 	return nil
 }
 
-// RepairManifest scans output/briefs/*.json files in the repo, fetches each
-// one to compute the correct checksum and brief_count, then writes a corrected
-// manifest. Safe to run at any time; no segment files are modified.
+// RepairManifest verifies every selected segment and repairs its checksum and
+// brief count without modifying segment files or dropping selected history.
+// Only a missing manifest bootstraps its selection from the briefs directory.
 func (p *Publisher) RepairManifest() error {
 	if p.backend == "gcs" && p.storageTx == nil {
 		return p.withAtomicPublication("chore: repair segment manifest", p.RepairManifest)
 	}
-	entries, err := p.listDir("output/briefs")
+	existingManifest, manifestSHA, err := p.fetchManifest()
 	if err != nil {
-		return fmt.Errorf("listing briefs dir: %w", err)
+		return err
 	}
-
-	existingManifest, manifestSHA, manifestErr := p.fetchManifest()
-	if manifestErr != nil {
-		return manifestErr
-	}
-	selected := map[string]bool{}
-	for _, entry := range existingManifest.Segments {
-		selected[entry.Path] = true
+	selected := make(map[string]SegmentEntry, len(existingManifest.Segments))
+	var entries []string
+	if manifestSHA != "" {
+		// The original selection is authoritative. A missing directory entry
+		// must never turn required historical data into an omitted selection.
+		for _, entry := range existingManifest.Segments {
+			selected[entry.Path] = entry
+			entries = append(entries, strings.TrimPrefix(entry.Path, "briefs/"))
+		}
+	} else {
+		entries, err = p.listDir("output/briefs")
+		if err != nil {
+			return fmt.Errorf("listing briefs dir: %w", err)
+		}
 	}
 	now := bundleTimestamp()
 	manifest := existingManifest
@@ -564,20 +570,17 @@ func (p *Publisher) RepairManifest() error {
 	manifest.Version = "v" + now
 
 	for _, name := range entries {
-		if !strings.HasSuffix(name, ".json") {
+		if manifestSHA == "" && !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		_, parseErr := feedsegment.Parse("briefs/" + name)
 		if parseErr != nil {
 			return parseErr
 		}
-		if manifestSHA != "" && !selected["briefs/"+name] {
-			continue
-		}
 		segPath := "output/briefs/" + name
 		raw, _, fetchErr := p.fetchJSONFile(segPath)
 		if fetchErr != nil || raw == nil {
-			if p.backend == "gcs" {
+			if p.backend == "gcs" || manifestSHA != "" {
 				return fmt.Errorf("required segment %s unavailable: %v", segPath, fetchErr)
 			}
 			p.logger.Warn("skipping unreadable segment", "file", name, "err", fetchErr)
@@ -586,7 +589,7 @@ func (p *Publisher) RepairManifest() error {
 
 		var enc BundleManifest
 		if jsonErr := json.Unmarshal(raw, &enc); jsonErr != nil {
-			if p.backend == "gcs" {
+			if p.backend == "gcs" || manifestSHA != "" {
 				return fmt.Errorf("required segment %s invalid: %w", segPath, jsonErr)
 			}
 			p.logger.Warn("skipping non-manifest segment", "file", name)
@@ -601,18 +604,20 @@ func (p *Publisher) RepairManifest() error {
 		if decErr == nil {
 			briefCount = len(seg.Briefs)
 		} else {
-			if p.backend == "gcs" {
+			if p.backend == "gcs" || manifestSHA != "" {
 				return fmt.Errorf("required segment %s decryption: %w", segPath, decErr)
 			}
 			p.logger.Warn("could not decrypt segment for brief count", "file", name)
 		}
 
-		manifest.Segments = append(manifest.Segments, SegmentEntry{
-			Path:         "briefs/" + key + ".json",
-			Checksum:     checksum,
-			BriefCount:   briefCount,
-			LastModified: now,
-		})
+		// Retain every original extension value, including exact JSON numbers.
+		entry := selected["briefs/"+name]
+		entry.Path = "briefs/" + key + ".json"
+		entry.Checksum = checksum
+		entry.BriefCount = briefCount
+		entry.LastModified = now
+		manifest.Segments = append(manifest.Segments, entry)
+
 		p.logger.Info("segment scanned", "key", key, "briefs", briefCount, "checksum", checksum[:12])
 	}
 

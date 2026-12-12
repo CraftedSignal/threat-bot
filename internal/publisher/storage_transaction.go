@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +21,7 @@ import (
 	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 // WithBackend explicitly selects git (the default) or the source-only gcs
@@ -42,6 +42,7 @@ type storagePublication struct {
 	generation int64
 	staged     map[string]feedstore.Change
 	spoolDir   string
+	spool      *publicationSpool
 	attempt    *storage.PublicationAttempt
 }
 
@@ -91,6 +92,9 @@ func (p *Publisher) RecoverPublication() error {
 		return err
 	}
 	defer unlock()
+	if err := p.cleanupInactiveSpools(); err != nil {
+		return err
+	}
 	a, err := p.journal.UnresolvedPublicationAttempt("feed")
 	if err != nil || a == nil {
 		return err
@@ -153,6 +157,9 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 		return err
 	}
 	defer unlock()
+	if err := p.cleanupInactiveSpools(); err != nil {
+		return err
+	}
 	unresolved, err := p.journal.UnresolvedPublicationAttempt("feed")
 	if err != nil {
 		return err
@@ -177,20 +184,12 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	if err != nil {
 		return err
 	}
-	journalPath, err := p.journal.PublicationJournalPath()
+	spool, err := p.newPublicationSpool(a.ID)
 	if err != nil {
 		return err
 	}
-	spoolDir := filepath.Join(filepath.Dir(journalPath), ".publication-spool-"+a.ID)
-	if err := os.Mkdir(spoolDir, 0700); err != nil {
-		return err
-	}
-	defer func() {
-		if err := os.RemoveAll(spoolDir); err != nil {
-			p.logger.Warn("removing owned publication spool", "error", err)
-		}
-	}() // only this invocation owns this directory
-	tx := &storagePublication{staged: map[string]feedstore.Change{}, spoolDir: spoolDir, attempt: a}
+	defer p.closePublicationSpool(spool)
+	tx := &storagePublication{staged: map[string]feedstore.Change{}, spoolDir: spool.path, spool: spool, attempt: a}
 	// The attempt identity and frozen input predate even head reads and uploads.
 	h, g, err := p.feedStore.ReadHead(context.Background(), feedstore.Feed)
 	if err != nil && !errors.Is(err, feedstore.ErrNotFound) {
@@ -688,8 +687,7 @@ func (tx *storagePublication) writeSpool(ref feedstore.Ref, data []byte) error {
 	if int64(len(data)) != ref.Size || ComputeChecksum(data) != ref.SHA256 {
 		return fmt.Errorf("spool reference mismatch")
 	}
-	filename := filepath.Join(tx.spoolDir, ref.SHA256)
-	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := openSpoolAt(tx.spool.dir, ref.SHA256, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
 		_, err = tx.readSpool(ref)
 		return err
@@ -704,7 +702,7 @@ func (tx *storagePublication) readSpool(ref feedstore.Ref) ([]byte, error) {
 	if len(ref.SHA256) != 64 || strings.ContainsAny(ref.SHA256, "/\\") || ref.Size <= 0 || ref.Size > feedstore.MaxArtifact {
 		return nil, fmt.Errorf("invalid spool reference")
 	}
-	f, err := os.Open(filepath.Join(tx.spoolDir, ref.SHA256))
+	f, err := openSpoolAt(tx.spool.dir, ref.SHA256, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("opening spool: %w", err)
 	}

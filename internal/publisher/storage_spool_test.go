@@ -27,11 +27,7 @@ func TestStorageSpoolPrivateDeduplicatedVerified(t *testing.T) {
 				return err
 			}
 		}
-		dirs, _ := filepath.Glob(filepath.Join(root, ".publication-spool-*"))
-		if len(dirs) != 1 {
-			t.Fatalf("expected one private disk spool, got %d", len(dirs))
-		}
-		spoolDir := dirs[0]
+		spoolDir := p.storageTx.spoolDir
 		files, err := filepath.Glob(filepath.Join(spoolDir, "*"))
 		if err != nil {
 			t.Fatal(err)
@@ -84,11 +80,7 @@ func TestStorageSpoolRejectsOversizeRead(t *testing.T) {
 		if _, err := p.stageStorageFile("site/static/stix.json", []byte(`{}`)); err != nil {
 			return err
 		}
-		dirs, _ := filepath.Glob(filepath.Join(root, ".publication-spool-*"))
-		if len(dirs) != 1 {
-			t.Fatalf("expected private disk spool, got %d", len(dirs))
-		}
-		files, _ := filepath.Glob(filepath.Join(dirs[0], "*"))
+		files, _ := filepath.Glob(filepath.Join(p.storageTx.spoolDir, "*"))
 		f, err := os.OpenFile(files[0], os.O_WRONLY, 0600)
 		if err != nil {
 			return err

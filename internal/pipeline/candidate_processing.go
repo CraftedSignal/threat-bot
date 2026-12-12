@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
@@ -13,6 +14,9 @@ import (
 )
 
 func (p *Pipeline) processCandidate(ctx context.Context, key string, state processingCandidate) (resultErr error) {
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	if state.GroundingAcceptedDigest != "" {
 		// Rehydrate authoritative facts before comparing a persisted accepted
 		// check. A restart/cache miss or source outage is not changed evidence.
@@ -161,6 +165,13 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 	}
 
+	if p.paidAdmissionClosed() {
+		state.BriefYAML = briefYAML
+		if err := p.saveCandidate(key, state, time.Time{}); err != nil {
+			return err
+		}
+		return paidadmission.ErrDeferred
+	}
 	// Inject the originating scraper name so the publisher's classifier
 	// can distinguish rule-feed sources (Sigma HQ / Splunk ESCU /
 	// Elastic) from vulnerability writeups that the assembler attached
@@ -244,6 +255,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 		return err
 	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	var attempts int
 	if staleRecheck && len(state.Issues) == 0 {
 		var reserved bool
@@ -302,6 +316,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
 		}
 	}
+	if errors.Is(groundingErr, paidadmission.ErrDeferred) {
+		return groundingErr
+	}
 	if groundingErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {
 			return ctxErr
@@ -322,6 +339,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
 		if err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return err
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
@@ -370,8 +390,14 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
+		if err := p.checkPaidAdmission(); err != nil {
+			return err
+		}
 		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return err
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}

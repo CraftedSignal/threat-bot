@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -48,6 +49,8 @@ type BriefRetirementPublisher interface {
 }
 
 type Pipeline struct {
+	admission              *paidadmission.Gate
+	beforePaidWork         func(context.Context) error
 	db                     *storage.DB
 	dedup                  *Deduplicator
 	quality                *QualityGate
@@ -87,6 +90,8 @@ type Pipeline struct {
 }
 
 type Config struct {
+	PaidAdmission    *paidadmission.Gate
+	BeforePaidWork   func(context.Context) error
 	DB               *storage.DB
 	LLMClient        llm.Client // main model for brief assembly
 	RepairLLMClient  llm.Client // optional dedicated grounding repair model
@@ -289,6 +294,7 @@ func New(cfg Config) *Pipeline {
 	var correlator *Correlator
 	if cfg.EnableCorrelation && cfg.DB != nil {
 		correlator = NewCorrelator(cfg.DB, cfg.LLMClient, cfg.Logger)
+		correlator.admission = cfg.PaidAdmission
 		if cfg.AutoPublish && cfg.Publisher != nil {
 			correlator.publishUpdates = true
 			if validator, ok := cfg.Publisher.(interface{ ValidatePublication(string) error }); ok {
@@ -298,6 +304,8 @@ func New(cfg Config) *Pipeline {
 	}
 
 	return &Pipeline{
+		admission:              cfg.PaidAdmission,
+		beforePaidWork:         cfg.BeforePaidWork,
 		db:                     cfg.DB,
 		dedup:                  NewDeduplicator(cfg.DB, cfg.Logger),
 		quality:                NewQualityGateWithFallback(qualityClient, qualityFallback, cfg.QualityThreshold, cfg.Logger),
@@ -338,49 +346,76 @@ func New(cfg Config) *Pipeline {
 const flushBatchSize = 25
 
 func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
+	var err error
+	items, err = p.retainAdmissionItems(items)
+	if err != nil {
+		return err
+	}
 	intents, _ := p.db.ListPublicationIntents()
 	recoveryErr := p.recoverPublicationIntents()
 	if recoveryErr != nil {
-		p.logger.Error("publication recovery deferred", "error", recoveryErr)
+		p.logPublicationFailure("publication recovery deferred", recoveryErr)
 	}
-	// Publisher enqueue can already have acknowledged the DB intent while
-	// its own durable outbox still awaits a successful flush.
-	if (p.hasPrefetcher() || len(intents) > 0) && p.autoPublish && p.publisher != nil {
+	if p.paidAdmissionClosed() {
+		if retry, ok := p.publisher.(interface{ RetryPaidAdmission(context.Context) error }); ok {
+			if err := retry.RetryPaidAdmission(ctx); err != nil {
+				p.logPublicationFailure("publication retry deferred", err)
+			}
+		}
+	} else if (p.hasPrefetcher() || len(intents) > 0) && p.autoPublish && p.publisher != nil {
 		if err := p.publisher.Flush(); err != nil {
-			p.logger.Error("recovered bundle flush failed", "error", err)
+			p.logPublicationFailure("recovered bundle flush failed", err)
+		}
+	}
+	if p.paidAdmissionClosed() {
+		return errors.Join(recoveryErr, p.deferPaidWork(ctx, items))
+	}
+	if p.beforePaidWork != nil {
+		if err := p.beforePaidWork(ctx); err != nil {
+			if p.paidAdmissionClosed() {
+				return errors.Join(err, p.deferPaidWork(ctx, items))
+			}
+			return err
 		}
 	}
 	published := 0
 	for start := 0; start < len(items); start += prefetchChunkSize {
 		chunk := append([]scraper.RawItem(nil), items[start:min(start+prefetchChunkSize, len(items))]...)
 		if err := p.processBatchChunk(ctx, chunk, &published); err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return errors.Join(err, p.deferPaidWork(ctx, items[start:]))
+			}
 			return p.finishShutdown(err)
 		}
 		p.releasePrefetch()
 	}
-
-	// Run correlation across recent briefs and re-publish updated ones.
+	if p.paidAdmissionClosed() {
+		return p.deferPaidWork(ctx, items)
+	}
 	if p.correlator != nil {
 		updatedYAMLs, err := p.correlator.Run(ctx)
 		if err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return p.deferPaidWork(ctx, items)
+			}
 			p.logger.Error("correlation failed", "error", err)
 		} else if len(updatedYAMLs) > 0 {
 			p.logger.Info("correlation complete", "briefs_updated", len(updatedYAMLs))
 			if p.autoPublish && p.publisher != nil {
 				if pubErr := p.recoverPublicationIntents(); pubErr != nil {
-					p.logger.Error("failed to queue durable correlated publications", "error", pubErr)
+					p.logPublicationFailure("failed to queue durable correlated publications", pubErr)
 				}
 			}
 		}
 	}
-
-	// Flush any remaining briefs.
 	if p.autoPublish && p.publisher != nil {
 		if err := p.publisher.Flush(); err != nil {
-			p.logger.Error("bundle flush failed", "error", err)
+			p.logPublicationFailure("bundle flush failed", err)
 		}
 	}
-
+	if p.paidAdmissionClosed() {
+		return p.deferPaidWork(ctx, items)
+	}
 	return recoveryErr
 }
 
@@ -388,6 +423,9 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 // processes, deduplicates, assembles and publishes. Joining precedes every
 // return, including shutdown, so answers cannot be released under the worker.
 func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) error {
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	chunkCtx := context.WithValue(ctx, sourceRefreshMemoKey{}, sourceRefreshMemo{})
 	var ready []scraper.RawItem
 	if p.hasPrefetcher() {
@@ -427,10 +465,16 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 			clear(chunkCtx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo))
 		}
 		for _, item := range work {
+			if err := p.checkPaidAdmission(); err != nil {
+				return err
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := p.processItem(chunkCtx, item); err != nil {
+				if errors.Is(err, paidadmission.ErrDeferred) {
+					return err
+				}
 				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 					return ctxErr
 				}
@@ -440,21 +484,27 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 				*published++
 				if *published%flushBatchSize == 0 {
 					if err := p.publisher.Flush(); err != nil {
-						p.logger.Error("bundle flush failed", "error", err)
+						p.logPublicationFailure("bundle flush failed", err)
 					}
 				}
 			}
 		}
 		if phase == 0 && len(ready) > 0 && len(chunk) > 0 && p.autoPublish && p.publisher != nil {
 			if err := p.publisher.Flush(); err != nil {
-				p.logger.Error("ready bundle flush failed", "error", err)
+				p.logPublicationFailure("ready bundle flush failed", err)
 			}
 		}
+	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
 
 func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		return
+	}
 	// An operator abandoned the paid batch work this item waited for. The
 	// tombstone stays, so its request can never be answered: deferring the
 	// item again would revisit it every few minutes without end. Record the
@@ -504,6 +554,10 @@ func (p *Pipeline) dropAbandonedBatchItem(item scraper.RawItem) error {
 // service context was canceled. Cancellation itself is not an operational
 // failure; a flush failure still is.
 func (p *Pipeline) finishShutdown(err error) error {
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		p.releasePrefetch()
+		return err
+	}
 	p.releasePrefetch()
 	if p.autoPublish && p.publisher != nil {
 		if flushErr := p.publisher.Flush(); flushErr != nil {

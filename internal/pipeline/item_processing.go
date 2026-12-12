@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -18,6 +19,9 @@ import (
 )
 
 func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resultErr error) {
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	item.Revision = item.ContentRevision()
 	// Evidence of the source input as delivered, before any refresh.
 	inputEvidence := item.EvidenceRevision()
@@ -60,7 +64,7 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 		}
 	}()
 	defer func() {
-		if !workStarted {
+		if !workStarted || errors.Is(resultErr, paidadmission.ErrDeferred) {
 			return
 		}
 		outcome := "retained"
@@ -252,6 +256,9 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 
 	workStarted = true
 	// A new policy or evidence revision starts a new bounded repair budget.
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	if err := p.db.ClearGroundingAttempts(item.SourceID); err != nil {
 		return err
 	}
@@ -332,9 +339,15 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 
 	// Quality gate with source confidence weighting.
 	confidence := p.getSourceConfidence(item.Source)
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
+	}
 	rawScore, pass, err := p.quality.Evaluate(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "quality"}), item)
 	if err != nil {
 		return fmt.Errorf("quality gate: %w", err)
+	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return err
 	}
 	// Apply confidence multiplier: adjustedScore = rawScore * (0.5 + confidence * 0.5)
 	// confidence=1.0 → full score, 0.5 → 75%, 0.0 → 50%
@@ -363,6 +376,12 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 	} else if item.SigmaRule == nil {
 		var extractErr error
 		extraction, extractErr = p.extractor.Extract(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "extraction"}), item)
+		if errors.Is(extractErr, paidadmission.ErrDeferred) {
+			return extractErr
+		}
+		if err := p.checkPaidAdmission(); err != nil {
+			return err
+		}
 		if extractErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(extractErr, ctxErr) {
 				return ctxErr
@@ -426,6 +445,12 @@ func (p *Pipeline) routePreExtraction(ctx context.Context, key string, state pro
 		var extractErr error
 		if state.Extraction == nil {
 			extraction, extractErr = p.extractor.Extract(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "extraction"}), item)
+		}
+		if errors.Is(extractErr, paidadmission.ErrDeferred) {
+			return routing, true, extractErr
+		}
+		if err := p.checkPaidAdmission(); err != nil {
+			return routing, true, err
 		}
 		if extractErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(extractErr, ctxErr) {
@@ -612,5 +637,11 @@ func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state pr
 	state.Item, state.Extraction = item, extraction
 	state.BriefYAML, state.RebuildDraftID = briefYAML, rebuildDraftID
 	state.Stage, state.ClaimAssessment = "", nil
+	if p.paidAdmissionClosed() {
+		if err := p.saveCandidate(key, state, time.Time{}); err != nil {
+			return err
+		}
+		return paidadmission.ErrDeferred
+	}
 	return p.processCandidate(ctx, key, state)
 }

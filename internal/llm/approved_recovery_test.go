@@ -228,18 +228,19 @@ func TestApprovedRecoveryFailureNeverReopensPaidWork(t *testing.T) {
 					return
 				}
 				posts++
-				if failure == "rejected" {
+				switch failure {
+				case "rejected":
 					http.Error(w, "bad request", 400)
-				} else if failure == "redirected" {
+				case "redirected":
 					w.Header().Set("Location", "/redirected-create")
 					w.WriteHeader(http.StatusTemporaryRedirect)
-				} else if failure == "malformed" {
+				case "malformed":
 					fmt.Fprint(w, `{"name":"projects/p/locations/eu/batchPredictionJobs/new"}{}`)
-				} else if failure == "oversized" {
+				case "oversized":
 					fmt.Fprint(w, `{"name":"projects/p/locations/eu/batchPredictionJobs/new"}`+strings.Repeat(" ", maxBatchResponse))
-				} else if failure == "foreign_resource" {
+				case "foreign_resource":
 					fmt.Fprint(w, `{"name":"projects/foreign/locations/eu/batchPredictionJobs/new"}`)
-				} else {
+				default:
 					http.Error(w, "accepted maybe, response lost", http.StatusServiceUnavailable)
 				}
 			}))

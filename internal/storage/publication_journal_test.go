@@ -217,3 +217,27 @@ func TestRestoreWebAttemptPreservesOriginalFrozenTime(t *testing.T) {
 		t.Fatal("restored clock changed")
 	}
 }
+
+func TestRestoreRepairsOnlyOriginalEmptyWebPreparingIdentity(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	a, err := d.BeginWebPublicationAttempt("original", "policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := []byte(`{"sha256":"sealed","size":99}`)
+	if _, err = d.RestoreWebPublicationAttempt(a.ID, a.Fingerprint, a.RenderTime.Add(time.Second), plan, "digest"); err == nil {
+		t.Fatal("another frozen clock repaired preparing attempt")
+	}
+	got, err := d.LoadPublicationAttempt("web", a.ID)
+	if err != nil || got.State != "preparing" || len(got.Plan) != 0 {
+		t.Fatalf("failed restore changed attempt %+v %v", got, err)
+	}
+	got, err = d.RestoreWebPublicationAttempt(a.ID, a.Fingerprint, a.RenderTime, plan, "digest")
+	if err != nil || got.State != "sealed" || string(got.Plan) != string(plan) {
+		t.Fatalf("exact original seal repair %+v %v", got, err)
+	}
+}

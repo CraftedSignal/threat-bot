@@ -285,6 +285,12 @@ func (d *DB) RestoreWebPublicationAttempt(id, fingerprint string, rendered time.
 	if err != nil {
 		return nil, err
 	}
+	// A verified remote seal may have preceded a lost local Seal response.
+	// Repair only the original empty preparing identity; never mutate a plan.
+	_, err = tx.Exec(`UPDATE publication_attempts SET state='sealed',plan=?,digest=? WHERE id=? AND namespace='web' AND state='preparing' AND fingerprint=? AND render_time=? AND plan IS NULL AND digest='' AND CAST(frozen_rows AS TEXT)='null'`, plan, digest, id, fingerprint, rendered.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

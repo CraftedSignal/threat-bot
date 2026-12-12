@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -172,5 +174,42 @@ func TestWebOperationBindingWriteOnceAndRestart(t *testing.T) {
 	}
 	if _, e = s.ReadWebOperation(ctx, "absent"); e != ErrNotFound {
 		t.Fatalf("absent: %v", e)
+	}
+}
+
+type loseWebBindingResponse struct {
+	base http.RoundTripper
+	lost bool
+}
+
+func (l *loseWebBindingResponse) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, e := l.base.RoundTrip(r)
+	if e == nil && !l.lost && r.Method == "POST" && strings.Contains(r.URL.Query().Get("name"), "private-control/web-publication/operations/") {
+		l.lost = true
+		_ = response.Body.Close()
+		return nil, fmt.Errorf("lost private operation response")
+	}
+	return response, e
+}
+func TestWebOperationSealVerifiesLostWriteResponse(t *testing.T) {
+	m := &memoryGCS{}
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	transport := &loseWebBindingResponse{base: http.DefaultTransport}
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, &http.Client{Transport: transport})
+	ctx := context.Background()
+	ref, e := s.WriteWebControl(ctx, []byte("exact sealed recipe"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SealWebOperation(ctx, "lost", ref, strings.Repeat("d", 64)); e != nil {
+		t.Fatalf("verified exact binding should recover ambiguous write: %v", e)
+	}
+	if !transport.lost {
+		t.Fatal("fixture did not lose response")
+	}
+	binding, e := s.ReadWebOperation(ctx, "lost")
+	if e != nil || binding.Recipe != ref {
+		t.Fatal("lost response changed binding")
 	}
 }

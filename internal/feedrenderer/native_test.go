@@ -202,3 +202,98 @@ func TestNativeDiscoveryPlansAndVerifiesCompleteSite(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeLegacySharpAndLiteralPercentRoutesKeepPhysicalFiles(t *testing.T) {
+	hugo := nativeHugo(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"hugo.toml", "layouts/index.rendererdiscovery.jsonl", "layouts/_default/taxonomy.json", "layouts/index.buildinfojson.json", "layouts/index.buildinfohtml.html"} {
+		b, err := os.ReadFile(filepath.Join("../../site", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeNative(t, root, name, b)
+	}
+	front := map[string]any{"title": "A", "date": "2026-01-01", "products": []string{"C# Driver", "C Driver"}, "cpes": []string{"cpe:2.3:a:v:p+more:*:*:*:*:*:*:*:*"}}
+	b, _ := json.Marshal(front)
+	writeNative(t, root, "content/briefs/a.md", []byte("---\n"+string(b)+"\n---\nBODY\n"))
+	front = map[string]any{"title": "B", "date": "2026-01-02", "cpes": []string{"cpe:2.3:a:v:p%2Bmore:*:*:*:*:*:*:*:*"}}
+	b, _ = json.Marshal(front)
+	writeNative(t, root, "content/briefs/b.md", []byte("---\n"+string(b)+"\n---\nBODY B\n"))
+	for _, name := range []string{"index.html", "_default/list.html", "_default/single.html"} {
+		writeNative(t, root, "layouts/"+name, []byte(`{{ .Path }} {{ .RelPermalink }}`))
+	}
+	writeNative(t, root, "layouts/_default/list.jsonfeed.json", []byte(`{"term":{{ .Data.Term | default "" | jsonify }},"url":{{ .RelPermalink | jsonify }}}`))
+	read := func(dir string) []DiscoveryPage {
+		t.Helper()
+		f, err := os.Open(filepath.Join(root, dir, "renderer-discovery.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		pages, err := ReadDiscovery(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pages
+	}
+	runNative(t, hugo, root, "--renderSegments", "render-discovery", "--destination", filepath.Join(root, "before"))
+	before := read("before")
+	plusPath := "/cpes/cpe:2.3:a:v:p+more:*:*:*:*:*:*:*:*"
+	percentPath := "/cpes/cpe:2.3:a:v:p%2bmore:*:*:*:*:*:*:*:*"
+	var plus, percent DiscoveryPage
+	for _, p := range before {
+		switch p.Path {
+		case plusPath:
+			plus = p
+		case percentPath:
+			percent = p
+		}
+	}
+	if plus.Count != 1 || percent.Count != 1 || plus.MembersSHA256 == percent.MembersSHA256 {
+		t.Fatalf("distinct native inputs must retain distinct membership: plus=%+v percent=%+v", plus, percent)
+	}
+	prior := RouteState{LegacyMappings: []RouteMapping{
+		{Path: "/products/c#-driver", URL: "/products/c%23-driver/"},
+		{Path: percentPath, URL: "/cpes/cpe2.3avp%252bmore/"},
+		{Path: plusPath, URL: "/cpes/cpe2.3avp+more/"},
+	}}
+	plan, err := PlanRoutesWithState(before, nil, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err = plan.Config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNative(t, root, "routes.json", b)
+	runNative(t, hugo, root, "--config", "hugo.toml,routes.json", "--destination", filepath.Join(root, "public"))
+	after := read("public")
+	if err := plan.Verify(after); err != nil {
+		for _, p := range after {
+			if p.Kind == "term" {
+				t.Logf("actual %s: %+v", p.Path, p.Outputs)
+			}
+		}
+		t.Fatal(err)
+	}
+	materialized, err := materializeLegacyOutputs(context.Background(), filepath.Join(root, "public"), plan.Relocations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(materialized) != 6 {
+		t.Fatalf("expected three sharp and three literal-percent physical relocations: %+v", materialized)
+	}
+	if err := verifyNativeFiles(filepath.Join(root, "public"), after); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{"products/c#-driver", "products/c-driver", "cpes/cpe2.3avp+more", "cpes/cpe2.3avp%2bmore"} {
+		for _, name := range []string{"index.html", "feed.xml", "feed.json"} {
+			if _, err := os.Stat(filepath.Join(root, "public", base, name)); err != nil {
+				t.Fatalf("legacy native physical file missing: %s/%s: %v", base, name, err)
+			}
+		}
+	}
+}

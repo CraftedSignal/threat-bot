@@ -26,10 +26,20 @@ type permalinkRule struct {
 }
 
 type RoutePlan struct {
-	Mappings []RouteMapping `json:"mappings"`
-	State    RouteState     `json:"state"`
-	rules    []permalinkRule
-	expected []DiscoveryPage
+	Mappings    []RouteMapping `json:"mappings"`
+	State       RouteState     `json:"state"`
+	rules       []permalinkRule
+	expected    []DiscoveryPage
+	Relocations []PhysicalRelocation `json:"physical_relocations,omitempty"`
+}
+
+type PhysicalRelocation struct {
+	Page   string `json:"page"`
+	Format string `json:"format"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	SHA256 string `json:"sha256,omitempty"`
+	Size   int64  `json:"size,omitempty"`
 }
 
 // PlanRoutes bootstraps deterministic native term routing without prior state.
@@ -47,11 +57,17 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 		return plan, err
 	}
 	plan.State = state
+	legacyIDs := map[string]bool{}
+	for _, m := range state.LegacyMappings {
+		legacyIDs[m.Path] = true
+	}
 	owners := map[string]string{}
 	directories := map[string]bool{}
 	add := func(name, owner string) error {
 		if old, ok := owners[name]; ok {
-			return fmt.Errorf("output collision %q (%s,%s)", name, old, owner)
+			if old != "\x00legacy:"+owner {
+				return fmt.Errorf("output collision %q (%s,%s)", name, old, owner)
+			}
 		}
 		if directories[name] {
 			return fmt.Errorf("output file replaces a directory %q", name)
@@ -66,6 +82,20 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 			directories[parent] = true
 		}
 		return nil
+	}
+	// Legacy reservations include absent owners: neither a new static file nor
+	// a newly colliding native term may take over an old bookmark.
+	for _, m := range plan.State.LegacyMappings {
+		base, err := legacyBase(m)
+		if err != nil {
+			return plan, err
+		}
+		dir := strings.TrimSuffix(base, "index.html")
+		for _, file := range []string{"index.html", "feed.xml", "feed.json"} {
+			if err := add(dir+file, "\x00legacy:"+m.Path); err != nil {
+				return plan, err
+			}
+		}
 	}
 	for _, p := range staticPaths {
 		if !feedrelease.ValidPath(p) || reserved(p) {
@@ -94,12 +124,30 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 				}
 				p.Outputs[i].URL = base + strings.TrimPrefix(o.URL, htmlBase)
 				formats[o.Name] = true
+				if legacyIDs[p.Path] {
+					if len(p.Outputs) != 3 || (o.Name != "html" && o.Name != "rss" && o.Name != "jsonfeed") {
+						return plan, fmt.Errorf("unsupported legacy native formats")
+					}
+					to, err := outputPath(p.Outputs[i].URL, false)
+					if err != nil {
+						return plan, err
+					}
+					u, _ := url.ParseRequestURI(base)
+					fromBase := legacyPhysicalBase(u.Path)
+					from := strings.TrimPrefix(fromBase, "/") + strings.TrimPrefix(to, strings.TrimPrefix(u.Path, "/"))
+					if from != to {
+						plan.Relocations = append(plan.Relocations, PhysicalRelocation{Page: p.Path, Format: o.Name, From: from, To: to})
+					}
+				}
 			}
 			if !formats["html"] || !formats["rss"] || !formats["jsonfeed"] {
 				return plan, fmt.Errorf("incomplete term output formats")
 			}
 			plan.Mappings = append(plan.Mappings, RouteMapping{Path: p.Path, URL: base})
 			rule := permalinkRule{Pattern: base}
+			if legacyIDs[p.Path] {
+				rule.Pattern = legacyPattern(base)
+			}
 			rule.Target.Kind = "term"
 			rule.Target.Path = quoteGlob(p.Path)
 			plan.rules = append(plan.rules, rule)
@@ -121,9 +169,33 @@ func PlanRoutesWithState(pages []DiscoveryPage, staticPaths []string, previous R
 	if len(pages) == 0 {
 		return plan, fmt.Errorf("empty discovery")
 	}
+	for _, move := range plan.Relocations {
+		if !feedrelease.ValidPath(move.From) || reserved(move.From) {
+			return plan, fmt.Errorf("unsafe legacy physical source")
+		}
+		if err := add(move.From, "\x00physical:"+move.Page); err != nil {
+			return plan, fmt.Errorf("legacy physical source collision: %w", err)
+		}
+	}
 	sort.Slice(plan.Mappings, func(i, j int) bool { return plan.Mappings[i].Path < plan.Mappings[j].Path })
 	sort.Slice(plan.rules, func(i, j int) bool { return plan.rules[i].Target.Path < plan.rules[j].Target.Path })
+	sort.Slice(plan.Relocations, func(i, j int) bool { return plan.Relocations[i].From < plan.Relocations[j].From })
 	return plan, nil
+}
+
+// Hugo query-unescapes permalink patterns and then sanitizes their physical
+// path. Keep a literal plus and preserve the encoded hash marker through that
+// step; publication materializes only the approved opaque legacy output path.
+func legacyPattern(base string) string {
+	u, _ := url.ParseRequestURI(base)
+	physical := legacyPhysicalBase(u.Path)
+	return strings.ReplaceAll(url.QueryEscape(physical), "%2F", "/")
+}
+
+func legacyPhysicalBase(decoded string) string {
+	physical := strings.ReplaceAll(decoded, "%", "%25")
+	physical = strings.ReplaceAll(physical, "#", "%23")
+	return strings.ReplaceAll(physical, "?", "%3F")
 }
 
 func (p RoutePlan) Config() ([]byte, error) {

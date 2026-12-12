@@ -214,3 +214,52 @@ func TestExistingAPIDocumentRoutesRemainAvailable(t *testing.T) {
 		t.Fatal("unknown API output accepted")
 	}
 }
+
+func TestLegacyNativeRoutesPrecedeCollisionAllocationAndKeepTombstones(t *testing.T) {
+	sharp, plain := termPage("/products/c#-driver", "/products/c-driver/"), termPage("/products/c-driver", "/products/c-driver/")
+	sharp.Plural, plain.Plural = "products", "products"
+	prior := RouteState{LegacyMappings: []RouteMapping{{Path: sharp.Path, URL: "/products/c%23-driver/"}}}
+	plan, err := PlanRoutesWithState([]DiscoveryPage{sharp, plain}, nil, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.State.Mappings) != 0 || len(plan.State.LegacyMappings) != 1 {
+		t.Fatalf("legacy route stole the plain term or became a hash mapping: %+v", plan.State)
+	}
+	duplicateOwner := plan.State
+	duplicateOwner.Owners = append(append([]RouteOwner{}, plan.State.Owners...), plan.State.Owners[0])
+	if _, err := PlanRoutesWithState([]DiscoveryPage{sharp, plain}, nil, duplicateOwner); err == nil {
+		t.Fatal("duplicate prior legacy owner accepted")
+	}
+	for _, p := range plan.expected {
+		if p.Path == plain.Path && p.Outputs[0].URL != "/products/c-driver/" {
+			t.Fatal("legacy term stole plain C bookmark")
+		}
+		if p.Path == sharp.Path && p.Outputs[0].URL != "/products/c%23-driver/" {
+			t.Fatal("legacy C# bookmark was lost")
+		}
+	}
+	intruder := termPage("/products/new", "/products/c%23-driver/")
+	intruder.Plural = "products"
+	withdrawn, err := PlanRoutesWithState([]DiscoveryPage{plain, intruder}, nil, plan.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withdrawn.State.LegacyMappings) != 1 || len(withdrawn.Mappings) != 1 || withdrawn.Mappings[0].Path != intruder.Path {
+		t.Fatalf("withdrawn legacy URL was reassigned: %+v", withdrawn)
+	}
+	if _, err := PlanRoutesWithState([]DiscoveryPage{sharp, plain}, []string{"products/c#-driver/index.html"}, prior); err == nil {
+		t.Fatal("legacy/static collision admitted")
+	}
+	physicalOwner := termPage("/products/literal-percent", "/products/c%2523-driver/")
+	physicalOwner.Plural = "products"
+	if _, err := PlanRoutesWithState([]DiscoveryPage{sharp, plain, physicalOwner}, nil, prior); err == nil {
+		t.Fatal("legacy physical source steals another planned native output")
+	}
+	for _, raw := range []string{"/tags/c%23-driver/", "/products/c#-driver/", "/products/c%2fdriver/", "/products/a/../b/", "/api/legacy/"} {
+		prior.LegacyMappings[0].URL = raw
+		if _, err := PlanRoutesWithState([]DiscoveryPage{sharp, plain}, nil, prior); err == nil {
+			t.Fatalf("unsafe/cross-taxonomy/noncanonical legacy URL accepted: %s", raw)
+		}
+	}
+}

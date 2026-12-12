@@ -127,7 +127,11 @@ func (a *BriefAssembler) repairDetection(ctx context.Context, rule map[string]an
 			}
 			return detection, attempts, append(problems, fmt.Sprintf("repair call failed: %v", err)), warnings, nil
 		}
-		next := reply.rebuild()
+		next, rebuildErr := reply.rebuild()
+		if rebuildErr != nil {
+			findings = []string{fmt.Sprintf("the previous reply was not a usable detection block: %v", rebuildErr)}
+			continue
+		}
 		if len(next) == 0 {
 			findings = []string{"the previous reply was not a usable detection block: it had no selections or condition"}
 			continue

@@ -117,6 +117,22 @@ precede long article text. Missing, truncated or unavailable evidence remains an
 explicit uncertainty; an ordinary supplemental outage preserves a verified NVD
 identity. An explicit rejected/reserved primary identity requires review.
 
+## Sigma predicate grouping
+
+Generated and repaired rules preserve the conjunction between separate field
+predicates. Values within one predicate remain alternatives. Repeating the same
+field and modifier therefore creates separate selectors joined with `and`; it
+must not merge their values into an OR list. The original condition is parsed
+before helper selectors are added, preserving negation and wildcard selection
+sets. Ambiguous threshold or aggregation conditions require explicit Boolean
+groups through the bounded rule-repair path and fail closed until corrected.
+This follows the [Sigma list/map and condition semantics](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-rules-specification.md#lists).
+
+For example, the [pinned Splunk IsInRole source](https://github.com/splunk/security_content/blob/619baa86/detections/endpoint/powershell_execution_using_isinrole_method.yml)
+requires event 4104, the role-check predicate, and one assembly-loading predicate.
+Neither the role check nor an assembly-loading operation alone is equivalent.
+Normal source grounding and publication checks still apply after conversion.
+
 ## Durable processing
 
 Stable source IDs and evidence revisions are separate. Synthetic publication

@@ -14,6 +14,12 @@ func migrateProcessingState(db *sql.DB) error {
  CREATE TABLE IF NOT EXISTS seen_evidence (source_id TEXT PRIMARY KEY, evidence_key TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS seen_revisions (source_id TEXT PRIMARY KEY, revision TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS publication_intents (draft_id TEXT PRIMARY KEY REFERENCES drafts(id), brief_yaml TEXT NOT NULL, claim_key TEXT NOT NULL DEFAULT '', complete_draft INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS batch_recovery_audit (
+ request_key TEXT PRIMARY KEY, source_id TEXT NOT NULL, original_reference TEXT NOT NULL,
+ intent TEXT NOT NULL, plan_sha256 TEXT NOT NULL, plan_json TEXT NOT NULL,
+ approval_json TEXT NOT NULL, created_at TEXT NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS batch_recovery_audit_no_update BEFORE UPDATE ON batch_recovery_audit BEGIN SELECT RAISE(ABORT, 'batch recovery audit is append-only'); END;
+ CREATE TRIGGER IF NOT EXISTS batch_recovery_audit_no_delete BEFORE DELETE ON batch_recovery_audit BEGIN SELECT RAISE(ABORT, 'batch recovery audit is append-only'); END;
  `)
 	return err
 }

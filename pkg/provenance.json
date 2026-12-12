@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/CraftedSignal/threat-feed",
   "revision": "8805c49b470aec2f2e214d3d5add49f0828dcb28",
-  "transformation": "Initial import: move the real brief-validator implementation and tests to a public package, updating the module import; omit unused feed-site-specific STIX/sitemap validation and helpers. Original import hashes retain that boundary. Later first-party readiness adaptations have separate adapted hashes and an explicit local-file origin inventory; IOC validation and MITRE tables remain unchanged.",
+  "transformation": "Initial import: move the real brief-validator implementation and tests to a public package, updating the module import; omit unused feed-site-specific STIX/sitemap validation and helpers. Original import hashes retain that boundary. Later first-party readiness adaptations have separate adapted hashes and an explicit local-file origin inventory; IOC validation remains unchanged. The MITRE Software Extensions identity correction is documented separately with adapted hashes; original upstream and imported hashes are preserved.",
   "files": [
     {
       "source": "pkg/ioc/verify.go",
@@ -19,13 +19,17 @@
       "source": "pkg/mitre/attack.go",
       "destination": "pkg/mitre/attack.go",
       "upstream_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11",
-      "imported_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11"
+      "imported_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11",
+      "adapted_sha256": "0044982775753954300d5e44fe6f18c01dcba1d7677f2dd5aa543a07f8dc6d48",
+      "adaptation": "Correct only T1176 Software Extensions, T1176.001 Browser Extensions and T1176.002 IDE Extensions against their official attack.mitre.org technique pages, verified 2026-12-12. Preserve other historical identifiers; identity does not establish source behavior."
     },
     {
       "source": "pkg/mitre/attack_test.go",
       "destination": "pkg/mitre/attack_test.go",
       "upstream_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de",
-      "imported_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de"
+      "imported_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de",
+      "adapted_sha256": "2223e814815e05d549e2b521cb0884c1b5d34da4bfa0db6bd5df51c6f20daf5f",
+      "adaptation": "Add regression coverage for the verified Software Extensions identities, rejection of unknown subtechniques and retention of historical identifiers."
     },
     {
       "source": "internal/publicfeed/check.go",

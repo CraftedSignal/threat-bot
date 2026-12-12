@@ -1,7 +1,7 @@
 // Package mitre provides lookup tables and validation for MITRE ATT&CK
 // Enterprise technique and tactic identifiers. The data is sourced from
-// ATT&CK Enterprise v16 and contains only active (non-deprecated,
-// non-revoked) entries.
+// ATT&CK Enterprise v16, with the verified Software Extensions identities
+// corrected below. Existing identifiers are retained for compatibility.
 package mitre
 
 // Tactics maps the 14 Enterprise ATT&CK tactic IDs to their canonical names.
@@ -22,9 +22,9 @@ var Tactics = map[string]string{
 	"TA0040": "Impact",
 }
 
-// Techniques maps all active Enterprise ATT&CK technique and subtechnique
-// IDs to their canonical names. Deprecated and revoked techniques are excluded.
-// Sourced from MITRE ATT&CK Enterprise v16 STIX data.
+// Techniques maps Enterprise ATT&CK technique and subtechnique IDs to their
+// canonical names. The v16 catalog is retained with the documented Software
+// Extensions identity correction below.
 var Techniques = map[string]string{
 	// T1001 - Data Obfuscation
 	"T1001":     "Data Obfuscation",
@@ -403,8 +403,13 @@ var Techniques = map[string]string{
 	// T1140 - Deobfuscate/Decode Files or Information
 	"T1140": "Deobfuscate/Decode Files or Information",
 
-	// T1176 - Browser Extensions
-	"T1176": "Browser Extensions",
+	// Official Software Extensions identities, verified 2026-12-12:
+	// https://attack.mitre.org/techniques/T1176/
+	// https://attack.mitre.org/techniques/T1176/001/
+	// https://attack.mitre.org/techniques/T1176/002/
+	"T1176":     "Software Extensions",
+	"T1176.001": "Browser Extensions",
+	"T1176.002": "IDE Extensions",
 
 	// T1185 - Browser Session Hijacking
 	"T1185": "Browser Session Hijacking",

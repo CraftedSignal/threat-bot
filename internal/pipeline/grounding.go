@@ -341,6 +341,7 @@ func (g *GroundingChecker) checkWithSystem(ctx context.Context, sourceTitle, sou
 %s
 
 Assess the supplied YAML according to the system instructions, with verbatim quotes for factual blockers.`, source, briefYAML)
+	prompt += groundingAttackIdentityPrompt(briefYAML)
 	if completeness && hasMultipleCVEs(source) {
 		// This is an instruction to the checker, not additional source evidence.
 		// Keep the locally resolved evidence references restricted to source text.

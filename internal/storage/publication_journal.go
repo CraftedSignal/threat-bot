@@ -208,3 +208,33 @@ func (d *DB) ReplacePublishOutboxExact(r OutboxRow, payload string) (bool, error
 	n, err := result.RowsAffected()
 	return n == 1, err
 }
+
+// PublicationJournalPath returns the SQLite canonical file path without taking a transaction.
+// Transient publication bodies must reside on this same durable volume.
+func (d *DB) PublicationJournalPath() (string, error) {
+	rows, err := d.db.Query(`PRAGMA database_list`)
+	if err != nil {
+		return "", err
+	}
+	filename := ""
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err = rows.Scan(&seq, &name, &file); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if name == "main" {
+			filename = file
+		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return "", err
+	}
+	if filename == "" {
+		return "", fmt.Errorf("publication requires a file-backed durable journal")
+	}
+	return filename, nil
+}

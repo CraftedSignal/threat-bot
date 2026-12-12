@@ -18,6 +18,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 )
 
@@ -462,7 +463,7 @@ func (p *Publisher) migrateBundleRelease() error {
 	if err != nil {
 		return fmt.Errorf("fetching legacy bundle: %w", err)
 	}
-	if len(legacy.Briefs) == 0 {
+	if len(legacy.Briefs) == 0 && len(legacy.Digests) == 0 {
 		p.logger.Info("legacy bundle empty, nothing to migrate")
 		return nil
 	}
@@ -481,6 +482,9 @@ func (p *Publisher) migrateBundleRelease() error {
 		d := legacy.Digests[i]
 		ts, _ := time.Parse(time.RFC3339, d.PublishedAt)
 		digestsByYear[SegmentKey(ts)] = append(digestsByYear[SegmentKey(ts)], d)
+		if _, ok := byYear[SegmentKey(ts)]; !ok {
+			byYear[SegmentKey(ts)] = nil
+		}
 	}
 	// Allow the legacy bundle to be GC'd before we start pushing.
 	legacy = nil
@@ -501,23 +505,9 @@ func (p *Publisher) migrateBundleRelease() error {
 			Briefs:  briefs,
 			Digests: digestsByYear[year],
 		}
-		encrypted, encErr := EncryptSegment(segContent, bundleVersion(), now, p.publicKey)
-		if encErr != nil {
-			return fmt.Errorf("encrypting segment %s: %w", year, encErr)
+		if err := p.writeSegmentParts(manifest, year, segContent, sha, now); err != nil {
+			return fmt.Errorf("migrating segment %s: %w", year, err)
 		}
-
-		commitMsg := fmt.Sprintf("chore: migrate segment %s (%d briefs)", year, len(briefs))
-		checksum, err := p.putFile(segPath, encrypted, sha, commitMsg)
-		if err != nil {
-			return fmt.Errorf("pushing segment %s: %w", year, err)
-		}
-
-		manifest.Segments = append(manifest.Segments, SegmentEntry{
-			Path:         "briefs/" + year + ".json",
-			Checksum:     checksum,
-			BriefCount:   len(briefs),
-			LastModified: now,
-		})
 
 		p.logger.Info("segment migrated", "year", year, "briefs", len(briefs), "digests", len(digestsByYear[year]))
 
@@ -560,13 +550,28 @@ func (p *Publisher) RepairManifest() error {
 		return fmt.Errorf("listing briefs dir: %w", err)
 	}
 
-	_, manifestSHA, _ := p.fetchManifest()
+	existingManifest, manifestSHA, manifestErr := p.fetchManifest()
+	if manifestErr != nil {
+		return manifestErr
+	}
+	selected := map[string]bool{}
+	for _, entry := range existingManifest.Segments {
+		selected[entry.Path] = true
+	}
 	now := bundleTimestamp()
-	manifest := NewSegmentManifest()
+	manifest := existingManifest
+	manifest.Segments = nil
 	manifest.Version = "v" + now
 
 	for _, name := range entries {
 		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		_, parseErr := feedsegment.Parse("briefs/" + name)
+		if parseErr != nil {
+			return parseErr
+		}
+		if manifestSHA != "" && !selected["briefs/"+name] {
 			continue
 		}
 		segPath := "output/briefs/" + name
@@ -615,6 +620,9 @@ func (p *Publisher) RepairManifest() error {
 		return manifest.Segments[i].Path < manifest.Segments[j].Path
 	})
 
+	if err := validateSegmentLayout(manifest.Segments); err != nil {
+		return err
+	}
 	if err := p.putJSONFile(manifestPath, manifest, manifestSHA, "chore: repair segment manifest"); err != nil {
 		return fmt.Errorf("pushing manifest: %w", err)
 	}

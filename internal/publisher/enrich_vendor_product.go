@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -73,7 +74,10 @@ func (p *Publisher) enrichVendorProductRelease(ctx context.Context, slugs []stri
 
 	now := bundleTimestamp()
 	total := 0
-	for _, seg := range manifest.Segments {
+	if err := requireCurrentSegments(manifest.Segments); err != nil {
+		return err
+	}
+	for _, seg := range slices.Clone(manifest.Segments) {
 		segPath := "output/" + seg.Path
 		content, sha, fetchErr := p.fetchSegment(segPath)
 		if fetchErr != nil {
@@ -89,24 +93,8 @@ func (p *Publisher) enrichVendorProductRelease(ctx context.Context, slugs []stri
 			total += len(changed)
 			continue
 		}
-		encrypted, encErr := EncryptSegment(content, bundleVersion(), now, p.publicKey)
-		if encErr != nil {
-			return fmt.Errorf("encrypting segment %s: %w", segPath, encErr)
-		}
-		checksum, err := p.putFile(segPath, encrypted, sha, fmt.Sprintf("chore: enrich vendor/product (%d briefs)", len(changed)))
-		if err != nil {
-			return fmt.Errorf("pushing segment %s: %w", segPath, err)
-		}
-
-		// Keep the manifest's per-segment checksum/count/timestamp in sync
-		// with the segment blob we just rewrote.
-		for i := range manifest.Segments {
-			if manifest.Segments[i].Path == seg.Path {
-				manifest.Segments[i].Checksum = checksum
-				manifest.Segments[i].BriefCount = len(content.Briefs)
-				manifest.Segments[i].LastModified = now
-				break
-			}
+		if err := p.writeSegmentParts(manifest, physicalSegmentKey(seg.Path), content, sha, now); err != nil {
+			return fmt.Errorf("writing enrichment segment %s: %w", segPath, err)
 		}
 
 		// Refresh the staged manifest after each segment so subsequent reads in

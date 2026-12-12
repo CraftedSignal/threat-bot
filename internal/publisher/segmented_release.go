@@ -139,7 +139,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 				if parseErr != nil {
 					ts = p.publicationTime()
 				}
-				key := SegmentKey(ts)
+				key := manifest.monthWriteKey(SegmentKey(ts))
 				modifiedSegments[key] = true
 				digestsBySegment[key] = append(digestsBySegment[key], digest)
 				manifest.EnsureSegment(key)
@@ -167,7 +167,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		if parseErr != nil {
 			ts = p.publicationTime()
 		}
-		key := SegmentKey(ts)
+		key := manifest.monthWriteKey(SegmentKey(ts))
 		modifiedSegments[key] = true
 		digestsBySegment[key] = append(digestsBySegment[key], digest)
 		manifest.EnsureSegment(key)
@@ -246,7 +246,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 				if parseErr != nil {
 					return fmt.Errorf("brief %q has invalid published_at: %w", brief.ID, parseErr)
 				}
-				key = SegmentKey(published)
+				key = manifest.monthWriteKey(SegmentKey(published))
 				if owner, exists := identity.byEvent[brief.EventID]; exists && owner != brief.ID {
 					// A candidate's own identity clash must not block the flush
 					// (or every later one, once restored from the outbox).
@@ -368,7 +368,6 @@ func (p *Publisher) flushSegmentedRelease() error {
 		p.publication.message = fmt.Sprintf("chore: publish threat feed release (%d briefs)", len(p.pending))
 	}
 	for key := range modifiedSegments {
-		segPath := "output/briefs/" + key + ".json"
 		existingSeg, segSHA, merged := mergedSegments[key].existing, mergedSegments[key].sha, mergedSegments[key].briefs
 
 		segContent := &SegmentContent{
@@ -388,25 +387,8 @@ func (p *Publisher) flushSegmentedRelease() error {
 			continue
 		}
 
-		encrypted, encErr := EncryptSegment(segContent, bundleVersion(), now, p.publicKey)
-		if encErr != nil {
-			return fmt.Errorf("encrypting segment %s: %w", key, encErr)
-		}
-
-		commitMsg := fmt.Sprintf("chore: update segment %s (%d briefs)", key, len(merged))
-		checksum, err := p.putFile(segPath, encrypted, segSHA, commitMsg)
-		if err != nil {
-			return fmt.Errorf("pushing segment %s: %w", key, err)
-		}
-
-		// Update manifest segment entry with checksum and modification time.
-		for i := range manifest.Segments {
-			if manifest.Segments[i].Path == segmentPath(key) {
-				manifest.Segments[i].Checksum = checksum
-				manifest.Segments[i].BriefCount = len(merged)
-				manifest.Segments[i].LastModified = now
-				break
-			}
+		if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
+			return fmt.Errorf("writing segment %s: %w", key, err)
 		}
 
 		p.logger.Info("segment staged", "key", key, "briefs", len(merged))
@@ -418,13 +400,18 @@ func (p *Publisher) flushSegmentedRelease() error {
 		return fmt.Errorf("pushing changelog: %w", err)
 	}
 	if len(changelog.Entries) > 0 {
-		manifest.ChangelogRef = &ChangelogEntry{
+		var changelogExtensions map[string]json.RawMessage
+		if manifest.ChangelogRef != nil {
+			changelogExtensions = manifest.ChangelogRef.extra
+		}
+		manifest.ChangelogRef = &ChangelogEntry{extra: changelogExtensions,
 			Path:  changelogPath,
 			Since: changelog.Entries[0].Timestamp,
 		}
 	}
 
 	// 6. Upload manifest (plain JSON, not encrypted).
+	manifest.Version = "v" + now
 	if err := p.putJSONFile(manifestPath, manifest, manifestSHA, "chore: update segment manifest"); err != nil {
 		return fmt.Errorf("pushing manifest: %w", err)
 	}
@@ -564,7 +551,7 @@ func (p *Publisher) loadCanonicalIdentity(manifest *SegmentManifest, modified ma
 		if err != nil {
 			return fmt.Errorf("brief %q in segment %s has invalid published_at: %w", brief.ID, key, err)
 		}
-		if SegmentKey(published) != key {
+		if SegmentKey(published) != logicalSegmentMonth(key) {
 			return fmt.Errorf("brief %q published in %s is stored in segment %s", brief.ID, SegmentKey(published), key)
 		}
 		if previous, exists := identity.byID[brief.ID]; exists {

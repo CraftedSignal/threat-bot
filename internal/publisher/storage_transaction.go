@@ -7,14 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/craftedsignal/threat-bot/pkg/feedrelease"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 	"github.com/google/uuid"
 )
@@ -36,7 +41,7 @@ type storagePublication struct {
 	base       *feedstore.Head
 	generation int64
 	staged     map[string]feedstore.Change
-	bytes      map[string][]byte
+	spoolDir   string
 	attempt    *storage.PublicationAttempt
 }
 
@@ -172,7 +177,20 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	if err != nil {
 		return err
 	}
-	tx := &storagePublication{staged: map[string]feedstore.Change{}, bytes: map[string][]byte{}, attempt: a}
+	journalPath, err := p.journal.PublicationJournalPath()
+	if err != nil {
+		return err
+	}
+	spoolDir := filepath.Join(filepath.Dir(journalPath), ".publication-spool-"+a.ID)
+	if err := os.Mkdir(spoolDir, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.RemoveAll(spoolDir); err != nil {
+			p.logger.Warn("removing owned publication spool", "error", err)
+		}
+	}() // only this invocation owns this directory
+	tx := &storagePublication{staged: map[string]feedstore.Change{}, spoolDir: spoolDir, attempt: a}
 	// The attempt identity and frozen input predate even head reads and uploads.
 	h, g, err := p.feedStore.ReadHead(context.Background(), feedstore.Feed)
 	if err != nil && !errors.Is(err, feedstore.ErrNotFound) {
@@ -185,7 +203,13 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	p.storageTx = tx
 	p.publication = &gitPublication{message: message, staged: map[string]stagedGitFile{}, readPaths: map[string]struct{}{}}
 	defer func() { p.storageTx = nil; p.publication = nil }()
-	if err = publish(); err != nil {
+	if err = publish(); err == nil && len(tx.staged) == 0 && len(a.Rows) == 0 {
+		return p.journal.AbortPublicationAttempt(a.ID)
+	}
+	if err == nil {
+		err = p.validateStorageCandidate()
+	}
+	if err != nil {
 		// No Commit was called; the exclusive lock and local state prove noncommit.
 		if abortErr := p.journal.AbortPublicationAttempt(a.ID); abortErr != nil {
 			return errors.Join(err, abortErr)
@@ -382,7 +406,8 @@ func (p *Publisher) storageRead(name string) ([]byte, string, error) {
 			if c.Delete {
 				return nil, "", nil
 			}
-			return bytes.Clone(p.storageTx.bytes[name]), c.Entry.Ref.SHA256, nil
+			body, err := p.storageTx.readSpool(c.Entry.Ref)
+			return body, c.Entry.Ref.SHA256, err
 		}
 	}
 	h, err := p.storageHead()
@@ -413,6 +438,11 @@ func publicationArtifact(name string) (kind, media string, limit int, errorOut e
 	if name == "" || path.Clean(name) != name || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\\x00\r\n") {
 		return "", "", 0, fmt.Errorf("invalid publication path %q", name)
 	}
+	if strings.HasPrefix(name, "output/briefs/") {
+		if _, err := feedsegment.Parse(strings.TrimPrefix(name, "output/")); err != nil {
+			return "", "", 0, err
+		}
+	}
 	media = "application/json"
 	limit = feedstore.MaxArtifact
 	switch {
@@ -423,7 +453,7 @@ func publicationArtifact(name string) (kind, media string, limit int, errorOut e
 		kind = "feed-metadata"
 		limit = 1 << 20
 	case name == cveMetadataPath:
-		kind = "public-input"
+		kind = "encrypted-envelope"
 	case name == bundlePath || (strings.HasPrefix(name, "output/briefs/") || strings.HasPrefix(name, "output/digests/")) && strings.HasSuffix(name, ".json"):
 		kind = "encrypted-envelope"
 	case strings.HasPrefix(name, publicMarkdownDir) && strings.HasSuffix(name, ".md"):
@@ -474,7 +504,9 @@ func (p *Publisher) stageStorageFile(name string, data []byte) (string, error) {
 		return "", err
 	}
 	p.storageTx.staged[name] = feedstore.Change{Path: name, Entry: &entry}
-	p.storageTx.bytes[name] = bytes.Clone(data)
+	if err = p.storageTx.writeSpool(entry.Ref, data); err != nil {
+		return "", err
+	}
 	return entry.Ref.SHA256, nil
 }
 func (p *Publisher) deleteStorageFile(name string) error {
@@ -488,7 +520,6 @@ func (p *Publisher) deleteStorageFile(name string) error {
 		return fmt.Errorf("historical STIX path is append-only: %s", name)
 	}
 	p.storageTx.staged[name] = feedstore.Change{Path: name, Delete: true}
-	delete(p.storageTx.bytes, name)
 	return nil
 }
 func (p *Publisher) storageReadDir(dir string) ([]repoDirEntry, error) {
@@ -574,9 +605,13 @@ func (p *Publisher) backfillStorageMarkdown(slugs []string) error {
 		return err
 	}
 	selection := newBackfillSelection(slugs)
-	names, err := p.listDir("output/briefs")
+	manifest, _, err := p.fetchManifest()
 	if err != nil {
 		return err
+	}
+	names := make([]string, 0, len(manifest.Segments))
+	for _, entry := range manifest.Segments {
+		names = append(names, strings.TrimPrefix(entry.Path, "briefs/"))
 	}
 	var failures []error
 	for _, name := range names {
@@ -645,4 +680,83 @@ func validSTIXMonthName(name string) bool {
 	}
 	_, err := time.Parse("2006-01", strings.TrimSuffix(name, ".json"))
 	return err == nil
+}
+
+// Spool filenames are verified content hashes, never logical publication paths.
+// Durable Stage refs, rather than these transient files, supply crash recovery.
+func (tx *storagePublication) writeSpool(ref feedstore.Ref, data []byte) error {
+	if int64(len(data)) != ref.Size || ComputeChecksum(data) != ref.SHA256 {
+		return fmt.Errorf("spool reference mismatch")
+	}
+	filename := filepath.Join(tx.spoolDir, ref.SHA256)
+	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		_, err = tx.readSpool(ref)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("creating spool: %w", err)
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+func (tx *storagePublication) readSpool(ref feedstore.Ref) ([]byte, error) {
+	if len(ref.SHA256) != 64 || strings.ContainsAny(ref.SHA256, "/\\") || ref.Size <= 0 || ref.Size > feedstore.MaxArtifact {
+		return nil, fmt.Errorf("invalid spool reference")
+	}
+	f, err := os.Open(filepath.Join(tx.spoolDir, ref.SHA256))
+	if err != nil {
+		return nil, fmt.Errorf("opening spool: %w", err)
+	}
+	defer discardClose(f)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != ref.Size {
+		return nil, fmt.Errorf("spool size mismatch")
+	}
+	body, err := io.ReadAll(io.LimitReader(f, ref.Size+1))
+	if err != nil || int64(len(body)) != ref.Size || ComputeChecksum(body) != ref.SHA256 {
+		return nil, fmt.Errorf("spool integrity mismatch")
+	}
+	return body, nil
+}
+
+// storageCandidate resolves the exact pinned base with its staged overlay.
+// This also verifies untouched selected assets rather than trusting a touched manifest.
+type storageCandidate struct{ p *Publisher }
+
+func (r storageCandidate) Lookup(_ context.Context, name string) (feedstore.Entry, error) {
+	return r.p.storageLookup(name)
+}
+func (r storageCandidate) Resolve(_ context.Context, name string) (feedstore.Entry, []byte, error) {
+	e, err := r.p.storageLookup(name)
+	if err != nil {
+		return e, nil, err
+	}
+	b, _, err := r.p.storageRead(name)
+	return e, b, err
+}
+func (p *Publisher) validateStorageCandidate() error {
+	r := storageCandidate{p}
+	selection, err := feedrelease.Validate(context.Background(), r)
+	if err != nil {
+		return fmt.Errorf("invalid release candidate: %w", err)
+	}
+	for _, asset := range selection.Assets {
+		if asset.Path == manifestPath {
+			continue
+		}
+		entry, body, readErr := r.Resolve(context.Background(), asset.Path)
+		if readErr != nil {
+			return readErr
+		}
+		if entry != asset.Entry {
+			return fmt.Errorf("candidate asset changed")
+		}
+		if err = feedrelease.ValidateAsset(entry, body); err != nil {
+			return fmt.Errorf("invalid candidate asset %s: %w", asset.Path, err)
+		}
+	}
+	// The tag/root string lengths are maximal here; the final real root is fixed width.
+	_, err = selection.Latest(p.settings.SiteURL, feedstore.Head{Namespace: feedstore.Feed, Sequence: ^uint64(0), Root: feedstore.Ref{SHA256: strings.Repeat("a", 64), Size: feedstore.MaxMetadata}})
+	return err
 }

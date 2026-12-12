@@ -9,7 +9,7 @@ import (
 func validPlan() Plan {
 	now := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 	job := "projects/123/locations/eu/batchPredictionJobs/456"
-	return Plan{Version: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Model: "gemini-test", Project: "123", ProviderProject: "123", Location: "eu", Bucket: "private-batch", EvidenceSHA256: strings.Repeat("a", 64), Items: []Item{{SourceID: "nvd:CVE-2026-1234", Revision: "r1", PayloadSHA256: strings.Repeat("b", 64), RequestKey: strings.Repeat("c", 64), SchemaSHA256: strings.Repeat("d", 64), ExpectedReference: "review:terminal_output_unavailable:" + job, Job: JobProof{Name: job, Model: "publishers/google/models/gemini-test", State: "JOB_STATE_SUCCEEDED", OutputURI: "gs://private-batch/output/original/result", CheckedAt: now}}}}
+	return Plan{Version: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Model: "gemini-test", Project: "123", ProviderProject: "123", Location: "eu", Bucket: "private-batch", EvidenceSHA256: strings.Repeat("a", 64), Items: []Item{{SourceID: "nvd:CVE-2026-1234", Revision: "r1", PayloadSHA256: strings.Repeat("b", 64), RequestKey: strings.Repeat("c", 64), EvidenceKey: strings.Repeat("e", 64), SchemaSHA256: strings.Repeat("d", 64), ExpectedReference: "review:terminal_output_unavailable:" + job, Job: JobProof{Name: job, Model: "publishers/google/models/gemini-test", State: "JOB_STATE_SUCCEEDED", OutputURI: "gs://private-batch/output/original/result", CheckedAt: now}}}}
 }
 
 func TestPlanValidation(t *testing.T) {

@@ -16,9 +16,10 @@ import (
 type approvedMemoryStore struct {
 	memoryJobs
 	memoryCacheStore
-	attempted bool
-	intent    string
-	cancel    context.CancelFunc
+	attempted  bool
+	intent     string
+	cancel     context.CancelFunc
+	claimError error
 }
 
 func (s *approvedMemoryStore) BatchRetryApproved(string) (bool, error) { return s.attempted, nil }
@@ -27,6 +28,9 @@ func (s *approvedMemoryStore) ExistingBatchRecovery(batchrecovery.Plan, string) 
 	return s.attempted, nil
 }
 func (s *approvedMemoryStore) ClaimBatchRecovery(p batchrecovery.Plan, _ string, _ string, _ batchrecovery.Approval, intent string) (bool, error) {
+	if s.claimError != nil {
+		return false, s.claimError
+	}
 	if s.attempted {
 		return false, nil
 	}
@@ -46,11 +50,39 @@ func (s *approvedMemoryStore) ClaimBatchRecovery(p batchrecovery.Plan, _ string,
 	return true, nil
 }
 
+func TestApprovedRecoveryRejectedAtomicClaimNeverPOSTs(t *testing.T) {
+	p, req, store := approvedFixture()
+	store.claimError = fmt.Errorf("identical evidence handled after CLI check")
+	paidPosts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/upload/"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasPrefix(r.URL.Path, "/storage/"):
+			fmt.Fprint(w, `{"kind":"storage#objects"}`)
+		case r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": p.Items[0].Job.Name, "model": p.Items[0].Job.Model, "state": jobSucceeded, "outputInfo": map[string]string{"gcsOutputDirectory": p.Items[0].Job.OutputURI}})
+		default:
+			paidPosts++
+			t.Error("paid POST after rejected atomic claim")
+		}
+	}))
+	defer srv.Close()
+	b := reviewTestBatch(srv, store)
+	raw, _ := batchrecovery.Encode(p)
+	if _, err := b.SubmitApprovedRecovery(context.Background(), p, string(raw), batchrecovery.Digest(raw), batchrecovery.Approval{Operator: "operator", Reference: "approval"}, []Request{req}, store); err == nil {
+		t.Fatal("claim refusal hidden")
+	}
+	if paidPosts != 0 || store.attempted || store.jobs[p.Items[0].RequestKey] != p.Items[0].ExpectedReference {
+		t.Fatal("rejected atomic guard mutated paid state")
+	}
+}
+
 func approvedFixture() (batchrecovery.Plan, Request, *approvedMemoryStore) {
 	r := Request{Prompt: "retained exact extraction", JSON: true, Schema: MustSchemaOf[boundedScore](), Metadata: CallMetadata{SourceID: "nvd:CVE-2026-1234", Stage: "extraction"}}
 	key, schema := RequestIdentity("gemini-test", r)
 	now := time.Now().UTC()
-	p := batchrecovery.Plan{Version: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Project: "p", ProviderProject: "p", Location: "eu", Model: "gemini-test", Bucket: "bkt", EvidenceSHA256: strings.Repeat("a", 64), Items: []batchrecovery.Item{{SourceID: r.Metadata.SourceID, Revision: "r1", PayloadSHA256: strings.Repeat("b", 64), RequestKey: key, SchemaSHA256: schema, ExpectedReference: batchrecovery.ReviewPrefix + "projects/p/locations/eu/batchPredictionJobs/old", Job: batchrecovery.JobProof{Name: "projects/p/locations/eu/batchPredictionJobs/old", Model: "publishers/google/models/gemini-test", State: jobSucceeded, OutputURI: "gs://bkt/output/old/prediction", CheckedAt: now}}}}
+	p := batchrecovery.Plan{Version: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Project: "p", ProviderProject: "p", Location: "eu", Model: "gemini-test", Bucket: "bkt", EvidenceSHA256: strings.Repeat("a", 64), Items: []batchrecovery.Item{{SourceID: r.Metadata.SourceID, Revision: "r1", PayloadSHA256: strings.Repeat("b", 64), RequestKey: key, EvidenceKey: strings.Repeat("e", 64), SchemaSHA256: schema, ExpectedReference: batchrecovery.ReviewPrefix + "projects/p/locations/eu/batchPredictionJobs/old", Job: batchrecovery.JobProof{Name: "projects/p/locations/eu/batchPredictionJobs/old", Model: "publishers/google/models/gemini-test", State: jobSucceeded, OutputURI: "gs://bkt/output/old/prediction", CheckedAt: now}}}}
 	return p, r, &approvedMemoryStore{memoryJobs: memoryJobs{jobs: map[string]string{key: p.Items[0].ExpectedReference}}, memoryCacheStore: memoryCacheStore{values: map[string]string{}}}
 }
 

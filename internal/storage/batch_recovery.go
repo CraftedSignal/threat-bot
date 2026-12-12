@@ -83,6 +83,7 @@ func recoveryCandidate(q recoveryQuery, item batchrecovery.Item) (*IngestionCand
 		args []any
 	}{
 		{"SELECT COUNT(*) FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=? AND r.revision=?", []any{item.SourceID, item.Revision}},
+		{"SELECT COUNT(*) FROM seen_items s JOIN seen_evidence e USING(source_id) WHERE s.source_id=? AND e.evidence_key=?", []any{item.SourceID, item.EvidenceKey}},
 		{"SELECT COUNT(*) FROM llm_cache WHERE cache_key=?", []any{item.RequestKey}},
 		{"SELECT COUNT(*) FROM processing_checkpoints WHERE source_id=?", []any{item.SourceID}},
 		{"SELECT COUNT(*) FROM content_index WHERE source_id=? OR cve_id=?", []any{item.SourceID, term}},

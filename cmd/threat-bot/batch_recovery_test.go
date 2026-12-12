@@ -55,7 +55,7 @@ func TestRecoveryPlanBindsCurrentExtractionWithoutNetwork(t *testing.T) {
 	if p.Items[0].PayloadSHA256 != batchrecovery.Digest(payload) || p.Items[0].SchemaSHA256 != schema || p.Project != "project-name" || p.ProviderProject != "123" {
 		t.Fatalf("incomplete binding: %+v", p)
 	}
-	for _, bad := range []string{"model", "schema", "payload", "key", "revision"} {
+	for _, bad := range []string{"model", "schema", "payload", "key", "revision", "evidence"} {
 		t.Run(bad, func(t *testing.T) {
 			copy := selected
 			switch bad {
@@ -70,6 +70,8 @@ func TestRecoveryPlanBindsCurrentExtractionWithoutNetwork(t *testing.T) {
 				copy.RequestKey = strings.Repeat("f", 64)
 			case "revision":
 				copy.Revision = "newer"
+			case "evidence":
+				copy.EvidenceKey = strings.Repeat("f", 64)
 			}
 			if _, err := prepareRecoveryPlan(ro, cfg, []batchrecovery.Item{copy}, strings.Repeat("a", 64), now); err == nil {
 				t.Fatal("drift accepted")
@@ -185,5 +187,51 @@ func TestReadRecoveryFileIsBounded(t *testing.T) {
 	}
 	if _, err := readRecoveryFile(p, batchrecovery.MaxPlanBytes); err == nil {
 		t.Fatal("unbounded plan read")
+	}
+}
+
+func TestRecoveryClaimRechecksHandledSameEvidenceAcrossDifferentRevision(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	input := scraper.RawItem{SourceID: "nvd:CVE-2026-1234", Source: "nvd", Title: "Retained input", Content: "Original source evidence unchanged"}
+	payload, _ := json.Marshal(input)
+	req := pipeline.ExtractionRecoveryRequest(input)
+	key, _ := llm.RequestIdentity("gemini-test", req)
+	now := time.Now().UTC()
+	job := "projects/123/locations/eu/batchPredictionJobs/456"
+	item := batchrecovery.Item{SourceID: input.SourceID, Revision: input.ContentRevision(), RequestKey: key, ExpectedReference: batchrecovery.ReviewPrefix + job, Job: batchrecovery.JobProof{Name: job, Model: "publishers/google/models/gemini-test", State: "JOB_STATE_SUCCEEDED", OutputURI: "gs://private-batch/output/original/result", CheckedAt: now}}
+	if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Revision: item.Revision, Source: input.Source, Payload: string(payload)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutBatchJob([]string{key}, item.ExpectedReference); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.LLM.Project = "project-name"
+	cfg.LLM.Location = "eu"
+	cfg.LLM.Model = "gemini-test"
+	cfg.LLM.Batch.Bucket = "private-batch"
+	p, err := prepareRecoveryPlan(db, cfg, []batchrecovery.Item{item}, strings.Repeat("a", 64), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := batchrecovery.Encode(p)
+	sha := batchrecovery.Digest(raw)
+	// This completion lands after the CLI check, while the retained row and
+	// original paid review reference remain unchanged.
+	if err := db.MarkSeenRevision(input.SourceID, input.Source, input.Title, "different-delivery-revision", input.EvidenceRevision()); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := db.ClaimBatchRecovery(p, string(raw), sha, batchrecovery.Approval{Operator: "operator", Reference: "approval"}, "creating:test"); err == nil || claimed {
+		t.Fatalf("handled identical evidence bought another intent: claimed=%v err=%v", claimed, err)
+	}
+	if exists, err := db.ExistingBatchRecovery(p, sha); err != nil || exists {
+		t.Fatal("rejected claim left an audit")
+	}
+	if ref, _, err := db.GetBatchJob(key); err != nil || ref != item.ExpectedReference {
+		t.Fatal("rejected claim changed original reference")
 	}
 }

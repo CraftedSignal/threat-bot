@@ -221,13 +221,15 @@ func recoveryRequests(db *storage.DB, items []batchrecovery.Item, model string, 
 		req := pipeline.ExtractionRecoveryRequest(raw)
 		key, schema := llm.RequestIdentity(model, req)
 		payload := batchrecovery.Digest([]byte(c.Payload))
-		if key != item.RequestKey || (item.SchemaSHA256 != "" && schema != item.SchemaSHA256) || (item.PayloadSHA256 != "" && payload != item.PayloadSHA256) {
+		evidence := raw.EvidenceRevision()
+		if key != item.RequestKey || (item.SchemaSHA256 != "" && schema != item.SchemaSHA256) || (item.PayloadSHA256 != "" && payload != item.PayloadSHA256) || (item.EvidenceKey != "" && evidence != item.EvidenceKey) {
 			return nil, fmt.Errorf("current extraction prompt/model/schema/payload differs from approved request")
 		}
-		if !preparing && (item.SchemaSHA256 == "" || item.PayloadSHA256 == "") {
+		if !preparing && (item.SchemaSHA256 == "" || item.PayloadSHA256 == "" || item.EvidenceKey == "") {
 			return nil, fmt.Errorf("incomplete approved input proof")
 		}
 		item.SchemaSHA256, item.PayloadSHA256 = schema, payload
+		item.EvidenceKey = evidence
 		requests = append(requests, req)
 	}
 	return requests, nil

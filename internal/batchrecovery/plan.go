@@ -35,6 +35,7 @@ type Item struct {
 	SourceID          string   `json:"source_id"`
 	Revision          string   `json:"revision"`
 	PayloadSHA256     string   `json:"payload_sha256"`
+	EvidenceKey       string   `json:"evidence_key"`
 	RequestKey        string   `json:"request_key"`
 	SchemaSHA256      string   `json:"schema_sha256"`
 	ExpectedReference string   `json:"expected_reference"`
@@ -89,7 +90,7 @@ func (p Plan) Validate(now time.Time) error {
 		if strings.TrimSpace(item.SourceID) != item.SourceID || item.SourceID == "" || len(item.SourceID) > 1024 || item.Revision == "" || len(item.Revision) > 256 || strings.ContainsAny(item.SourceID+item.Revision, "\r\n\x00") {
 			return fmt.Errorf("exact source and revision required")
 		}
-		for _, hash := range []string{item.PayloadSHA256, item.RequestKey, item.SchemaSHA256} {
+		for _, hash := range []string{item.PayloadSHA256, item.EvidenceKey, item.RequestKey, item.SchemaSHA256} {
 			if !hashPattern.MatchString(hash) {
 				return fmt.Errorf("invalid item SHA-256")
 			}

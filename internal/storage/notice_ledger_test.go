@@ -106,3 +106,19 @@ func TestNoticeBootstrapNeverCreatesEventsAndRequiresEveryRetainedRow(t *testing
 		t.Fatal(err)
 	}
 }
+
+func TestNoticeBootstrapCannotChangeHistoricalCoverageOnReplay(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "notices.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	b := NoticeBootstrap{Authority: "authority", Epoch: "epoch", BaselineSource: "reviewed", ManifestDigest: NoticeHash("manifest"), Complete: true, Baseline: feedstore.Source{Sequence: 1, Root: feedstore.Ref{SHA256: NoticeHash("root"), Size: 100}}}
+	history := []NoticeHistory{{BriefID: "public", PublicPath: "site/content/briefs/public.md"}}
+	if err := d.SeedNoticeHistory(b, history); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SeedNoticeHistory(b, nil); err == nil {
+		t.Fatal("same manifest silently accepted a different historical coverage set")
+	}
+}

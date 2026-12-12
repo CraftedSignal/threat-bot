@@ -134,6 +134,9 @@ func (b dispatchBrief) withPublicFields(fields PublicNotificationFields, siteURL
 // Failures are logged and swallowed — the visual update on the site is
 // the primary signal; the email is a nice-to-have.
 func (p *Pipeline) maybeDispatchL3Update(ctx context.Context, draftID string, summary string, sourceName string, siteURL string) {
+	if p.gcsNotices() || p.notifierMode == "disabled" || p.notifierMode == "capture-only" {
+		return
+	}
 	if p.notifierURL == "" || p.notifierToken == "" {
 		return
 	}

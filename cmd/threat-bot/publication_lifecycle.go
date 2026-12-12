@@ -30,6 +30,9 @@ func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *sl
 	for _, opt := range opts {
 		opt(pub)
 	}
+	if cfg.Publish.Backend == "gcs" {
+		pub.ConfigureNotificationCapture(pub.NotificationFingerprint(cfg.Notifier.URL, cfg.Notifier.ReceiverContract, cfg.Notifier.ManifestDigest, cfg.Notifier.Epoch))
+	}
 	return pub
 }
 

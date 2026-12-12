@@ -80,7 +80,7 @@ func TestNoticeBindingPrecedesCompletionAndSurvivesRecovery(t *testing.T) {
 }
 
 func TestNoticeServedGateRequiresExactCurrentContent(t *testing.T) {
-	for _, change := range []string{"unchanged-descendant", "replaced", "deleted", "source-rejected", "source-revised", "stale-web", "web-lags"} {
+	for _, change := range []string{"unchanged-descendant", "replaced", "deleted", "source-rejected", "source-revised", "source-withdrawn-during-ack", "stale-web", "web-lags"} {
 		t.Run(change, func(t *testing.T) {
 			p, s, db, _ := storagePublisherFixture(t)
 			p.UseSegmented = true
@@ -89,6 +89,11 @@ func TestNoticeServedGateRequiresExactCurrentContent(t *testing.T) {
 			paidAckServer(t, p, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "" || r.Header.Get("Cache-Control") != "no-cache, no-store" {
 					t.Error("unsafe public ack")
+				}
+				if change == "source-withdrawn-during-ack" {
+					if err := db.UpdateDraftStatus("draft", storage.StatusRejected, "withdrawn while acknowledging"); err != nil {
+						t.Error(err)
+					}
 				}
 				json.NewEncoder(w).Encode(map[string]any{"schema": "feed-web-ack-v1", "web": web, "source": source})
 			})
@@ -100,7 +105,7 @@ func TestNoticeServedGateRequiresExactCurrentContent(t *testing.T) {
 			if err := db.CreateDraftWithPublication(&storage.Draft{ID: "draft", Status: storage.StatusApproved, BriefYAML: body, CreatedAt: time.Now()}, ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := p.Publish(body); err != nil {
+			if err := p.PublishEditorial(body); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.Flush(); err != nil {
@@ -156,7 +161,7 @@ func TestNoticeServedGateRequiresExactCurrentContent(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case "replaced", "deleted", "source-rejected", "source-revised":
+			case "replaced", "deleted", "source-rejected", "source-revised", "source-withdrawn-during-ack":
 				if !errors.Is(err, storage.ErrNoticeSuperseded) {
 					t.Fatalf("stale notice not skipped: %v", err)
 				}
@@ -177,7 +182,7 @@ func TestNoticeMissingBaselineCommitsHistoryWithoutBackfill(t *testing.T) {
 	if err := db.CreateDraftWithPublication(&storage.Draft{ID: "old", Status: storage.StatusApproved, BriefYAML: body, CreatedAt: time.Now()}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Publish(body); err != nil {
+	if err := p.PublishEditorial(body); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Flush(); err != nil {
@@ -273,5 +278,105 @@ func TestNoticeLostLocalReceiptOrBindingRecoversFrozenEvent(t *testing.T) {
 				t.Fatalf("wrong recovered binding: %+v", b)
 			}
 		})
+	}
+}
+
+func TestNoticeRawMaintenanceCannotManufactureNEW(t *testing.T) {
+	p, s, db, _ := storagePublisherFixture(t)
+	p.UseSegmented = true
+	db.ConfigureNoticeCapture("authority")
+	base := paidFeedCommit(t, s, "baseline")
+	if err := db.SeedNoticeHistory(storage.NoticeBootstrap{Authority: "authority", Epoch: "epoch", BaselineSource: "reviewed-git-history", ManifestDigest: strings.Repeat("d", 64), Complete: true, Baseline: base}, nil); err != nil {
+		t.Fatal(err)
+	}
+	body := outboxBriefYAML("notice", "Notice title")
+	if err := db.CreateDraftWithPublication(&storage.Draft{ID: "draft", Status: storage.StatusApproved, BriefYAML: body, CreatedAt: time.Now()}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	due, err := db.ListDueNotices(time.Now(), 10)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("raw maintenance manufactured mail: %+v %v", due, err)
+	}
+}
+
+func TestNoticePublicationPurposeSurvivesDurableOutboxWithoutDraftCallback(t *testing.T) {
+	for _, purpose := range []string{"editorial", "maintenance"} {
+		raw, err := encodeDraftOutboxPayload(draftOutboxPayload{BriefYAML: "id: one", Purpose: purpose})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := decodeDraftOutboxPayload(raw)
+		if err != nil || payload.BriefYAML != "id: one" || payload.Purpose != purpose || len(payload.Drafts) != 0 {
+			t.Fatalf("purpose-only outbox cannot round trip: %+v %v", payload, err)
+		}
+	}
+}
+
+func TestNoticeProjectionUsesActualStagedPublicIdentity(t *testing.T) {
+	p, _, db, _ := storagePublisherFixture(t)
+	db.ConfigureNoticeCapture("authority")
+	stopped := errors.New("test stopped before commit")
+	err := p.withAtomicPublication("identity", func() error {
+		path := "site/content/briefs/public.md"
+		body := []byte("---\nbrief_id: preserved-public-id\nslug: preserved-slug\ntitle: Public title\n---\nPublic body\n")
+		if _, err := p.stageStorageFile(path, body); err != nil {
+			return err
+		}
+		if err := p.captureNoticeProjection("source-row-id", path, body); err != nil {
+			return err
+		}
+		if got := p.storageTx.notices["source-row-id"].BriefID; got != "preserved-public-id" {
+			t.Errorf("notice history used source identity rather than actual Markdown identity: %q", got)
+		}
+		return stopped
+	})
+	if !errors.Is(err, stopped) {
+		t.Fatal(err)
+	}
+}
+
+func TestNoticeSealRejectsPublicPathOverwrittenAfterProjection(t *testing.T) {
+	p, _, db, _ := storagePublisherFixture(t)
+	db.ConfigureNoticeCapture("authority")
+	source := outboxBriefYAML("notice", "Original source")
+	if err := db.CreateDraftWithPublication(&storage.Draft{ID: "owned", Status: storage.StatusApproved, BriefYAML: source, CreatedAt: time.Now()}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PublishDraft(source, "owned", ""); err != nil {
+		t.Fatal(err)
+	}
+	p.captureOutbox = true
+	stopped := errors.New("stopped before remote commit")
+	err := p.withAtomicPublication("projection overwrite", func() error {
+		brief, err := ParseBriefYAML(source)
+		if err != nil {
+			return err
+		}
+		path, body, _, publish, err := RenderPublicBriefMarkdown(*brief, nil)
+		if err != nil || !publish {
+			t.Fatalf("fixture rendering: %v", err)
+		}
+		if _, err := p.stageStorageFile(path, body); err != nil {
+			return err
+		}
+		if err := p.captureNoticeProjection(brief.ID, path, body); err != nil {
+			return err
+		}
+		if _, err := p.stageStorageFile(path, append(body, []byte("\nreplacement bytes\n")...)); err != nil {
+			return err
+		}
+		if err := p.sealStorageNotices(p.storageTx.attempt, &storagePlan{}); err == nil {
+			t.Error("notice sealed an earlier projection absent from final candidate")
+		}
+		return stopped
+	})
+	if !errors.Is(err, stopped) {
+		t.Fatal(err)
 	}
 }

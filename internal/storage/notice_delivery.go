@@ -20,13 +20,13 @@ func (d *DB) NoticeIntentsForPayload(payload string) ([]NoticeIntent, error) {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func (d *DB) BindCommittedNotices(id string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var plan, receipt []byte
 	var state, digest, fingerprint string
 	if err := tx.QueryRow(`SELECT state,plan,receipt,digest,fingerprint FROM publication_attempts WHERE id=?`, id).Scan(&state, &plan, &receipt, &digest, &fingerprint); err != nil {
@@ -162,7 +162,7 @@ func (d *DB) ListDueNotices(now time.Time, limit int) ([]DueNotice, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer discardClose(rows)
 	var out []DueNotice
 	for rows.Next() {
 		var n DueNotice
@@ -222,7 +222,7 @@ func (d *DB) AcceptNoticeExact(b NoticeBinding, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	result, err := tx.Exec(`UPDATE notice_delivery SET state='accepted',reason='',accepted_at=? WHERE event_id=? AND state IN ('awaiting-served','retry') AND EXISTS(SELECT 1 FROM notice_bindings WHERE event_id=? AND binding=?)`, at.UTC().Format(time.RFC3339Nano), b.Intent.EventID, b.Intent.EventID, raw)
 	if err != nil {
 		return err
@@ -256,7 +256,7 @@ func (d *DB) LockNotifications() (func(), error) {
 		return nil, err
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, ErrPublicationBusy
 		}

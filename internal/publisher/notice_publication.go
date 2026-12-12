@@ -59,7 +59,20 @@ func (p *Publisher) captureNoticeProjection(id, path string, content []byte) err
 	if p.storageTx.notices == nil {
 		p.storageTx.notices = map[string]noticeProjection{}
 	}
-	p.storageTx.notices[id] = noticeProjection{Path: path, BriefID: id, Content: append([]byte(nil), content...), Entry: entry}
+	frontmatter, ok := renderedFrontmatter(content)
+	if !ok {
+		return errors.New("notice staged Markdown has no frontmatter")
+	}
+	var identity struct {
+		BriefID string `yaml:"brief_id"`
+	}
+	if err := yaml.Unmarshal(frontmatter, &identity); err != nil {
+		return err
+	}
+	if identity.BriefID == "" {
+		return errors.New("notice staged Markdown has no public identity")
+	}
+	p.storageTx.notices[id] = noticeProjection{Path: path, BriefID: identity.BriefID, Content: append([]byte(nil), content...), Entry: entry}
 	return nil
 }
 func noticePayload(n storage.NoticeIntent, projection noticeProjection, site string) ([]byte, error) {
@@ -146,11 +159,32 @@ func (p *Publisher) sealStorageNotices(a *storage.PublicationAttempt, plan *stor
 		if !ok {
 			continue
 		}
+		actual, err := p.storageLookup(projection.Path)
+		if err != nil {
+			return err
+		}
+		if actual != projection.Entry {
+			return errors.New("notice public projection was overwritten in final candidate")
+		}
+		content, _, err := p.storageRead(projection.Path)
+		if err != nil {
+			return err
+		}
+		if ComputeChecksum(content) != actual.Ref.SHA256 || int64(len(content)) != actual.Ref.Size {
+			return errors.New("notice final public bytes/ref mismatch")
+		}
+		projection.Content = content
 		payload, err := decodeDraftOutboxPayload(row.Payload)
 		if err != nil {
 			return err
 		}
-		intents, err := p.journal.NoticeIntentsForPayload(payload.BriefYAML)
+		var intents []storage.NoticeIntent
+		switch payload.Purpose {
+		case "editorial":
+			intents, err = p.journal.NoticeIntentsForPayload(payload.BriefYAML)
+		case "":
+			intents, err = p.journal.AdoptedNoticeIntentsForOutbox(row)
+		}
 		if err != nil {
 			return err
 		}
@@ -170,12 +204,19 @@ func (p *Publisher) sealStorageNotices(a *storage.PublicationAttempt, plan *stor
 		newSelected := false
 		for _, n := range intents {
 			b := storage.NoticeBinding{Intent: n, BriefID: projection.BriefID, PublicPath: projection.Path, Ref: projection.Entry.Ref, AttemptID: a.ID, PublicationFingerprint: a.Fingerprint}
+			adopted, err := p.journal.NoticeAdoptionForEvent(n.EventID)
+			if err != nil {
+				return err
+			}
+			if adopted != nil && (adopted.PublicPath != projection.Path || adopted.BriefID != projection.BriefID) {
+				return errors.New("adopted event differs from staged public identity")
+			}
 			switch n.Kind {
 			case "new":
 				switch {
 				case !comparable:
 					b.Decision = "missing or incomparable complete public baseline; no backfill"
-				case historical || exists:
+				case adopted == nil && (historical || exists):
 					b.Decision = "already-public identity"
 				case newSelected:
 					b.Decision = "covered by first-publication event"
@@ -285,7 +326,29 @@ func (p *Publisher) VerifyNoticeServed(ctx context.Context, b storage.NoticeBind
 	if err := p.verifyPaidFeedCoverage(ctx, feedstore.Source{Root: current.Root, Sequence: current.Sequence}, owed, paidServedAncestryLimit); err != nil {
 		return err
 	}
-	return p.verifyPaidFeedCoverage(ctx, ack.Source, owed, paidServedAncestryLimit)
+	if err := p.verifyPaidFeedCoverage(ctx, ack.Source, owed, paidServedAncestryLimit); err != nil {
+		return err
+	}
+	// The public acknowledgment may take seconds. Re-read local ownership and
+	// the selected Feed after it, before allowing a request to leave the process.
+	latest, err := p.journal.GetDraft(b.Intent.DraftID)
+	if err != nil {
+		return err
+	}
+	if latest.BriefYAML != b.Intent.SourceYAML || latest.Status == storage.StatusRejected {
+		return storage.ErrNoticeSuperseded
+	}
+	if latest.Status != storage.StatusApproved {
+		return errors.New("notice source approval changed during proof")
+	}
+	final, _, err := p.feedStore.ReadHead(ctx, feedstore.Feed)
+	if err != nil {
+		return err
+	}
+	if final.Root != current.Root || final.Sequence != current.Sequence {
+		return errors.New("notice Feed selection changed during proof")
+	}
+	return nil
 }
 func noticeEntryMatches(e feedstore.Entry, r feedstore.Ref) bool {
 	return e.Kind == "public-input" && e.MediaType == "text/markdown; charset=utf-8" && e.Ref == r

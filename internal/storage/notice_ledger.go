@@ -23,11 +23,14 @@ type NoticeIntent struct {
 type NoticeUpdate struct{ Summary, Source string }
 type NoticeHistory struct{ BriefID, PublicPath string }
 type NoticeBacklogRow struct {
-	ID, Kind                      string
-	Seq                           int64
-	PayloadSHA256, Classification string
+	BriefID, PublicPath, Provenance, EvidenceSHA256 string
+	Adoption                                        *NoticeAdoption
+	ID, Kind                                        string
+	Seq                                             int64
+	PayloadSHA256, Classification                   string
 }
 type NoticeBootstrap struct {
+	History                                          []NoticeHistory
 	Authority, Epoch, BaselineSource, ManifestDigest string
 	Baseline                                         feedstore.Source
 	Complete                                         bool
@@ -72,26 +75,36 @@ func migrateNoticeLedger(db *sql.DB) error {
  CREATE TABLE IF NOT EXISTS notice_bindings (event_id TEXT PRIMARY KEY REFERENCES notice_intents(event_id),binding BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS public_notice_history (authority TEXT NOT NULL,brief_id TEXT NOT NULL,public_path TEXT NOT NULL,PRIMARY KEY(authority,brief_id,public_path));
  CREATE TABLE IF NOT EXISTS notice_bootstrap (authority TEXT PRIMARY KEY,manifest_digest TEXT NOT NULL,bootstrap BLOB NOT NULL);`)
-	return err
+	if err != nil {
+		return err
+	}
+	return migrateNoticeAdoption(db)
 }
 func (d *DB) insertNoticeIntent(tx *sql.Tx, id, payload, kind, summary, source string) error {
+	_, err := d.insertNoticeIntentOrigin(tx, id, payload, kind, summary, source, "")
+	return err
+}
+func (d *DB) insertNoticeIntentOrigin(tx *sql.Tx, id, payload, kind, summary, source, origin string) (string, error) {
 	authority := d.NoticeCaptureAuthority()
 	if authority == "" {
-		return nil
+		return "", nil
 	}
 	revision := NoticeHash(payload)
 	key, _ := json.Marshal([]string{"durable-notice-v1", authority, kind, id, revision, summary, source})
+	if origin != "" {
+		key, _ = json.Marshal([]string{"durable-notice-adoption-v1", authority, kind, id, revision, summary, source, origin})
+	}
 	event := NoticeHash(string(key))
 	if _, err := tx.Exec(`INSERT INTO notice_intents(event_id,kind,draft_id,revision,source_yaml,summary,source,authority,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING`, event, kind, id, revision, payload, summary, source, authority, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO notice_delivery(event_id,state) VALUES(?,'awaiting-publication') ON CONFLICT(event_id) DO NOTHING`, event); err != nil {
-		return err
+		return "", err
 	}
 	// Only unbound snapshots may be superseded here. Bound events retain their exact
 	// bytes and are cancelled against current source/Feed by the served gate.
 	_, err := tx.Exec(`UPDATE notice_delivery SET state='skipped',reason='superseded source revision' WHERE state='awaiting-publication' AND event_id IN (SELECT event_id FROM notice_intents WHERE authority=? AND draft_id=? AND revision<>?)`, authority, id, revision)
-	return err
+	return event, err
 }
 func (d *DB) captureEditorialNotice(tx *sql.Tx, id, payload string) error {
 	return d.insertNoticeIntent(tx, id, payload, "new", "", "")
@@ -101,7 +114,7 @@ func (d *DB) NoticeIntentsForRevision(id, payload string) ([]NoticeIntent, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer discardClose(rows)
 	var out []NoticeIntent
 	for rows.Next() {
 		var n NoticeIntent
@@ -125,7 +138,7 @@ func (d *DB) ApproveDraftWithPublication(id, expected string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	result, err := tx.Exec(`UPDATE drafts SET status=?,reviewed_at=? WHERE id=? AND brief_yaml=? AND status IN (?,?)`, StatusApproved, time.Now().UTC(), id, expected, StatusPending, StatusApproved)
 	if err != nil {
 		return err
@@ -146,18 +159,25 @@ func (d *DB) ApproveDraftWithPublication(id, expected string) error {
 // SeedNoticeHistory is write-once and never inserts notice intents. The reviewed
 // manifest classifies every retained row by full identity, including digests.
 func (d *DB) SeedNoticeHistory(b NoticeBootstrap, history []NoticeHistory) error {
-	if b.Authority == "" || b.Epoch == "" || b.BaselineSource == "" || len(b.ManifestDigest) != 64 || !b.Complete || b.Baseline.Sequence == 0 || b.Baseline.Root.Size <= 0 || len(b.Baseline.Root.SHA256) != 64 {
-		return errors.New("incomplete notice bootstrap")
-	}
-	raw, err := json.Marshal(b)
-	if err != nil {
-		return err
-	}
 	tx, err := d.db.Begin()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
+	if err := d.seedNoticeHistoryTx(tx, b, history); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (d *DB) seedNoticeHistoryTx(tx *sql.Tx, b NoticeBootstrap, history []NoticeHistory) error {
+	if b.Authority == "" || b.Epoch == "" || b.BaselineSource == "" || len(b.ManifestDigest) != 64 || !b.Complete || b.Baseline.Sequence == 0 || b.Baseline.Root.Size <= 0 || len(b.Baseline.Root.SHA256) != 64 {
+		return errors.New("incomplete notice bootstrap")
+	}
+	b.History = append([]NoticeHistory(nil), history...)
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
 	var old []byte
 	err = tx.QueryRow(`SELECT bootstrap FROM notice_bootstrap WHERE authority=?`, b.Authority).Scan(&old)
 	if err == nil {
@@ -169,7 +189,7 @@ func (d *DB) SeedNoticeHistory(b NoticeBootstrap, history []NoticeHistory) error
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	rows, err := tx.Query(`SELECT brief_id,kind,seq,brief_yaml FROM publish_outbox ORDER BY brief_id`)
+	rows, err := tx.Query(`SELECT brief_id,kind,seq,brief_yaml FROM publish_outbox WHERE brief_id<>? AND kind<>? ORDER BY brief_id`, paidAdmissionID, paidAdmissionKind)
 	if err != nil {
 		return err
 	}
@@ -178,14 +198,14 @@ func (d *DB) SeedNoticeHistory(b NoticeBootstrap, history []NoticeHistory) error
 		var r NoticeBacklogRow
 		var payload string
 		if err := rows.Scan(&r.ID, &r.Kind, &r.Seq, &payload); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		r.PayloadSHA256 = NoticeHash(payload)
 		actual[r.ID] = r
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return err
 	}
@@ -218,7 +238,7 @@ func (d *DB) SeedNoticeHistory(b NoticeBootstrap, history []NoticeHistory) error
 	if _, err := tx.Exec(`INSERT INTO notice_bootstrap(authority,manifest_digest,bootstrap) VALUES(?,?,?)`, b.Authority, b.ManifestDigest, raw); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 func (d *DB) NoticeBootstrap(authority string) (*NoticeBootstrap, error) {
 	var raw []byte
@@ -249,8 +269,13 @@ func (d *DB) NoticeActivationReady(authority, digest string) error {
 		return errors.New("reviewed complete notice bootstrap missing")
 	}
 	for _, r := range b.Backlog {
-		if r.Classification == "unresolved" || r.Classification == "owed-first-publication" || r.Classification == "owed-l3" {
-			return fmt.Errorf("backlog %s requires explicit notice adoption before activation", r.ID)
+		if r.Classification == "unresolved" {
+			return fmt.Errorf("backlog %s remains unresolved", r.ID)
+		}
+		if r.Classification == "owed-first-publication" || r.Classification == "owed-l3" {
+			if err := d.noticeAdoptionReady(authority, digest, r); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

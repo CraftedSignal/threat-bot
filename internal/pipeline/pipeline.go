@@ -81,6 +81,10 @@ type Pipeline struct {
 	notifierURL            string
 	notifierToken          string
 	notifierCooldown       time.Duration
+	notifierMode           string
+	notifierBackend        string
+	notifierAuthority      string
+	notifierManifest       string
 	siteURL                string
 	// kevHolds dedupes notices for exploitation updates the contract refused.
 	kevHolds          exploitationReconcileHolds
@@ -123,6 +127,10 @@ type Config struct {
 	NotifierURL       string
 	NotifierToken     string
 	NotifierCooldown  time.Duration
+	NotifierMode      string
+	NotifierBackend   string
+	NotifierAuthority string
+	NotifierManifest  string
 	SiteURL           string
 	SocialProvider    scraper.StatusProvider
 	SocialThreadDepth int
@@ -335,9 +343,10 @@ func New(cfg Config) *Pipeline {
 		notifierURL:            cfg.NotifierURL,
 		notifierToken:          cfg.NotifierToken,
 		notifierCooldown:       cfg.NotifierCooldown,
-		siteURL:                cfg.SiteURL,
-		socialProvider:         cfg.SocialProvider,
-		socialThreadDepth:      cfg.SocialThreadDepth,
+		notifierMode:           cfg.NotifierMode, notifierBackend: cfg.NotifierBackend, notifierAuthority: cfg.NotifierAuthority, notifierManifest: cfg.NotifierManifest,
+		siteURL:           cfg.SiteURL,
+		socialProvider:    cfg.SocialProvider,
+		socialThreadDepth: cfg.SocialThreadDepth,
 	}
 }
 

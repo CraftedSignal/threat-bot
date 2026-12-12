@@ -68,7 +68,7 @@ func (s *Store) get(ctx context.Context, name string, limit int) ([]byte, int64,
 	if e != nil {
 		return nil, 0, e
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == 404 {
 		return nil, 0, ErrNotFound
 	}
@@ -89,7 +89,7 @@ func (s *Store) get(ctx context.Context, name string, limit int) ([]byte, int64,
 	if e != nil {
 		return nil, 0, e
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != 200 {
 		return nil, 0, fmt.Errorf("media status %d", resp2.StatusCode)
 	}
@@ -108,8 +108,9 @@ func (s *Store) put(ctx context.Context, name string, b []byte, gen int64) error
 	if e != nil {
 		return e
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	defer func() { _ = resp.Body.Close() }()
+	// Draining is best effort; the status and verified readback determine outcome.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode == 412 {
 		return ErrConflict
 	}

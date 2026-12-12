@@ -170,6 +170,7 @@ func (h *Handler) publication(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	w.Write(b)
+	// The verified acknowledgment is complete; client disconnects cannot undo it.
+	_, _ = w.Write(b)
 	return nil
 }

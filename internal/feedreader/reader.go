@@ -63,7 +63,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Length", "3")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("ok\n"))
+		// Headers are committed; a client write failure cannot change the response.
+		_, _ = w.Write([]byte("ok\n"))
 		return
 	}
 	if r.URL.Path == "/_feed/publication" {

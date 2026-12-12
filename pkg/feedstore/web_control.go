@@ -97,3 +97,58 @@ func (s *Store) ReadWebControl(ctx context.Context, digest string) (Ref, []byte,
 	}
 	return m.Recipe, raw, nil
 }
+
+// WebOperationBinding makes a sealed recipe recoverable by a known operation ID
+// even before a CAS fence exists and after loss of a coordinator's local DB.
+type WebOperationBinding struct {
+	Schema          string `json:"schema"`
+	OperationID     string `json:"operation_id"`
+	Recipe          Ref    `json:"recipe"`
+	AuthoritySHA256 string `json:"authority_sha256"`
+}
+
+func webOperationName(id string) string {
+	return webControlPrefix + "operations/sha256/" + refFor([]byte(id)).SHA256 + ".json"
+}
+func validWebOperation(b WebOperationBinding) bool {
+	return b.Schema == "web-operation-v1" && b.OperationID != "" && len(b.OperationID) <= 256 && validRef(b.Recipe, MaxWebControl) == nil && b.Recipe.Size > 0 && validHash(b.AuthoritySHA256)
+}
+
+// SealWebOperation is create-only with exact verified readback, including when
+// the upload response is lost. No absence is interpreted as cancellation proof.
+func (s *Store) SealWebOperation(ctx context.Context, id string, recipe Ref, authority string) error {
+	binding := WebOperationBinding{Schema: "web-operation-v1", OperationID: id, Recipe: recipe, AuthoritySHA256: authority}
+	if !validWebOperation(binding) {
+		return fmt.Errorf("invalid web operation binding")
+	}
+	raw, e := json.Marshal(binding)
+	if e != nil {
+		return e
+	}
+	writeErr := s.put(ctx, webOperationName(id), raw, 0)
+	got, readErr := s.ReadWebOperation(ctx, id)
+	if readErr != nil {
+		return fmt.Errorf("web operation seal/readback: %v: %w", writeErr, readErr)
+	}
+	if got != binding {
+		return ErrOperation
+	}
+	return nil
+}
+func (s *Store) ReadWebOperation(ctx context.Context, id string) (WebOperationBinding, error) {
+	var binding WebOperationBinding
+	if id == "" || len(id) > 256 {
+		return binding, fmt.Errorf("invalid operation identity")
+	}
+	raw, _, e := s.get(ctx, webOperationName(id), MaxMetadata)
+	if e != nil {
+		return binding, e
+	}
+	if e = decode(raw, &binding, MaxMetadata); e != nil {
+		return binding, e
+	}
+	if !validWebOperation(binding) || binding.OperationID != id {
+		return binding, fmt.Errorf("invalid web operation binding")
+	}
+	return binding, nil
+}

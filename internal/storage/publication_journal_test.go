@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPublicationJournalFrozenRowsAndExactCompletion(t *testing.T) {
@@ -194,5 +195,25 @@ func TestWebPublicationJournalCompactTerminalLookup(t *testing.T) {
 	}
 	if _, err = d.BeginPublicationAttempt("web", "bad", "policy", []OutboxRow{{ID: "x"}}); err == nil {
 		t.Fatal("web admitted feed rows")
+	}
+}
+
+func TestRestoreWebAttemptPreservesOriginalFrozenTime(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	rendered := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	plan := []byte(`{"sha256":"ref","size":8}`)
+	a, err := d.RestoreWebPublicationAttempt("restored", "policy", rendered, plan, "digest")
+	if err != nil || a.State != "sealed" || !a.RenderTime.Equal(rendered) {
+		t.Fatalf("restore %+v %v", a, err)
+	}
+	if _, err = d.RestoreWebPublicationAttempt("restored", "policy", rendered, plan, "digest"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.RestoreWebPublicationAttempt("restored", "policy", rendered.Add(time.Second), plan, "digest"); err == nil {
+		t.Fatal("restored clock changed")
 	}
 }

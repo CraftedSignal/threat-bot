@@ -141,3 +141,36 @@ func TestWebControlRejectsChunkManifestBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestWebOperationBindingWriteOnceAndRestart(t *testing.T) {
+	m := &memoryGCS{}
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	ref, e := s.WriteWebControl(ctx, []byte("exact recipe"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	authority := strings.Repeat("a", 64)
+	if e = s.SealWebOperation(ctx, "opaque / operation", ref, authority); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SealWebOperation(ctx, "opaque / operation", ref, authority); e != nil {
+		t.Fatal(e)
+	}
+	binding, e := s.ReadWebOperation(ctx, "opaque / operation")
+	if e != nil || binding.Recipe != ref || binding.AuthoritySHA256 != authority {
+		t.Fatalf("binding %+v %v", binding, e)
+	}
+	other, e := s.WriteWebControl(ctx, []byte("different recipe"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SealWebOperation(ctx, "opaque / operation", other, authority); e == nil {
+		t.Fatal("operation retargeted")
+	}
+	if _, e = s.ReadWebOperation(ctx, "absent"); e != ErrNotFound {
+		t.Fatalf("absent: %v", e)
+	}
+}

@@ -94,11 +94,23 @@ func Validate(ctx context.Context, r Resolver) (Selection, error) {
 	}
 	s := Selection{Manifest: raw, Assets: []Asset{{ManifestPath, me}}}
 	names := map[string]bool{"manifest.json": true}
-	add := func(a wireAsset, kind string, checksumRequired bool) error {
+	add := func(a wireAsset, kind string, checksumRequired, legacyOptional bool) error {
 		if !ValidPath(a.Path) {
 			return fmt.Errorf("invalid selection path")
 		}
-		p := "output/" + a.Path
+		// Only optional CVE/changelog entries historically carried output/.
+		// Canonicalize that single spelling once, without fallback or decoding.
+		relative := a.Path
+		if legacyOptional {
+			relative = strings.TrimPrefix(relative, "output/")
+		}
+		if strings.HasPrefix(relative, "output/") {
+			return fmt.Errorf("repeated output prefix")
+		}
+		p := "output/" + relative
+		if !ValidPath(p) {
+			return fmt.Errorf("invalid canonical selection path")
+		}
 		name := path.Base(p)
 		if names[name] {
 			return fmt.Errorf("duplicate asset basename")
@@ -123,17 +135,17 @@ func Validate(ctx context.Context, r Resolver) (Selection, error) {
 		if seg.Count == nil || *seg.Count < 0 {
 			return z, fmt.Errorf("invalid brief count")
 		}
-		if err = add(seg.wireAsset, "encrypted-envelope", true); err != nil {
+		if err = add(seg.wireAsset, "encrypted-envelope", true, false); err != nil {
 			return z, err
 		}
 	}
 	if m.CVE != nil {
-		if err = add(*m.CVE, "encrypted-envelope", true); err != nil {
+		if err = add(*m.CVE, "encrypted-envelope", true, true); err != nil {
 			return z, err
 		}
 	}
 	if m.Changelog != nil {
-		if err = add(*m.Changelog, "feed-metadata", false); err != nil {
+		if err = add(*m.Changelog, "feed-metadata", false, true); err != nil {
 			return z, err
 		}
 	}

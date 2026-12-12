@@ -700,3 +700,93 @@ func TestErrorsOmitBodiesAndRepresentationHeaders(t *testing.T) {
 		t.Fatal(w.Code, w.Header(), w.Body.String())
 	}
 }
+
+func TestLegacyManifestHTTPDownloadsCanonicalOptionalAssets(t *testing.T) {
+	f, h, _, entries, bodies := setup(t)
+	// The audited historical spelling is kept verbatim in the manifest response.
+	raw := []byte(` {"version":"e78-compatible","ids":["preserved"],"segments":[{"path":"briefs/2026-01.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":11}],"cve_meta":{"path":"output/cve-metadata.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"},"changelog":{"path":"output/changelog.json"}} `)
+	bodies[feedrelease.ManifestPath] = raw
+	e := entries[feedrelease.ManifestPath]
+	e.Ref = ref(raw)
+	entries[feedrelease.ManifestPath] = e
+	bodies["output/cve-metadata.json"] = envelope("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")
+	entries["output/cve-metadata.json"] = feedstore.Entry{Ref: ref(bodies["output/cve-metadata.json"]), Kind: "encrypted-envelope", MediaType: "application/json"}
+	head := f.snapshot(t, feedstore.Feed, 2, entries, bodies)
+	f.mu.Lock()
+	f.reads = nil
+	f.mu.Unlock()
+	w := request(h, "GET", "/api/v1/releases/latest")
+	if w.Code != 200 {
+		t.Fatalf("legacy release: %d", w.Code)
+	}
+	var latest struct {
+		Assets []struct {
+			Name string `json:"name"`
+			URL  string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &latest); err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Assets) != 4 {
+		t.Fatal(w.Body.String())
+	}
+	f.mu.Lock()
+	for _, key := range f.reads {
+		for p, e := range entries {
+			if p != feedrelease.ManifestPath && key == object(feedstore.Feed, e.Ref) {
+				t.Errorf("latest fetched asset body %s", p)
+			}
+		}
+	}
+	f.mu.Unlock()
+	canonical := map[string]string{"manifest.json": "output/manifest.json", "2026-01.json": "output/briefs/2026-01.json", "cve-metadata.json": "output/cve-metadata.json", "changelog.json": "output/changelog.json"}
+	for _, a := range latest.Assets {
+		p, ok := canonical[a.Name]
+		if !ok {
+			t.Fatalf("unexpected asset %s", a.Name)
+		}
+		want := "https://feed.example" + snapshotURL(head, p)
+		if a.URL != want {
+			t.Fatalf("URL %q != %q", a.URL, want)
+		}
+		u, err := url.Parse(a.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		download := request(h, "GET", u.RequestURI())
+		if download.Code != 200 || !bytes.Equal(download.Body.Bytes(), bodies[p]) {
+			t.Fatalf("%s: %d %q", p, download.Code, download.Body.String())
+		}
+	}
+	// Canonical historical routes do not need a readable mutable head and never
+	// publish aliases for the old manifest's output/ spelling a second time.
+	f.put("public-catalog/feed/head/current.json", []byte("invalid"))
+	for _, p := range []string{"output/cve-metadata.json", "output/changelog.json"} {
+		w = request(h, "GET", snapshotURL(head, p))
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), bodies[p]) {
+			t.Fatal(p, w.Code)
+		}
+	}
+	if w = request(h, "GET", snapshotURL(head, "output/output/changelog.json")); w.Code != 404 {
+		t.Fatal("legacy alias exposed", w.Code)
+	}
+}
+
+func TestLegacyManifestHTTPRejectsNestedOptionalFallback(t *testing.T) {
+	f, h, _, entries, bodies := setup(t)
+	raw := bytes.Replace(bodies[feedrelease.ManifestPath], []byte(`"path":"changelog.json"`), []byte(`"path":"output/changelog.json"`), 1)
+	bodies[feedrelease.ManifestPath] = raw
+	e := entries[feedrelease.ManifestPath]
+	e.Ref = ref(raw)
+	entries[feedrelease.ManifestPath] = e
+	entries["output/output/changelog.json"] = entries["output/changelog.json"]
+	bodies["output/output/changelog.json"] = bodies["output/changelog.json"]
+	delete(entries, "output/changelog.json")
+	delete(bodies, "output/changelog.json")
+	f.snapshot(t, feedstore.Feed, 2, entries, bodies)
+	w := request(h, "GET", "/api/v1/releases/latest")
+	if w.Code != 503 || w.Body.Len() != 0 || w.Header().Get("ETag") != "" {
+		t.Fatal(w.Code, w.Header(), w.Body.String())
+	}
+}

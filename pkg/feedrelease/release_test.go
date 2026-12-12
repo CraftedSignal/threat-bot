@@ -184,3 +184,100 @@ func TestLatestRejectsOverflowAndPreservesEscapedNames(t *testing.T) {
 		}
 	}
 }
+
+// The historical optional-path spelling is literal. Checksums are the SHA-256
+// of the fixed 184-byte envelope fixture, independently calculated before use.
+const legacyManifest = ` {"version":"e78-compatible","ids":{"unchanged":["one"]},"segments":[{"path":"briefs/2026-01.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":11},{"path":"briefs/2026-02.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":2}],"cve_meta":{"path":"output/cve-metadata.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"},"changelog":{"path":"output/changelog.json"}} `
+
+func (f *fixture) setManifest(raw string) {
+	f.bodies[ManifestPath] = []byte(raw)
+	e := f.entries[ManifestPath]
+	e.Ref = feedstore.Ref{SHA256: hash([]byte(raw)), Size: int64(len(raw))}
+	f.entries[ManifestPath] = e
+}
+func legacyFixture() *fixture {
+	f := manifestFixture()
+	f.entries["output/cve-metadata.json"] = f.entries["output/cve-meta.json"]
+	f.bodies["output/cve-metadata.json"] = f.bodies["output/cve-meta.json"]
+	delete(f.entries, "output/cve-meta.json")
+	delete(f.bodies, "output/cve-meta.json")
+	f.setManifest(legacyManifest)
+	return f
+}
+func TestLegacyOptionalPathsSelectOnceAndPreserveManifest(t *testing.T) {
+	for _, relative := range []bool{false, true} {
+		t.Run(fmt.Sprint("relative=", relative), func(t *testing.T) {
+			f := legacyFixture()
+			if relative {
+				f.setManifest(strings.ReplaceAll(legacyManifest, `"path":"output/`, `"path":"`))
+			}
+			selection, err := Validate(context.Background(), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(selection.Manifest) != string(f.bodies[ManifestPath]) {
+				t.Fatal("manifest bytes changed")
+			}
+			var paths []string
+			for _, a := range selection.Assets {
+				paths = append(paths, a.Path)
+			}
+			if fmt.Sprint(paths) != "[output/manifest.json output/briefs/2026-01.json output/briefs/2026-02.json output/cve-metadata.json output/changelog.json]" {
+				t.Fatal(paths)
+			}
+			if fmt.Sprint(f.resolved) != "[output/manifest.json]" {
+				t.Fatalf("fetched optional bodies: %v", f.resolved)
+			}
+		})
+	}
+}
+func TestLegacyPathNormalizationRejectsAliasesAndDoubledPrefixes(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"CVE doubled", `"path":"output/cve-metadata.json"`, `"path":"output/output/cve-metadata.json"`},
+		{"changelog doubled", `"path":"output/changelog.json"`, `"path":"output/output/changelog.json"`},
+		{"segment prefix", `"path":"briefs/2026-01.json"`, `"path":"output/briefs/2026-01.json"`},
+		{"CVE legacy alias", `"path":"output/cve-metadata.json"`, `"path":"output/briefs/2026-01.json"`},
+		{"CVE relative alias", `"path":"output/cve-metadata.json"`, `"path":"briefs/2026-01.json"`},
+		{"changelog alias", `"path":"output/changelog.json"`, `"path":"cve-metadata.json"`},
+		{"basename collision", `"path":"output/cve-metadata.json"`, `"path":"other/2026-01.json"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := legacyFixture()
+			f.setManifest(strings.Replace(legacyManifest, tc.from, tc.to, 1))
+			// Decoys make the former unconditional output/ prepend resolve successfully;
+			// unsafe aliases must be rejected even when nested keys happen to exist.
+			for _, p := range []string{"output/output/cve-metadata.json", "output/output/output/cve-metadata.json", "output/output/briefs/2026-01.json", "output/other/2026-01.json"} {
+				f.entries[p] = f.entries["output/cve-metadata.json"]
+			}
+			for _, p := range []string{"output/output/changelog.json", "output/output/output/changelog.json"} {
+				f.entries[p] = f.entries["output/changelog.json"]
+			}
+			if _, err := Validate(context.Background(), f); err == nil {
+				t.Fatal("accepted optional/segment path alias")
+			}
+		})
+	}
+}
+
+func TestLegacyOptionalPathsRemainOpaqueWithoutFallback(t *testing.T) {
+	t.Run("percent remains literal", func(t *testing.T) {
+		f := legacyFixture()
+		f.setManifest(strings.Replace(legacyManifest, `"path":"output/cve-metadata.json"`, `"path":"output/cve%2b.json"`, 1))
+		f.entries["output/cve%2b.json"] = f.entries["output/cve-metadata.json"]
+		selection, err := Validate(context.Background(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if selection.Assets[3].Path != "output/cve%2b.json" {
+			t.Fatal("decoded literal percent filename")
+		}
+	})
+	t.Run("missing canonical rejects nested decoy", func(t *testing.T) {
+		f := legacyFixture()
+		f.entries["output/output/cve-metadata.json"] = f.entries["output/cve-metadata.json"]
+		delete(f.entries, "output/cve-metadata.json")
+		if _, err := Validate(context.Background(), f); err == nil {
+			t.Fatal("fell back to nested optional path")
+		}
+	})
+}

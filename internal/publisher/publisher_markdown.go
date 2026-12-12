@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/mitre"
 	feedcontract "github.com/craftedsignal/threat-bot/pkg/publicfeed"
 	"gopkg.in/yaml.v3"
@@ -688,6 +689,9 @@ func (s *backfillSelection) missing() []string {
 // A directory-listed segment is required input for a complete maintenance
 // pass. Treat a concurrent deletion just like a read/decryption failure.
 func (p *Publisher) readMaintenanceSegment(path string) (*SegmentContent, error) {
+	if _, err := feedsegment.Parse(strings.TrimPrefix(path, "output/")); err != nil {
+		return nil, err
+	}
 	raw, _, err := p.fetchJSONFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -880,7 +884,10 @@ func (p *Publisher) publishBriefMarkdown(b BundleBrief) error {
 		}
 		err := p.putMarkdownFile(path, md, sha, msg)
 		if err == nil {
-			p.afterPublicationCommit(func() { p.notePublicBriefPushed(rendered, time.Now()) })
+			// Publication metadata needs only identity/date; retaining rendered here
+			// would keep every paid body alive until the operation commits.
+			publicIdentity := BundleBrief{ID: rendered.ID, PublishedAt: rendered.PublishedAt}
+			p.afterPublicationCommit(func() { p.notePublicBriefPushed(publicIdentity, time.Now()) })
 			return nil
 		}
 		lastErr = err

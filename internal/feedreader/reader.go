@@ -92,6 +92,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = h.snapshot(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		failure(w, http.StatusNotFound)
+	case r.URL.Path == "/stix":
+		redirect(w, r, "/stix/")
 	case r.URL.Path == "/stix.json" || strings.HasPrefix(r.URL.Path, "/stix/"):
 		err = h.stix(w, r)
 	default:

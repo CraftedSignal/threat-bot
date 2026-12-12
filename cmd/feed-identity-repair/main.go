@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/publisher"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"gopkg.in/yaml.v3"
 )
 
@@ -321,11 +322,8 @@ func sameTime(a, b string) bool {
 }
 
 func isMonthlySegment(path string) bool {
-	if !strings.HasPrefix(path, "briefs/") || !strings.HasSuffix(path, ".json") {
-		return false
-	}
-	_, err := time.Parse("2006-01", strings.TrimSuffix(strings.TrimPrefix(path, "briefs/"), ".json"))
-	return err == nil
+	parsed, err := feedsegment.Parse(path)
+	return err == nil && parsed.Month != ""
 }
 
 func sortedKeys[T any](values map[string]T) []string {

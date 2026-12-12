@@ -3,14 +3,16 @@ package publisher
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"regexp"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"sort"
 	"time"
 )
 
 // SegmentManifest is the top-level index of all monthly brief segments.
 type SegmentManifest struct {
+	extra           map[string]json.RawMessage
 	Version         string              `json:"version,omitempty"`
 	Segments        []SegmentEntry      `json:"segments"`
 	CVEMeta         *CVEMetaEntry       `json:"cve_meta,omitempty"`
@@ -21,6 +23,7 @@ type SegmentManifest struct {
 
 // SegmentEntry describes a single monthly segment file.
 type SegmentEntry struct {
+	extra        map[string]json.RawMessage
 	Path         string `json:"path"`
 	Checksum     string `json:"checksum,omitempty"`
 	BriefCount   int    `json:"brief_count"`
@@ -29,6 +32,7 @@ type SegmentEntry struct {
 
 // CVEMetaEntry points to the shared CVE metadata file.
 type CVEMetaEntry struct {
+	extra           map[string]json.RawMessage
 	Path            string `json:"path"`
 	Checksum        string `json:"checksum,omitempty"`
 	LastEPSSRefresh string `json:"last_epss_refresh,omitempty"`
@@ -36,6 +40,7 @@ type CVEMetaEntry struct {
 
 // ChangelogEntry is a reference to the changelog file.
 type ChangelogEntry struct {
+	extra map[string]json.RawMessage
 	Path  string `json:"path"`
 	Since string `json:"since,omitempty"`
 }
@@ -117,7 +122,7 @@ func (m *SegmentManifest) AddBrief(brief BundleBrief) {
 	if err != nil {
 		ts = time.Now().UTC()
 	}
-	key := SegmentKey(ts)
+	key := m.monthWriteKey(SegmentKey(ts))
 	m.briefsBySegment[key] = append(m.briefsBySegment[key], brief)
 
 	// Upsert into Segments so existing entries for other years are preserved.
@@ -156,7 +161,22 @@ func (m *SegmentManifest) AddBriefToSegment(key string, brief BundleBrief) {
 }
 
 // monthlySegmentPath matches the current segment layout (briefs/YYYY-MM.json).
-var monthlySegmentPath = regexp.MustCompile(`^briefs/\d{4}-\d{2}\.json$`)
+type currentSegmentMatcher struct{}
+
+func (currentSegmentMatcher) MatchString(name string) bool {
+	p, err := feedsegment.Parse(name)
+	return err == nil && p.Month != ""
+}
+
+var monthlySegmentPath currentSegmentMatcher
+
+func logicalSegmentMonth(key string) string {
+	p, err := feedsegment.Parse(segmentPath(key))
+	if err != nil {
+		return ""
+	}
+	return p.Month
+}
 
 // PruneLegacySegments drops pre-migration manifest entries (yearly
 // briefs/YYYY.json). Their briefs were redistributed into monthly segments,

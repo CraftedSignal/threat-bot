@@ -228,7 +228,7 @@ func validateRepairBrief(brief BundleBrief, key string) error {
 	if err != nil {
 		return fmt.Errorf("brief %q in segment %s has invalid published_at: %w", brief.ID, key, err)
 	}
-	if SegmentKey(published) != key {
+	if SegmentKey(published) != logicalSegmentMonth(key) {
 		return fmt.Errorf("brief %q published in %s is stored in segment %s", brief.ID, SegmentKey(published), key)
 	}
 	if err := validateRevisionMetadata(brief); err != nil {

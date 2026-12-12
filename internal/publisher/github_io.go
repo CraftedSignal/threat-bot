@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"io"
 	"net"
 	"net/http"
@@ -319,6 +320,9 @@ func (p *Publisher) fetchManifest() (*SegmentManifest, string, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, "", fmt.Errorf("parsing manifest: %w", err)
 	}
+	if err := validateSegmentLayout(m.Segments); err != nil {
+		return nil, "", err
+	}
 	// Initialize the internal map from the deserialized segments.
 	if m.briefsBySegment == nil {
 		m.briefsBySegment = make(map[string][]BundleBrief)
@@ -359,7 +363,11 @@ func (p *Publisher) fetchChangelog() (*Changelog, string, error) {
 func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifiedSegments map[string]bool, digestsBySegment map[string][]BundleDigest) error {
 	var legacy []SegmentEntry
 	for _, seg := range manifest.Segments {
-		if !monthlySegmentPath.MatchString(seg.Path) {
+		parsed, err := feedsegment.Parse(seg.Path)
+		if err != nil {
+			return err
+		}
+		if parsed.Month == "" {
 			legacy = append(legacy, seg)
 		}
 	}
@@ -374,9 +382,21 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			return ids, nil
 		}
 		ids := make(map[string]bool)
-		existing, _, err := p.fetchSegment("output/" + segmentPath(key))
-		if err != nil {
-			return nil, err
+		existing := &SegmentContent{}
+		for _, entry := range manifest.Segments {
+			parsed, parseErr := feedsegment.Parse(entry.Path)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if parsed.Month != key {
+				continue
+			}
+			part, _, fetchErr := p.fetchSegment("output/" + entry.Path)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			existing.Briefs = append(existing.Briefs, part.Briefs...)
+			existing.Digests = append(existing.Digests, part.Digests...)
 		}
 		for _, b := range existing.Briefs {
 			ids[b.ID] = true
@@ -419,7 +439,7 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			}
 			manifest.AddBrief(b)
 			ids[b.ID] = true
-			modifiedSegments[key] = true
+			modifiedSegments[manifest.monthWriteKey(key)] = true
 			moved++
 		}
 		for _, d := range content.Digests {
@@ -431,16 +451,24 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			if ids[d.ID] {
 				continue
 			}
-			digestsBySegment[key] = append(digestsBySegment[key], d)
-			manifest.EnsureSegment(key)
+			physical := manifest.monthWriteKey(key)
+			digestsBySegment[physical] = append(digestsBySegment[physical], d)
+			manifest.EnsureSegment(physical)
 			ids[d.ID] = true
-			modifiedSegments[key] = true
+			modifiedSegments[physical] = true
 			moved++
 		}
 		p.logger.Info("redistributed legacy segment", "path", seg.Path, "moved", moved)
 	}
 
 	if removed := manifest.PruneLegacySegments(); len(removed) > 0 {
+		if p.publication != nil {
+			for _, name := range removed {
+				if err := p.stageGitDelete("output/" + name); err != nil {
+					return err
+				}
+			}
+		}
 		p.logger.Info("pruned legacy segment entries from manifest", "paths", removed)
 	}
 	return nil
@@ -499,7 +527,7 @@ func (p *Publisher) listUnlistedMonthlySegments(manifest *SegmentManifest) error
 			return manifest.Segments[i].Path < manifest.Segments[j].Path
 		})
 	}
-	return nil
+	return validateSegmentLayout(manifest.Segments)
 }
 
 // ensureBriefLocations backfills the manifest's ID index once from the
@@ -556,6 +584,9 @@ func (p *Publisher) fetchSegment(path string) (*SegmentContent, string, error) {
 // fetchManifestSegment requires a manifest-listed segment to exist and match
 // its exact byte checksum and decrypted brief count.
 func (p *Publisher) fetchManifestSegment(entry SegmentEntry) (*SegmentContent, string, error) {
+	if _, err := feedsegment.Parse(entry.Path); err != nil {
+		return nil, "", err
+	}
 	path := "output/" + entry.Path
 	raw, sha, err := p.fetchJSONFile(path)
 	if err != nil {

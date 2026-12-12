@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
@@ -87,37 +87,44 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 		return fmt.Errorf("fetching changelog: %w", err)
 	}
 
+	if err := requireCurrentSegments(manifest.Segments); err != nil {
+		return err
+	}
 	scores := make(map[string]CVEScore)
 	modifiedSegments := 0
-	now := bundleTimestamp()
-	for i := range manifest.Segments {
-		seg := &manifest.Segments[i]
+	runTime := p.publicationTime()
+	now := runTime.Format(time.RFC3339)
+	for _, selected := range slices.Clone(manifest.Segments) {
+		seg := &selected
 		segContent, segSHA, fetchErr := p.fetchManifestSegment(*seg)
 		if fetchErr != nil {
 			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
-		if refreshSegmentEPSS(segContent, epssCache, kev, cfg.MinScoreDelta, changelog) {
-			// Extract key from path: "briefs/YYYY-MM.json" -> "YYYY-MM"
-			key := strings.TrimSuffix(strings.TrimPrefix(seg.Path, "briefs/"), ".json")
-			encrypted, encErr := EncryptSegment(segContent, bundleVersion(), now, p.publicKey)
-			if encErr != nil {
-				return fmt.Errorf("encrypting segment %s: %w", key, encErr)
+		if refreshSegmentEPSSAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime) {
+			key := physicalSegmentKey(seg.Path)
+			if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
+				return fmt.Errorf("writing EPSS segment %s: %w", key, err)
+			}
+			for _, brief := range segContent.Briefs {
+				// Only existing approved public documents are refreshed. Suppressed
+				// historical records have no public document to mutate.
+				existing, _, readErr := p.fetchJSONFile(publicMarkdownPath(brief))
+				if readErr != nil {
+					return readErr
+				}
+				if len(existing) > 0 {
+					if err := p.publishBriefMarkdown(brief); err != nil {
+						return fmt.Errorf("required EPSS Markdown %s: %w", brief.ID, err)
+					}
+				}
 			}
 
-			commitMsg := fmt.Sprintf("chore: EPSS refresh segment %s", key)
-			checksum, err := p.putFile("output/"+seg.Path, encrypted, segSHA, commitMsg)
-			if err != nil {
-				return fmt.Errorf("pushing segment %s: %w", key, err)
-			}
-
-			// Update manifest segment entry with new checksum.
-			seg.Checksum = checksum
-			seg.BriefCount = len(segContent.Briefs)
-			seg.LastModified = now
 			modifiedSegments++
 		}
-		addCVEScores(scores, segContent.Briefs)
+		if err := addCVEScores(scores, segContent.Briefs); err != nil {
+			return err
+		}
 	}
 
 	if modifiedSegments == 0 {
@@ -145,7 +152,11 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err != nil {
 		return fmt.Errorf("pushing CVE metadata: %w", err)
 	}
-	manifest.CVEMeta = &CVEMetaEntry{
+	var cveExtensions map[string]json.RawMessage
+	if manifest.CVEMeta != nil {
+		cveExtensions = manifest.CVEMeta.extra
+	}
+	manifest.CVEMeta = &CVEMetaEntry{extra: cveExtensions,
 		Path:     cveMetadataPath,
 		Checksum: cveChecksum,
 	}
@@ -156,7 +167,11 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 		return fmt.Errorf("pushing changelog: %w", err)
 	}
 	if len(changelog.Entries) > 0 {
-		manifest.ChangelogRef = &ChangelogEntry{
+		var changelogExtensions map[string]json.RawMessage
+		if manifest.ChangelogRef != nil {
+			changelogExtensions = manifest.ChangelogRef.extra
+		}
+		manifest.ChangelogRef = &ChangelogEntry{extra: changelogExtensions,
 			Path:  changelogPath,
 			Since: changelog.Entries[0].Timestamp,
 		}
@@ -167,6 +182,9 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 		return fmt.Errorf("pushing manifest: %w", err)
 	}
 
+	if err := p.PublishSTIXBundle(); err != nil {
+		return fmt.Errorf("required EPSS STIX: %w", err)
+	}
 	logger.Info("EPSS refresh complete", "modified_segments", modifiedSegments)
 	return nil
 }
@@ -175,8 +193,13 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 // one segment, recomputing the priority of every brief whose CVE scores moved,
 // and reports whether any brief changed.
 func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog) bool {
+	return refreshSegmentEPSSAt(segContent, epssCache, kev, minScoreDelta, changelog, time.Now())
+}
+
+func refreshSegmentEPSSAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) bool {
 	segModified := false
 	for i, brief := range segContent.Briefs {
+		segContent.Briefs[i].CVEs = slices.Clone(brief.CVEs)
 		briefChanged := false
 		for j, cve := range brief.CVEs {
 			epssScore, found := epssCache.Lookup(cve.ID)
@@ -237,6 +260,24 @@ func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache
 			segContent.Briefs[i].PriorityScore = totalScore
 			segContent.Briefs[i].PrioritySignals = allSignals
 
+			current := NormalizePublicationMetadata(segContent.Briefs[i])
+			previous := NormalizePublicationMetadata(brief)
+			current.Revision = previous.Revision + 1
+			current.RevisionHistory = slices.Clone(previous.RevisionHistory)
+			state, _ := publicationStateJSON(current)
+			revisionAt := refreshedAt.UTC().Truncate(time.Second)
+			floor, _ := time.Parse(time.RFC3339Nano, previous.PublishedAt)
+			if n := len(previous.RevisionHistory); n > 0 {
+				last, _ := time.Parse(time.RFC3339Nano, previous.RevisionHistory[n-1].At)
+				if last.After(floor) {
+					floor = last
+				}
+			}
+			if !revisionAt.After(floor) {
+				revisionAt = floor.UTC().Truncate(time.Second).Add(time.Second)
+			}
+			current.RevisionHistory = append(current.RevisionHistory, BundleRevision{Revision: current.Revision, At: revisionAt.Format(time.RFC3339), Checksum: "sha256:" + ComputeChecksum(state), Summary: "Refreshed derived CVE risk data", ChangedFields: []string{"cves", "priority", "priority_score", "priority_signals"}, Maintenance: true})
+			segContent.Briefs[i] = current
 			changelog.RecordUpdate(brief.ID, []string{"cves.epss", "priority"})
 			segModified = true
 		}
@@ -245,10 +286,13 @@ func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache
 }
 
 // addCVEScores records the scores of every CVE the briefs carry. A CVE that
-// appears in several briefs keeps the scores of the last one recorded.
-func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) {
+// appears in several briefs must have the same accepted refreshed risk data.
+func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) error {
 	for _, brief := range briefs {
 		for _, cve := range brief.CVEs {
+			if previous, ok := scores[cve.ID]; ok && (previous.EPSS != cve.EPSS || previous.EPSSPercentile != cve.EPSSPercentile || previous.KEV != cve.KEV) {
+				return fmt.Errorf("accepted CVE risk data conflicts across briefs: %s", cve.ID)
+			}
 			scores[cve.ID] = CVEScore{
 				EPSS:           cve.EPSS,
 				EPSSPercentile: cve.EPSSPercentile,
@@ -257,4 +301,5 @@ func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) {
 			}
 		}
 	}
+	return nil
 }

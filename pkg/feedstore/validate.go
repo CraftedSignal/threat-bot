@@ -36,7 +36,7 @@ func verify(r Ref, b []byte, limit int64) error {
 	return nil
 }
 func validPath(p string) error {
-	if p == "" || len(p) > 4096 || !utf8.ValidString(p) || strings.ContainsAny(p, "\\\x00%") || strings.HasPrefix(p, "/") || path.Clean(p) != p {
+	if p == "" || len(p) > 4096 || !utf8.ValidString(p) || strings.ContainsAny(p, "\\\x00") || strings.HasPrefix(p, "/") || path.Clean(p) != p {
 		return fmt.Errorf("invalid path %q", p)
 	}
 	for _, s := range strings.Split(p, "/") {

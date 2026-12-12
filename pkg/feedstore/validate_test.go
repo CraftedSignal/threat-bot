@@ -16,7 +16,7 @@ func TestReferenceAndPaths(t *testing.T) {
 			t.Fatalf("accepted %q", b)
 		}
 	}
-	for _, p := range []string{"", "/a", "../a", "a/../b", "a\\b", "a%2fb", "a\x00b", "a//b"} {
+	for _, p := range []string{"", "/a", "../a", "a/../b", "a\\b", "a\x00b", "a//b"} {
 		if validPath(p) == nil {
 			t.Errorf("accepted %q", p)
 		}

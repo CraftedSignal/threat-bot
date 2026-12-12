@@ -645,3 +645,32 @@ func TestFenceReadbackFailureReportsCause(t *testing.T) {
 		})
 	}
 }
+
+func TestWebOpaqueUnicodeAndPercentPathsRoundTrip(t *testing.T) {
+	srv := httptest.NewServer(&memoryGCS{})
+	defer srv.Close()
+	s, _ := NewTestStore("test", srv.URL, func(context.Context) (string, error) { return "test", nil }, srv.Client())
+	ctx := context.Background()
+	feed, err := s.Commit(ctx, Feed, nil, 0, Operation{ID: "feed", PayloadSHA256: strings.Repeat("1", 64)}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"actors/jorge-gonzález-milla/index.html", "cpes/cpe2.3aiubendaall-in-one_compliance_for_gdpr_/_ccpa_cookie_consent_%2b_morewordpress/index.html", "literal/%2e%2e/file.html"}
+	changes := make([]Change, 0, len(paths))
+	for _, p := range paths {
+		changes = append(changes, Change{Path: p, Data: []byte(p), MediaType: "text/html", Kind: "rendered-asset"})
+	}
+	web, err := s.Commit(ctx, Web, nil, 0, Operation{ID: "web", PayloadSHA256: strings.Repeat("2", 64)}, &Source{Sequence: 1, Root: feed.Root}, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		_, b, err := s.Resolve(ctx, Web, web.Root, p)
+		if err != nil || string(b) != p {
+			t.Fatalf("resolve %q: %q %v", p, b, err)
+		}
+	}
+	if _, _, err = s.Resolve(ctx, Web, web.Root, "literal/../file.html"); err == nil {
+		t.Fatal("accepted dot-component traversal")
+	}
+}

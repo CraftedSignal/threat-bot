@@ -12,6 +12,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY pkg ./pkg
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -tags timetzdata -ldflags="-s -w -X main.version=${VERSION} -X main.revision=${REVISION}" -o /threat-bot ./cmd/threat-bot \
+    && GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -tags timetzdata -ldflags="-s -w" -o /feed-reader ./cmd/feed-reader \
     && test -s /etc/ssl/certs/ca-certificates.crt \
     && mkdir -p /runtime/etc /runtime/app /runtime/data \
     && printf 'threat-bot:x:1000:1000::/app:/sbin/nologin\n' > /runtime/etc/passwd \
@@ -28,6 +29,7 @@ LABEL org.opencontainers.image.source="https://github.com/CraftedSignal/threat-b
 COPY --from=builder /runtime/ /
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder --chmod=755 /threat-bot /app/threat-bot
+COPY --from=builder --chmod=755 /feed-reader /app/feed-reader
 COPY LICENSE /usr/share/licenses/threat-bot/
 COPY internal/scraper/jetstream_zstd_dictionary.LICENSE /usr/share/licenses/jetstream/LICENSE
 WORKDIR /app

@@ -53,17 +53,109 @@ type Selection struct {
 // The selection view deliberately omits domain fields. Original bytes, including
 // unknown future fields and brief identities/counts, are retained without rewriting.
 type wireAsset struct {
-	Path     string `json:"path"`
-	Checksum string `json:"checksum"`
+	Path     string
+	Checksum string
 }
 type wireSegment struct {
 	wireAsset
-	Count *int64 `json:"brief_count"`
+	Count *int64
 }
 type wireManifest struct {
-	Segments  []wireSegment `json:"segments"`
-	CVE       *wireAsset    `json:"cve_meta"`
-	Changelog *wireAsset    `json:"changelog"`
+	Segments  []wireSegment
+	CVE       *wireAsset
+	Changelog *wireAsset
+}
+
+// Selection keys are exact, unlike encoding/json's case-insensitive struct
+// matching. Unknown fields (including case variants) never supply or override
+// canonical keys in the original manifest served to consumers.
+func selectionObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, err
+	}
+	if object == nil {
+		return nil, fmt.Errorf("invalid selection object")
+	}
+	return object, nil
+}
+func selectionString(object map[string]json.RawMessage, key string, required bool) (string, error) {
+	raw, present := object[key]
+	if !present {
+		if required {
+			return "", fmt.Errorf("missing selection %s", key)
+		}
+		return "", nil
+	}
+	var value *string
+	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+		return "", fmt.Errorf("invalid selection %s", key)
+	}
+	return *value, nil
+}
+func decodeAsset(object map[string]json.RawMessage, checksumRequired bool) (wireAsset, error) {
+	var a wireAsset
+	var err error
+	a.Path, err = selectionString(object, "path", true)
+	if err != nil {
+		return a, err
+	}
+	a.Checksum, err = selectionString(object, "checksum", checksumRequired)
+	return a, err
+}
+func decodeSelection(raw []byte) (wireManifest, error) {
+	var m wireManifest
+	object, err := selectionObject(raw)
+	if err != nil {
+		return m, err
+	}
+	segments, exists := object["segments"]
+	if !exists {
+		return m, fmt.Errorf("missing selection segments")
+	}
+	var list []json.RawMessage
+	if err = json.Unmarshal(segments, &list); err != nil {
+		return m, err
+	}
+	for _, rawSegment := range list {
+		segment, err := selectionObject(rawSegment)
+		if err != nil {
+			return m, err
+		}
+		a, err := decodeAsset(segment, true)
+		if err != nil {
+			return m, err
+		}
+		count, exists := segment["brief_count"]
+		if !exists {
+			return m, fmt.Errorf("missing selection brief_count")
+		}
+		var n *int64
+		if err = json.Unmarshal(count, &n); err != nil {
+			return m, err
+		}
+		m.Segments = append(m.Segments, wireSegment{wireAsset: a, Count: n})
+	}
+	for _, optional := range []struct {
+		key              string
+		target           **wireAsset
+		checksumRequired bool
+	}{{"cve_meta", &m.CVE, true}, {"changelog", &m.Changelog, false}} {
+		value, present := object[optional.key]
+		if !present || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			continue
+		}
+		fields, err := selectionObject(value)
+		if err != nil {
+			return m, err
+		}
+		asset, err := decodeAsset(fields, optional.checksumRequired)
+		if err != nil {
+			return m, err
+		}
+		*optional.target = &asset
+	}
+	return m, nil
 }
 
 func Validate(ctx context.Context, r Resolver) (Selection, error) {
@@ -85,8 +177,8 @@ func Validate(ctx context.Context, r Resolver) (Selection, error) {
 	if err = StrictJSON(raw); err != nil {
 		return z, err
 	}
-	var m wireManifest
-	if err = json.Unmarshal(raw, &m); err != nil {
+	m, err := decodeSelection(raw)
+	if err != nil {
 		return z, err
 	}
 	if len(m.Segments) == 0 {

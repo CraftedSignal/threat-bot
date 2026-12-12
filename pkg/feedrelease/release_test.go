@@ -281,3 +281,93 @@ func TestLegacyOptionalPathsRemainOpaqueWithoutFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectionIgnoresCaseVariantTopLevelKeys(t *testing.T) {
+	for _, unknown := range []string{
+		`"Segments":[{"path":"other.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":1}]`,
+		`"CVE_META":null`, `"Changelog":null`, `"SEGMENTS":"unknown future value"`,
+	} {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after=%v", strings.SplitN(unknown, ":", 2)[0], after), func(t *testing.T) {
+				f := manifestFixture()
+				f.entries["output/other.json"] = f.entries["output/cve-meta.json"]
+				raw := strings.TrimSpace(string(f.bodies[ManifestPath]))
+				if after {
+					raw = strings.TrimSuffix(raw, "}") + "," + unknown + "}"
+				} else {
+					raw = "{" + unknown + "," + strings.TrimPrefix(raw, "{")
+				}
+				f.setManifest(raw)
+				selection, err := Validate(context.Background(), f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var paths []string
+				for _, a := range selection.Assets {
+					paths = append(paths, a.Path)
+				}
+				if fmt.Sprint(paths) != "[output/manifest.json output/briefs/2026-01.json output/briefs/2026-02.json output/cve-meta.json output/changelog.json]" {
+					t.Fatalf("unknown case variant altered canonical selection: %v", paths)
+				}
+				if string(selection.Manifest) != raw {
+					t.Fatal("manifest bytes changed")
+				}
+			})
+		}
+	}
+}
+func TestSelectionIgnoresCaseVariantNestedKeys(t *testing.T) {
+	segment := `{"path":"briefs/2026-01.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":11}`
+	cve := `{"path":"cve-meta.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"}`
+	changelog := `{"path":"changelog.json"}`
+	for _, tc := range []struct{ name, object, unknown string }{
+		{"segment path", segment, `"Path":"other.json"`},
+		{"segment checksum", segment, `"Checksum":"bad"`},
+		{"segment count", segment, `"Brief_Count":-1`},
+		{"CVE path", cve, `"PATH":"other.json"`},
+		{"CVE checksum", cve, `"CHECKSUM":"bad"`},
+		{"changelog path", changelog, `"Path":"other.json"`},
+		{"changelog checksum", changelog, `"Checksum":"unknown"`},
+	} {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after=%v", tc.name, after), func(t *testing.T) {
+				f := manifestFixture()
+				f.entries["output/other.json"] = f.entries["output/cve-meta.json"]
+				replacement := "{" + tc.unknown + "," + strings.TrimPrefix(tc.object, "{")
+				if after {
+					replacement = strings.TrimSuffix(tc.object, "}") + "," + tc.unknown + "}"
+				}
+				raw := strings.Replace(string(f.bodies[ManifestPath]), tc.object, replacement, 1)
+				f.setManifest(raw)
+				selection, err := Validate(context.Background(), f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(selection.Assets) != 5 || selection.Assets[1].Path != "output/briefs/2026-01.json" || selection.Assets[3].Path != "output/cve-meta.json" || selection.Assets[4].Path != "output/changelog.json" {
+					t.Fatalf("nested case variant altered canonical selection: %v", selection.Assets)
+				}
+				if string(selection.Manifest) != raw {
+					t.Fatal("manifest bytes changed")
+				}
+			})
+		}
+	}
+}
+func TestSelectionCaseVariantsCannotSupplyRequiredKeys(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"segments", `"segments":`, `"Segments":`},
+		{"segment path", `"path":"briefs/2026-01.json"`, `"Path":"briefs/2026-01.json"`},
+		{"segment checksum", `"checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"`, `"Checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"`},
+		{"segment count", `"brief_count":11`, `"Brief_Count":11`},
+		{"CVE path", `"path":"cve-meta.json"`, `"Path":"cve-meta.json"`},
+		{"changelog path", `"path":"changelog.json"`, `"Path":"changelog.json"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := manifestFixture()
+			f.setManifest(strings.Replace(string(f.bodies[ManifestPath]), tc.from, tc.to, 1))
+			if _, err := Validate(context.Background(), f); err == nil {
+				t.Fatal("case variant supplied missing canonical field")
+			}
+		})
+	}
+}

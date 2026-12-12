@@ -790,3 +790,37 @@ func TestLegacyManifestHTTPRejectsNestedOptionalFallback(t *testing.T) {
 		t.Fatal(w.Code, w.Header(), w.Body.String())
 	}
 }
+
+func TestCaseVariantManifestHTTPSelectsCanonicalAssets(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		t.Run(fmt.Sprint("after=", after), func(t *testing.T) {
+			f, h, _, entries, bodies := setup(t)
+			canonical := strings.TrimSpace(string(bodies[feedrelease.ManifestPath]))
+			unknown := `"Segments":[{"path":"other.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":1}],"CHANGELOG":null`
+			raw := "{" + unknown + "," + strings.TrimPrefix(canonical, "{")
+			if after {
+				raw = strings.TrimSuffix(canonical, "}") + "," + unknown + "}"
+			}
+			bodies[feedrelease.ManifestPath] = []byte(raw)
+			e := entries[feedrelease.ManifestPath]
+			e.Ref = ref([]byte(raw))
+			entries[feedrelease.ManifestPath] = e
+			bodies["output/other.json"] = bodies["output/briefs/2026-01.json"]
+			entries["output/other.json"] = entries["output/briefs/2026-01.json"]
+			head := f.snapshot(t, feedstore.Feed, 2, entries, bodies)
+			w := request(h, "GET", "/api/v1/releases/latest")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "2026-01.json") || !strings.Contains(w.Body.String(), "changelog.json") || strings.Contains(w.Body.String(), "other.json") {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			for _, p := range []string{feedrelease.ManifestPath, "output/briefs/2026-01.json", "output/changelog.json"} {
+				w = request(h, "GET", snapshotURL(head, p))
+				if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), bodies[p]) {
+					t.Fatal(p, w.Code)
+				}
+			}
+			if w = request(h, "GET", snapshotURL(head, "output/other.json")); w.Code != 404 {
+				t.Fatal("unknown-key asset exposed", w.Code)
+			}
+		})
+	}
+}

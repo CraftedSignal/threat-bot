@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 // MaxBatchRequests bounds the requests and cached responses held per pipeline chunk.
@@ -58,6 +60,7 @@ type VertexBatch struct {
 	httpClient   *http.Client
 	logger       *slog.Logger
 	store        BatchJobStore
+	admission    *paidadmission.Gate
 }
 
 var _ batchRunner = (*VertexBatch)(nil)
@@ -156,6 +159,9 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 // submitNew reserves creation before the non-retried provider POST, then saves
 // its association. Submission is separate from collecting/accepting answers.
 func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob, error) {
+	if err := checkGate(b.admission); err != nil {
+		return nil, err
+	}
 	inputs := make([]vertexRequest, 0, len(reqs))
 	want := make(map[string]struct{}, len(reqs))
 	for _, r := range reqs {
@@ -178,6 +184,9 @@ func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob,
 	if err := b.upload(ctx, inputObject, inputs); err != nil {
 		return nil, fmt.Errorf("uploading batch input: %w", err)
 	}
+	if err := checkGate(b.admission); err != nil {
+		return nil, err
+	}
 	if b.store != nil {
 		if claimer, ok := b.store.(BatchJobClaimer); ok {
 			claimed, err := claimer.ClaimBatchJob(b.requestKeys(reqs), creationIntentPrefix+id)
@@ -191,7 +200,11 @@ func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob,
 	// No create request has been attempted yet. A cancellation observed at this
 	// boundary is demonstrably unsent, so release only our exact owned intent.
 	// After entering create, transport cancellation is ambiguous and stays held.
-	if err := ctx.Err(); err != nil {
+	boundaryErr := ctx.Err()
+	if boundaryErr == nil {
+		boundaryErr = checkGate(b.admission)
+	}
+	if err := boundaryErr; err != nil {
 		if b.store != nil {
 			if cleanup := swapBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, ""); cleanup != nil {
 				return nil, pendingRequests(reqs, errors.Join(err, cleanup))
@@ -201,6 +214,16 @@ func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob,
 	}
 	job, err := b.create(ctx, id, "gs://"+b.bucket+"/"+inputObject, "gs://"+b.bucket+"/"+outputPrefix)
 	if err != nil {
+		// The guarded HTTP boundary refused before sending a create. This is
+		// known unsent, unlike a transport failure after entering the request.
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			if b.store != nil {
+				if cleanup := swapBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, ""); cleanup != nil {
+					return nil, pendingRequests(reqs, errors.Join(err, cleanup))
+				}
+			}
+			return nil, err
+		}
 		if b.store != nil {
 			var he *HTTPError
 			if errors.As(err, &he) && he.StatusCode >= 400 && he.StatusCode < 500 {
@@ -256,6 +279,9 @@ func (w *countWriter) Write(p []byte) (int, error) {
 // size is counted in a first pass so the upload carries a Content-Length
 // instead of relying on chunked encoding.
 func (b *VertexBatch) upload(ctx context.Context, object string, inputs []vertexRequest) error {
+	if err := checkGate(b.admission); err != nil {
+		return err
+	}
 	var size countWriter
 	if err := writeBatchInput(&size, inputs); err != nil {
 		return err
@@ -275,6 +301,9 @@ func (b *VertexBatch) upload(ctx context.Context, object string, inputs []vertex
 	req.Header.Set("Content-Type", "application/jsonl")
 
 	// Not retried: the streamed body cannot be replayed.
+	if err := checkGate(b.admission); err != nil {
+		return err
+	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return &RequestError{Err: err}
@@ -306,7 +335,7 @@ func (b *VertexBatch) create(ctx context.Context, id, inputURI, outputPrefix str
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/locations/%s/batchPredictionJobs", b.host(), b.project, b.location)
 	var job batchJob
 	// Not retried: a create that failed in flight may still have started a job.
-	if err := b.call(ctx, http.MethodPost, endpoint, payload, false, &job); err != nil {
+	if err := b.call(withPaidAdmission(ctx, b.admission), http.MethodPost, endpoint, payload, false, &job); err != nil {
 		return nil, err
 	}
 	if job.Name == "" {
@@ -404,6 +433,9 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 	if retry {
 		resp, err = retryDo(b.httpClient, req)
 	} else {
+		if err = checkPaidAdmission(ctx); err != nil {
+			return err
+		}
 		resp, err = b.httpClient.Do(req)
 	}
 	if err != nil {

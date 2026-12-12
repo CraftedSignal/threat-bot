@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 const smokePrompt = `Return exactly this JSON object and no other text: {"ok":true}`
@@ -193,6 +195,9 @@ func (c *trackingClient) GenerateStructured(ctx context.Context, prompt, system 
 }
 
 func (c *trackingClient) record(err error) {
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		return
+	}
 	// A truncated, blocked or undecodable answer is a content outcome: the
 	// dependency answered. It must not flip readiness or log "unhealthy".
 	var finish *FinishReasonError

@@ -564,3 +564,84 @@ func TestStageRejectsOversize(t *testing.T) {
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func TestReconcileRejectsSkippedSequenceAtFenceShortcut(t *testing.T) {
+	for _, shortcut := range []string{"candidate", "base"} {
+		t.Run(shortcut, func(t *testing.T) {
+			srv := httptest.NewServer(&memoryGCS{})
+			defer srv.Close()
+			token := func(context.Context) (string, error) { return "test", nil }
+			s, _ := NewTestStore("test", srv.URL, token, srv.Client())
+			ctx := context.Background()
+			first, err := s.Commit(ctx, Feed, nil, 0, Operation{ID: "first", PayloadSHA256: strings.Repeat("a", 64)}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, g, err := s.ReadHead(ctx, Feed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := Operation{ID: "first", PayloadSHA256: strings.Repeat("a", 64)}
+			target := first.Root
+			if shortcut == "base" {
+				op = Operation{ID: "pending", PayloadSHA256: strings.Repeat("b", 64)}
+				blocked, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: failUpload{base: http.DefaultTransport, contains: "head/current.json"}})
+				if _, err = blocked.Commit(ctx, Feed, &h, g, op, nil, nil); !errors.Is(err, ErrUnknown) {
+					t.Fatalf("pending: %v", err)
+				}
+			}
+			malformed := Root{Schema: "feedstore-root-v1", Namespace: Feed, Sequence: 3, Previous: &target, Operation: Operation{ID: "later", PayloadSHA256: strings.Repeat("c", 64)}, Shards: map[string]Ref{}}
+			ref, err := s.writeMetadata(ctx, Feed, malformed, MaxMetadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := json.Marshal(Head{Schema: "feedstore-head-v1", Namespace: Feed, Sequence: 3, Root: ref})
+			if err = s.put(ctx, prefix(Feed)+"head/current.json", b, g); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Reconcile(ctx, Feed, op, Ref{}, 10)
+			if !errors.Is(err, ErrUnknown) || got.Status != "unknown" {
+				t.Fatalf("broken ancestry: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+type failFenceReadback struct {
+	base       http.RoundTripper
+	failCreate bool
+}
+
+func (f failFenceReadback) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.Contains(r.URL.Path, "/operations/") {
+		return nil, fmt.Errorf("readback unavailable")
+	}
+	if f.failCreate && r.Method == "POST" && strings.Contains(r.URL.Query().Get("name"), "/operations/") {
+		return nil, fmt.Errorf("create unavailable")
+	}
+	return f.base.RoundTrip(r)
+}
+func TestFenceReadbackFailureReportsCause(t *testing.T) {
+	for _, failCreate := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failCreate), func(t *testing.T) {
+			srv := httptest.NewServer(&memoryGCS{})
+			defer srv.Close()
+			token := func(context.Context) (string, error) { return "test", nil }
+			ctx := context.Background()
+			normal, _ := NewTestStore("test", srv.URL, token, srv.Client())
+			op := Operation{ID: "diag", PayloadSHA256: strings.Repeat("d", 64)}
+			candidate, err := normal.writeMetadata(ctx, Feed, Root{Schema: "feedstore-root-v1", Namespace: Feed, Sequence: 1, Operation: op, Shards: map[string]Ref{}}, MaxMetadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, _ := NewTestStore("test", srv.URL, token, &http.Client{Transport: failFenceReadback{base: http.DefaultTransport, failCreate: failCreate}})
+			_, err = s.sealFence(ctx, Feed, operationFence{Schema: "feedstore-operation-v1", Namespace: Feed, Operation: op, Candidate: candidate, Sequence: 1})
+			if !errors.Is(err, ErrUnknown) || !strings.Contains(err.Error(), "readback unavailable") {
+				t.Fatalf("missing readback cause: %v", err)
+			}
+			if failCreate && !strings.Contains(err.Error(), "create unavailable") {
+				t.Fatalf("missing create cause: %v", err)
+			}
+		})
+	}
+}

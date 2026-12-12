@@ -75,7 +75,10 @@ func (s *Store) sealFence(ctx context.Context, n Namespace, f operationFence) (b
 	fresh := e == nil
 	got, _, readErr := s.get(ctx, fenceName(n, f.Operation.ID), MaxMetadata)
 	if readErr != nil {
-		return false, fmt.Errorf("%w: fence create: %v", ErrUnknown, e)
+		if e != nil {
+			return false, fmt.Errorf("%w: fence create: %v; readback: %w", ErrUnknown, e, readErr)
+		}
+		return false, fmt.Errorf("%w: fence readback: %w", ErrUnknown, readErr)
 	}
 	var existing operationFence
 	if de := decode(got, &existing, MaxMetadata); de != nil {
@@ -114,9 +117,15 @@ func (s *Store) Reconcile(ctx context.Context, n Namespace, op Operation, intend
 	seq := h.Sequence
 	for i := 0; i < max; i++ {
 		if r == f.Candidate {
+			if seq != f.Sequence {
+				return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: invalid candidate sequence", ErrUnknown)
+			}
 			return CommitOutcome{Status: "committed", Root: r, Sequence: seq}, nil
 		}
 		if f.Base != nil && r == *f.Base {
+			if seq != f.Sequence-1 {
+				return CommitOutcome{Status: "unknown"}, fmt.Errorf("%w: invalid base sequence", ErrUnknown)
+			}
 			return CommitOutcome{Status: "conflict", Root: f.Candidate, Sequence: f.Sequence}, ErrConflict
 		}
 		root, e := s.ReadRoot(ctx, n, r)

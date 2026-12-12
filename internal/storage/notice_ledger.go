@@ -14,6 +14,8 @@ import (
 
 // NoticeIntent is an immutable source event. Delivery state is kept separately.
 // A revision is the SHA-256 of the exact source YAML, never a mutable draft ID.
+var ErrNoticeSuperseded = errors.New("notice source or public content superseded")
+
 type NoticeIntent struct {
 	EventID, Kind, DraftID, Revision, SourceYAML, Summary, Source, Authority string
 	CreatedAt                                                                time.Time
@@ -32,6 +34,7 @@ type NoticeBootstrap struct {
 	Backlog                                          []NoticeBacklogRow
 }
 type NoticeBinding struct {
+	BriefID                                   string
 	Intent                                    NoticeIntent
 	PublicPath                                string
 	Ref                                       feedstore.Ref

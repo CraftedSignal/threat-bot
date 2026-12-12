@@ -18,6 +18,15 @@ its MITRE import now names this module. No sibling checkout, alternate module
 replacement or duplicated validator is required. The upstream lookup table
 identifies its source as MITRE ATT&CK Enterprise v16.
 
+The Software Extensions identities were corrected against the official MITRE
+pages on 2026-12-12: [T1176 Software Extensions](https://attack.mitre.org/techniques/T1176/),
+[T1176.001 Browser Extensions](https://attack.mitre.org/techniques/T1176/001/) and
+[T1176.002 IDE Extensions](https://attack.mitre.org/techniques/T1176/002/).
+The original catalog identities remain recorded in the import hashes; separate
+adapted hashes bind this correction and its regression tests. Other historical
+identifiers remain available. Identifier existence does not establish that a
+source documents the corresponding behavior.
+
 The upstream commit includes a GNU Affero General Public License, Version 3
 `LICENSE` file, verified directly with `git show` against the full repository.
 Its SHA-256 is recorded in `provenance.json`; the initial sparse audit checkout

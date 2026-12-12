@@ -117,7 +117,7 @@ func envelope(content string) []byte {
 }
 func releaseBodies() (map[string]feedstore.Entry, map[string][]byte) {
 	bodies := map[string][]byte{"output/briefs/2026-01.json": envelope("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="), "output/changelog.json": []byte(`{"entries":[]}`)}
-	bodies[feedrelease.ManifestPath] = []byte(fmt.Sprintf(` {"segments":[{"path":"briefs/2026-01.json","checksum":%q,"brief_count":11}],"changelog":{"path":"changelog.json"},"ids":["preserved"]} `, sum(bodies["output/briefs/2026-01.json"])))
+	bodies[feedrelease.ManifestPath] = []byte(fmt.Sprintf(` {"version":"1","segments":[{"path":"briefs/2026-01.json","checksum":%q,"brief_count":11}],"changelog":{"path":"changelog.json"},"ids":["preserved"]} `, sum(bodies["output/briefs/2026-01.json"])))
 	entries := map[string]feedstore.Entry{}
 	for p, b := range bodies {
 		kind := "feed-metadata"
@@ -791,7 +791,7 @@ func TestLegacyManifestHTTPRejectsNestedOptionalFallback(t *testing.T) {
 	}
 }
 
-func TestCaseVariantManifestHTTPSelectsCanonicalAssets(t *testing.T) {
+func TestCaseVariantManifestHTTPFailsClosedForConsumer(t *testing.T) {
 	for _, after := range []bool{false, true} {
 		t.Run(fmt.Sprint("after=", after), func(t *testing.T) {
 			f, h, _, entries, bodies := setup(t)
@@ -809,17 +809,14 @@ func TestCaseVariantManifestHTTPSelectsCanonicalAssets(t *testing.T) {
 			entries["output/other.json"] = entries["output/briefs/2026-01.json"]
 			head := f.snapshot(t, feedstore.Feed, 2, entries, bodies)
 			w := request(h, "GET", "/api/v1/releases/latest")
-			if w.Code != 200 || !strings.Contains(w.Body.String(), "2026-01.json") || !strings.Contains(w.Body.String(), "changelog.json") || strings.Contains(w.Body.String(), "other.json") {
-				t.Fatal(w.Code, w.Body.String())
+			if w.Code != 503 || w.Body.Len() != 0 || w.Header().Get("ETag") != "" {
+				t.Fatal(w.Code, w.Header(), w.Body.String())
 			}
-			for _, p := range []string{feedrelease.ManifestPath, "output/briefs/2026-01.json", "output/changelog.json"} {
+			for _, p := range []string{feedrelease.ManifestPath, "output/briefs/2026-01.json", "output/changelog.json", "output/other.json"} {
 				w = request(h, "GET", snapshotURL(head, p))
-				if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), bodies[p]) {
-					t.Fatal(p, w.Code)
+				if w.Code != 503 || w.Body.Len() != 0 || w.Header().Get("ETag") != "" {
+					t.Fatal(p, w.Code, w.Header())
 				}
-			}
-			if w = request(h, "GET", snapshotURL(head, "output/other.json")); w.Code != 404 {
-				t.Fatal("unknown-key asset exposed", w.Code)
 			}
 		})
 	}

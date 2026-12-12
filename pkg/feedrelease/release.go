@@ -66,16 +66,23 @@ type wireManifest struct {
 	Changelog *wireAsset
 }
 
-// Selection keys are exact, unlike encoding/json's case-insensitive struct
-// matching. Unknown fields (including case variants) never supply or override
-// canonical keys in the original manifest served to consumers.
-func selectionObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+// Selection keys are exact. Reject their case-fold aliases because the deployed
+// consumer struct-decodes the unchanged raw manifest case-insensitively. Other
+// unknown fields remain preserved without influencing the selected assets.
+func selectionObject(raw json.RawMessage, keys ...string) (map[string]json.RawMessage, error) {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &object); err != nil {
 		return nil, err
 	}
 	if object == nil {
 		return nil, fmt.Errorf("invalid selection object")
+	}
+	for key := range object {
+		for _, canonical := range keys {
+			if key != canonical && strings.EqualFold(key, canonical) {
+				return nil, fmt.Errorf("ambiguous selection key")
+			}
+		}
 	}
 	return object, nil
 }
@@ -105,9 +112,16 @@ func decodeAsset(object map[string]json.RawMessage, checksumRequired bool) (wire
 }
 func decodeSelection(raw []byte) (wireManifest, error) {
 	var m wireManifest
-	object, err := selectionObject(raw)
+	object, err := selectionObject(raw, "version", "segments", "cve_meta", "changelog")
 	if err != nil {
 		return m, err
+	}
+	version, err := selectionString(object, "version", true)
+	if err != nil {
+		return m, err
+	}
+	if strings.TrimSpace(version) == "" {
+		return m, fmt.Errorf("blank manifest version")
 	}
 	segments, exists := object["segments"]
 	if !exists {
@@ -118,7 +132,7 @@ func decodeSelection(raw []byte) (wireManifest, error) {
 		return m, err
 	}
 	for _, rawSegment := range list {
-		segment, err := selectionObject(rawSegment)
+		segment, err := selectionObject(rawSegment, "path", "checksum", "brief_count")
 		if err != nil {
 			return m, err
 		}
@@ -145,7 +159,7 @@ func decodeSelection(raw []byte) (wireManifest, error) {
 		if !present || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			continue
 		}
-		fields, err := selectionObject(value)
+		fields, err := selectionObject(value, "path", "checksum")
 		if err != nil {
 			return m, err
 		}

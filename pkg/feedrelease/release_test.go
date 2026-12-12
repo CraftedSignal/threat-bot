@@ -81,7 +81,7 @@ func TestSelectionRejectsInvalidMetadata(t *testing.T) {
 		name string
 		edit func(*fixture)
 	}{
-		{"empty", func(f *fixture) { f.bodies[ManifestPath] = []byte(`{"segments":[]}`) }},
+		{"empty", func(f *fixture) { f.bodies[ManifestPath] = []byte(`{"version":"1","segments":[]}`) }},
 		{"duplicate", func(f *fixture) {
 			f.bodies[ManifestPath] = []byte(strings.Replace(string(f.bodies[ManifestPath]), `"version":"future"`, `"version":"future","version":"duplicate"`, 1))
 		}},
@@ -90,10 +90,10 @@ func TestSelectionRejectsInvalidMetadata(t *testing.T) {
 		}},
 		{"trailing", func(f *fixture) { f.bodies[ManifestPath] = append(f.bodies[ManifestPath], []byte(` {}`)...) }},
 		{"unsafe", func(f *fixture) {
-			f.bodies[ManifestPath] = []byte(`{"segments":[{"path":"../escape","checksum":"x","brief_count":1}]}`)
+			f.bodies[ManifestPath] = []byte(`{"version":"1","segments":[{"path":"../escape","checksum":"x","brief_count":1}]}`)
 		}},
 		{"missing count", func(f *fixture) {
-			f.bodies[ManifestPath] = []byte(fmt.Sprintf(`{"segments":[{"path":"briefs/2026-01.json","checksum":%q}]}`, f.entries["output/briefs/2026-01.json"].Ref.SHA256))
+			f.bodies[ManifestPath] = []byte(fmt.Sprintf(`{"version":"1","segments":[{"path":"briefs/2026-01.json","checksum":%q}]}`, f.entries["output/briefs/2026-01.json"].Ref.SHA256))
 		}},
 		{"missing", func(f *fixture) { delete(f.entries, "output/cve-meta.json") }},
 		{"kind", func(f *fixture) {
@@ -118,7 +118,7 @@ func TestSelectionRejectsInvalidMetadata(t *testing.T) {
 		}},
 		{"manifest kind", func(f *fixture) { e := f.entries[ManifestPath]; e.Kind = "public-input"; f.entries[ManifestPath] = e }},
 		{"basename collision", func(f *fixture) {
-			f.bodies[ManifestPath] = []byte(fmt.Sprintf(`{"segments":[{"path":"briefs/2026-01.json","checksum":%q,"brief_count":1},{"path":"other/2026-01.json","checksum":%q,"brief_count":1}]}`, f.entries["output/briefs/2026-01.json"].Ref.SHA256, f.entries["output/briefs/2026-01.json"].Ref.SHA256))
+			f.bodies[ManifestPath] = []byte(fmt.Sprintf(`{"version":"1","segments":[{"path":"briefs/2026-01.json","checksum":%q,"brief_count":1},{"path":"other/2026-01.json","checksum":%q,"brief_count":1}]}`, f.entries["output/briefs/2026-01.json"].Ref.SHA256, f.entries["output/briefs/2026-01.json"].Ref.SHA256))
 			f.entries["output/other/2026-01.json"] = f.entries["output/briefs/2026-01.json"]
 		}},
 	} {
@@ -282,10 +282,10 @@ func TestLegacyOptionalPathsRemainOpaqueWithoutFallback(t *testing.T) {
 	})
 }
 
-func TestSelectionIgnoresCaseVariantTopLevelKeys(t *testing.T) {
+func TestSelectionRejectsCaseVariantTopLevelKeys(t *testing.T) {
 	for _, unknown := range []string{
 		`"Segments":[{"path":"other.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":1}]`,
-		`"CVE_META":null`, `"Changelog":null`, `"SEGMENTS":"unknown future value"`,
+		`"CVE_META":null`, `"Changelog":null`, `"SEGMENTS":"unknown future value"`, `"Version":"other"`, `"ſegments":null`,
 	} {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/after=%v", strings.SplitN(unknown, ":", 2)[0], after), func(t *testing.T) {
@@ -298,25 +298,14 @@ func TestSelectionIgnoresCaseVariantTopLevelKeys(t *testing.T) {
 					raw = "{" + unknown + "," + strings.TrimPrefix(raw, "{")
 				}
 				f.setManifest(raw)
-				selection, err := Validate(context.Background(), f)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var paths []string
-				for _, a := range selection.Assets {
-					paths = append(paths, a.Path)
-				}
-				if fmt.Sprint(paths) != "[output/manifest.json output/briefs/2026-01.json output/briefs/2026-02.json output/cve-meta.json output/changelog.json]" {
-					t.Fatalf("unknown case variant altered canonical selection: %v", paths)
-				}
-				if string(selection.Manifest) != raw {
-					t.Fatal("manifest bytes changed")
+				if _, err := Validate(context.Background(), f); err == nil {
+					t.Fatal("ambiguous top-level case alias accepted for unchanged consumer")
 				}
 			})
 		}
 	}
 }
-func TestSelectionIgnoresCaseVariantNestedKeys(t *testing.T) {
+func TestSelectionRejectsCaseVariantNestedKeys(t *testing.T) {
 	segment := `{"path":"briefs/2026-01.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f","brief_count":11}`
 	cve := `{"path":"cve-meta.json","checksum":"8021fdaef9750925b327292d1f82c7441672c82628caebfc845625b20adc423f"}`
 	changelog := `{"path":"changelog.json"}`
@@ -339,15 +328,8 @@ func TestSelectionIgnoresCaseVariantNestedKeys(t *testing.T) {
 				}
 				raw := strings.Replace(string(f.bodies[ManifestPath]), tc.object, replacement, 1)
 				f.setManifest(raw)
-				selection, err := Validate(context.Background(), f)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(selection.Assets) != 5 || selection.Assets[1].Path != "output/briefs/2026-01.json" || selection.Assets[3].Path != "output/cve-meta.json" || selection.Assets[4].Path != "output/changelog.json" {
-					t.Fatalf("nested case variant altered canonical selection: %v", selection.Assets)
-				}
-				if string(selection.Manifest) != raw {
-					t.Fatal("manifest bytes changed")
+				if _, err := Validate(context.Background(), f); err == nil {
+					t.Fatal("ambiguous nested case alias accepted for unchanged consumer")
 				}
 			})
 		}
@@ -367,6 +349,86 @@ func TestSelectionCaseVariantsCannotSupplyRequiredKeys(t *testing.T) {
 			f.setManifest(strings.Replace(string(f.bodies[ManifestPath]), tc.from, tc.to, 1))
 			if _, err := Validate(context.Background(), f); err == nil {
 				t.Fatal("case variant supplied missing canonical field")
+			}
+		})
+	}
+}
+
+func TestProductionConsumerSelectionAgreementOrRejection(t *testing.T) {
+	// This is the deployed consumer's encoding/json struct-decoding shape, not
+	// the reader's exact-key parser. Accepted original bytes must agree with it.
+	type consumerAsset struct {
+		Path     string `json:"path"`
+		Checksum string `json:"checksum"`
+	}
+	type consumerSegment struct {
+		Path     string `json:"path"`
+		Checksum string `json:"checksum"`
+		Count    int    `json:"brief_count"`
+	}
+	type consumerManifest struct {
+		Version   string            `json:"version"`
+		Segments  []consumerSegment `json:"segments"`
+		CVE       *consumerAsset    `json:"cve_meta"`
+		Changelog *consumerAsset    `json:"changelog"`
+	}
+	for _, tc := range []struct {
+		name, raw string
+		reject    bool
+	}{
+		{"canonical legacy", legacyManifest, false},
+		{"canonical relative", strings.ReplaceAll(legacyManifest, `"path":"output/`, `"path":"`), false},
+		{"other unknown fields preserved", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"version":"e78-compatible","future":{"Path":"ignored","Version":"also ignored"},"annotation":"preserved"`, 1), false},
+		{"case alias before", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"Version":"other","version":"e78-compatible"`, 1), true},
+		{"case alias after", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"version":"e78-compatible","Version":"other"`, 1), true},
+		{"blank version", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"version":" \t\n"`, 1), true},
+		{"missing version", strings.Replace(legacyManifest, `"version":"e78-compatible",`, "", 1), true},
+		{"case-only version", strings.Replace(legacyManifest, `"version":`, `"Version":`, 1), true},
+		{"null version", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"version":null`, 1), true},
+		{"numeric version", strings.Replace(legacyManifest, `"version":"e78-compatible"`, `"version":1`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := legacyFixture()
+			f.setManifest(tc.raw)
+			selection, err := Validate(context.Background(), f)
+			if tc.reject {
+				if err == nil {
+					t.Fatal("manifest accepted despite production consumer ambiguity/invalid version")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var consumer consumerManifest
+			if err = json.Unmarshal(selection.Manifest, &consumer); err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(consumer.Version) == "" || len(consumer.Segments) == 0 {
+				t.Fatal("production consumer rejects accepted raw manifest")
+			}
+			paths := []string{ManifestPath}
+			checksums := []string{""}
+			for _, segment := range consumer.Segments {
+				paths = append(paths, "output/"+segment.Path)
+				checksums = append(checksums, segment.Checksum)
+			}
+			for _, optional := range []*consumerAsset{consumer.CVE, consumer.Changelog} {
+				if optional != nil {
+					paths = append(paths, "output/"+strings.TrimPrefix(optional.Path, "output/"))
+					checksums = append(checksums, optional.Checksum)
+				}
+			}
+			if len(paths) != len(selection.Assets) {
+				t.Fatal("consumer/reader selection length differs")
+			}
+			for i, a := range selection.Assets {
+				if a.Path != paths[i] || (checksums[i] != "" && a.Entry.Ref.SHA256 != checksums[i]) {
+					t.Fatalf("consumer/reader selection differs: %v vs %v", paths, selection.Assets)
+				}
+			}
+			if string(selection.Manifest) != tc.raw {
+				t.Fatal("original raw manifest rewritten")
 			}
 		})
 	}

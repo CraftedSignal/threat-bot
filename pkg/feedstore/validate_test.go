@@ -108,3 +108,20 @@ func TestWrongShardAndInvalidKind(t *testing.T) {
 		t.Fatal("invalid kind accepted")
 	}
 }
+
+func TestPathsRejectASCIIControls(t *testing.T) {
+	for i := 0; i < 32; i++ {
+		p := "folder/" + string(rune(i)) + "file"
+		if err := validPath(p); err == nil {
+			t.Errorf("accepted control U+%04X", i)
+		}
+	}
+	if err := validPath("folder/\x7ffile"); err == nil {
+		t.Error("accepted DEL")
+	}
+	for _, p := range []string{"actors/jorge-gonzález-milla/index.html", "literal/%2e%2e/file"} {
+		if err := validPath(p); err != nil {
+			t.Errorf("rejected %q: %v", p, err)
+		}
+	}
+}

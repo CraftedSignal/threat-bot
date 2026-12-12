@@ -193,6 +193,9 @@ func (d *DB) CreateDraftWithPublication(draft *Draft, claim string) error {
 	if err = insertPublicationIntent(tx, draft.ID, draft.BriefYAML, claim, true); err != nil {
 		return err
 	}
+	if err = d.captureEditorialNotice(tx, draft.ID, draft.BriefYAML); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

@@ -64,6 +64,11 @@ func main() {
 		}
 	}
 	switch cmd {
+	case "batch-recovery":
+		if err := runBatchRecovery(args[1:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "batch-recovery: %v\n", err)
+			os.Exit(2)
+		}
 	case "efficiency":
 		if err := runEfficiency(args[1:], os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "efficiency: %v\n", err)
@@ -123,6 +128,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  bundle drift     Inspect segment identity drift (network)")
 	fmt.Fprintln(os.Stderr, "  bundle enrich-vendors  Enrich missing vendor fields (provider calls; may publish)")
 	fmt.Fprintln(os.Stderr, "  efficiency [--since 24h]  Report retries and batch recovery state; explicit recovery flags mutate SQLite")
+	fmt.Fprintln(os.Stderr, "  batch-recovery <prepare|check|execute>  Plan/check read-only; explicit hashed approval required for a paid retry")
 	fmt.Fprintln(os.Stderr, "  check-llm        Smoke-check configured LLM models (network, possible provider cost)")
 	fmt.Fprintln(os.Stderr, "  canonicalize-products --content-dir PATH [--apply]  Dry-run product term cleanup and redirects")
 	fmt.Fprintln(os.Stderr, "\nGlobal flags must precede commands. Approve/reject/amend/reseed/replay mutate SQLite; publishing commands update GitHub.\nConfiguration precedence: -config > THREAT_BOT_CONFIG > config.yaml. No implicit production endpoints.")

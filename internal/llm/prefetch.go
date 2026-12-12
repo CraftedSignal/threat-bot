@@ -311,6 +311,12 @@ func (c *PrefetchClient) Cached(req Request, out any) bool {
 		return false
 	}
 	if !ok || decodeInto(answer.text, out) != nil {
+		if ok && answer.batchID != 0 {
+			// An explicitly approved replacement has a one-attempt budget.
+			// Preserve its visible review even when readiness rejects it before
+			// GenerateJSON is reached. Ordinary batch fallback is unchanged.
+			_ = c.pendingError(req, true)
+		}
 		return false
 	}
 	c.markServed(answer)
@@ -455,6 +461,19 @@ func (c *PrefetchClient) pendingError(req Request, completedAnswer bool) error {
 			// Completed malformed batch output may fall back live only after a
 			// successful lookup excludes any review or unknown-creation hold.
 			if completedAnswer && pending == nil && state == "remote" && ValidateBatchJobResourceName(ref) == nil {
+				if audited, ok := c.store.(interface{ BatchRetryApproved(string) (bool, error) }); ok {
+					approved, err := audited.BatchRetryApproved(persistentRequestKey(c.model, req))
+					if err != nil {
+						return pendingRequests([]Request{req}, err)
+					}
+					if approved {
+						hold := "review:approved_retry_invalid_output:" + ref
+						if err := swapBatchReference(jobs, []string{persistentRequestKey(c.model, req)}, ref, hold); err != nil {
+							return pendingRequests([]Request{req}, err)
+						}
+						return reviewRequests([]Request{req}, hold, "approved_retry_invalid_output")
+					}
+				}
 				return nil
 			}
 		}

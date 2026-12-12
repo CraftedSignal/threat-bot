@@ -86,6 +86,7 @@ func NewVertexBatch(project, location, model, bucket string, pollInterval, maxWa
 
 type batchJob struct {
 	Name        string    `json:"name"`
+	Model       string    `json:"model"`
 	DisplayName string    `json:"displayName"`
 	CreateTime  time.Time `json:"createTime"`
 	State       string    `json:"state"`
@@ -138,6 +139,23 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 	ctx = withBatchCallMetadata(ctx, reqs)
 	ctx, stop := context.WithTimeout(ctx, b.maxWait)
 	defer stop()
+	job, err := b.submitNew(ctx, reqs)
+	if err != nil {
+		return nil, err
+	}
+	if b.store != nil {
+		return b.awaitStored(ctx, job.Name, reqs)
+	}
+	job, err = b.wait(ctx, job.Name)
+	if err != nil {
+		return nil, err
+	}
+	return b.collect(ctx, job, wantedRequests(reqs))
+}
+
+// submitNew reserves creation before the non-retried provider POST, then saves
+// its association. Submission is separate from collecting/accepting answers.
+func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob, error) {
 	inputs := make([]vertexRequest, 0, len(reqs))
 	want := make(map[string]struct{}, len(reqs))
 	for _, r := range reqs {
@@ -201,13 +219,8 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 		if err := updateOwnedBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, job.Name); err != nil {
 			return nil, pendingRequests(reqs, err)
 		}
-		return b.awaitStored(ctx, job.Name, reqs)
 	}
-	job, err = b.wait(ctx, job.Name)
-	if err != nil {
-		return nil, err
-	}
-	return b.collect(ctx, job, want)
+	return job, nil
 }
 
 func newJobID() (string, error) {

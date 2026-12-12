@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -69,6 +68,9 @@ func (b *VertexBatch) SubmitApprovedRecovery(ctx context.Context, p batchrecover
 	// Copy the runner: never replace the normal service's job store in place.
 	runner := *b
 	runner.store = reserved
+	client := *b.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	runner.httpClient = &client
 	job, err := runner.submitNew(ctx, reqs)
 	if err != nil {
 		if !reserved.claimed {
@@ -112,6 +114,11 @@ func (s *approvedRecoveryStore) CompareAndSwapBatchJob(keys []string, expected, 
 	// one operator approval. Preserve a review guard instead of reopening it.
 	if replacement == "" {
 		replacement = "review:approved_retry_not_submitted:" + expected
+	} else {
+		prefix := "projects/" + s.plan.ProviderProject + "/locations/" + s.plan.Location + "/batchPredictionJobs/"
+		if ValidateBatchJobResourceName(replacement) != nil || !strings.HasPrefix(replacement, prefix) {
+			return false, fmt.Errorf("created job does not match approved provider scope; creation intent retained")
+		}
 	}
 	return s.ApprovedRecoveryStore.CompareAndSwapBatchJob(keys, expected, replacement)
 }
@@ -190,14 +197,7 @@ func (b *VertexBatch) recoveryGET(ctx context.Context, endpoint string, out any)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("recovery metadata GET returned HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBatchResponse+1))
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxBatchResponse {
-		return fmt.Errorf("recovery metadata exceeds %d bytes", maxBatchResponse)
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	if err := readBatchMetadata(resp.Body, out); err != nil {
 		return fmt.Errorf("invalid recovery metadata: %w", err)
 	}
 	return nil

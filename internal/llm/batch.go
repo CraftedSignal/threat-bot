@@ -417,10 +417,21 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 	if out == nil {
 		return nil
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBatchResponse)).Decode(out); err != nil {
+	if err := readBatchMetadata(resp.Body, out); err != nil {
 		return fmt.Errorf("decoding provider metadata: %w", &RequestError{Err: err})
 	}
 	return nil
+}
+
+func readBatchMetadata(r io.Reader, out any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBatchResponse+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxBatchResponse {
+		return fmt.Errorf("provider metadata exceeds %d bytes", maxBatchResponse)
+	}
+	return json.Unmarshal(raw, out)
 }
 
 // collect reads every .jsonl file the job wrote and keeps the answers to the

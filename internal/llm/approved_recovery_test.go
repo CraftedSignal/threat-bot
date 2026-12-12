@@ -205,7 +205,7 @@ func TestApprovedRecoveryRejectsRecoverableOutputsAndMetadataDrift(t *testing.T)
 }
 
 func TestApprovedRecoveryFailureNeverReopensPaidWork(t *testing.T) {
-	for _, failure := range []string{"rejected", "ambiguous", "cancelled"} {
+	for _, failure := range []string{"rejected", "ambiguous", "cancelled", "redirected", "malformed", "oversized", "foreign_resource"} {
 		t.Run(failure, func(t *testing.T) {
 			p, req, store := approvedFixture()
 			ctx, cancel := context.WithCancel(context.Background())
@@ -230,6 +230,15 @@ func TestApprovedRecoveryFailureNeverReopensPaidWork(t *testing.T) {
 				posts++
 				if failure == "rejected" {
 					http.Error(w, "bad request", 400)
+				} else if failure == "redirected" {
+					w.Header().Set("Location", "/redirected-create")
+					w.WriteHeader(http.StatusTemporaryRedirect)
+				} else if failure == "malformed" {
+					fmt.Fprint(w, `{"name":"projects/p/locations/eu/batchPredictionJobs/new"}{}`)
+				} else if failure == "oversized" {
+					fmt.Fprint(w, `{"name":"projects/p/locations/eu/batchPredictionJobs/new"}`+strings.Repeat(" ", maxBatchResponse))
+				} else if failure == "foreign_resource" {
+					fmt.Fprint(w, `{"name":"projects/foreign/locations/eu/batchPredictionJobs/new"}`)
 				} else {
 					http.Error(w, "accepted maybe, response lost", http.StatusServiceUnavailable)
 				}
@@ -245,10 +254,11 @@ func TestApprovedRecoveryFailureNeverReopensPaidWork(t *testing.T) {
 			if ref == "" {
 				t.Fatal("paid slot reopened")
 			}
-			if failure == "ambiguous" && !strings.HasPrefix(ref, "creating:") {
+			uncertain := failure != "rejected" && failure != "cancelled"
+			if uncertain && !strings.HasPrefix(ref, "creating:") {
 				t.Fatal("ambiguous identity lost")
 			}
-			if failure != "ambiguous" && BatchJobReferenceState(ref) != "review_required" {
+			if !uncertain && BatchJobReferenceState(ref) != "review_required" {
 				t.Fatalf("unsent/rejected work not held: %s", ref)
 			}
 			if _, err := b.SubmitApprovedRecovery(context.Background(), p, string(raw), batchrecovery.Digest(raw), approval, []Request{req}, store); err != nil {

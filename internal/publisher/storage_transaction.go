@@ -32,12 +32,16 @@ func WithPublicationJournal(db *storage.DB) PublisherOption {
 }
 
 type storagePlan struct {
-	Base        *feedstore.Head
-	Generation  int64
-	Changes     []feedstore.Change
-	Completions []storage.OutboxRow
+	Notices         []storage.NoticeBinding `json:",omitempty"`
+	NoticeHistory   []storage.NoticeHistory `json:",omitempty"`
+	NoticeAuthority string                  `json:",omitempty"`
+	Base            *feedstore.Head
+	Generation      int64
+	Changes         []feedstore.Change
+	Completions     []storage.OutboxRow
 }
 type storagePublication struct {
+	notices    map[string]noticeProjection
 	base       *feedstore.Head
 	generation int64
 	staged     map[string]feedstore.Change
@@ -238,6 +242,9 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 			plan.Completions = append(plan.Completions, row)
 		}
 	}
+	if err := p.sealStorageNotices(a, &plan); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(plan)
 	if err != nil {
 		return err
@@ -317,6 +324,9 @@ func (p *Publisher) finishStorageAttempt(a *storage.PublicationAttempt) error {
 	var plan storagePlan
 	if err := json.Unmarshal(a.Plan, &plan); err != nil {
 		return err
+	}
+	if err := p.journal.BindCommittedNotices(a.ID); err != nil {
+		return fmt.Errorf("binding committed notices: %w", err)
 	}
 	for _, row := range plan.Completions {
 		receiptRow := row

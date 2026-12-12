@@ -880,10 +880,13 @@ func (p *Publisher) publishBriefMarkdown(b BundleBrief) error {
 		// be a no-op commit. Skip it. Saves the API call, the commit,
 		// and (for backfill runs) one Site Deploy trigger.
 		if sha != "" && sha == gitBlobSHA(md) {
-			return nil
+			return p.captureNoticeProjection(b.ID, path, md)
 		}
 		err := p.putMarkdownFile(path, md, sha, msg)
 		if err == nil {
+			if err := p.captureNoticeProjection(b.ID, path, md); err != nil {
+				return err
+			}
 			// Publication metadata needs only identity/date; retaining rendered here
 			// would keep every paid body alive until the operation commits.
 			publicIdentity := BundleBrief{ID: rendered.ID, PublishedAt: rendered.PublishedAt}

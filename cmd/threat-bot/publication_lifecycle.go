@@ -7,6 +7,7 @@ import (
 
 	"github.com/craftedsignal/threat-bot/internal/config"
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/publisher"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -30,7 +31,29 @@ func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *sl
 	for _, opt := range opts {
 		opt(pub)
 	}
+	if cfg.Publish.Backend == "gcs" {
+		pub.ConfigureNotificationCapture(pub.NotificationFingerprint(cfg.Notifier.URL, cfg.Notifier.ReceiverContract, cfg.Notifier.ManifestDigest, cfg.Notifier.Epoch))
+	}
 	return pub
+}
+
+// newServicePublishers grants write authority only when automatic publication
+// is enabled. A GCS notice verifier is available independently and has no
+// publication methods in the pipeline configuration.
+func newServicePublishers(cfg *config.Config, token func() string, logger *slog.Logger, client llm.Client, db *storage.DB, opts ...publisher.PublisherOption) (*publisher.Publisher, pipeline.NoticeServedVerifier) {
+	if !publicationConfigured(cfg) || (cfg.Publish.Backend != "gcs" && token == nil) || (!cfg.Pipeline.AutoPublish && cfg.Publish.Backend != "gcs") {
+		return nil, nil
+	}
+	candidate := newServicePublisher(cfg, token, logger, client, db, opts...)
+	candidate.UseSegmented = true
+	var automatic *publisher.Publisher
+	if cfg.Pipeline.AutoPublish {
+		automatic = candidate
+	}
+	if cfg.Publish.Backend == "gcs" {
+		return automatic, candidate
+	}
+	return automatic, nil
 }
 
 type draftPublicationStore interface {

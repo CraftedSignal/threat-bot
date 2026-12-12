@@ -37,9 +37,14 @@ type MonitoringConfig struct {
 // Empty URL or empty token disables the path; updates render on the
 // site but don't email subscribers.
 type NotifierConfig struct {
-	URL           string        `yaml:"url"`
-	DispatchToken string        `yaml:"dispatch_token"`
-	Cooldown      time.Duration `yaml:"cooldown"` // per-brief min interval between L3 dispatches; default 6h
+	Authority            string        `yaml:"authority"`
+	AuthorityFingerprint string        `yaml:"authority_fingerprint"`
+	ReceiverContract     string        `yaml:"receiver_contract"`
+	ManifestDigest       string        `yaml:"manifest_digest"`
+	Epoch                string        `yaml:"epoch"`
+	URL                  string        `yaml:"url"`
+	DispatchToken        string        `yaml:"dispatch_token"`
+	Cooldown             time.Duration `yaml:"cooldown"` // per-brief min interval between L3 dispatches; default 6h
 }
 
 type EPSSConfig struct {
@@ -364,7 +369,13 @@ func Load(path string) (*Config, error) {
 		cfg.Monitoring.PublicFeedCheckInterval = 15 * time.Minute
 	}
 
-	// Notifier defaults.
+	// Notifier defaults. GCS selection alone never grants delivery authority.
+	if cfg.Notifier.Authority == "" {
+		cfg.Notifier.Authority = "legacy-git"
+		if cfg.Publish.Backend == "gcs" {
+			cfg.Notifier.Authority = "capture-only"
+		}
+	}
 	if cfg.Notifier.Cooldown == 0 {
 		cfg.Notifier.Cooldown = 6 * time.Hour
 	}

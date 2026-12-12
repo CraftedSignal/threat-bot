@@ -17,6 +17,13 @@ func runDrafts(args []string) {
 		os.Exit(1)
 	}
 
+	if len(args) > 0 && args[0] == "notifications" {
+		if err := runDraftNotifications(context.Background(), cfg, args[1:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseLogLevel()}))
 
 	needsPublisher, err := draftsNeedPublisher(args)

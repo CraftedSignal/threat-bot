@@ -55,3 +55,7 @@ These commands require publisher configuration and may access the remote reposit
 `go run ./cmd/feed-identity-repair --help` describes the separate local feed-checkout repair utility. It previews by default and writes with `--apply`; it does not perform a production deployment. Treat its public-key flag as the same compatibility value described in [feed protocol](feed-protocol.md).
 
 For evaluation CLI flags, see [evaluation](evaluation.md). For backup/retry/rollback procedures, see [operations](operations.md).
+
+## Durable notification review
+
+`drafts notifications held [--limit N] [--after EVENT_ID]` inspects permanent receiver holds read-only across authority epochs, without source/request bodies or delivery. `drafts notifications export --out FILE` exports a consistent private read-only backlog snapshot without provider/model/receiver calls. Briefs remain unresolved for review. `drafts notifications digest --manifest FILE` computes the canonical reviewed digest/authority offline. `drafts notifications adopt --manifest FILE` verifies the explicit GCS target, immutable public baseline, exact retained rows and original qualification, then captures local owed intents without publication or dispatch. See [durable notifications](durable-notifications.md) for the manifest evidence and separate activation requirements.

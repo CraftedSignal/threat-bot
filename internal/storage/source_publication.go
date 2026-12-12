@@ -31,6 +31,9 @@ func (d *DB) UpdateDraftYAMLWithPublication(id, briefYAML string, publish, compl
 		if err := insertPublicationIntent(tx, id, briefYAML, "", complete); err != nil {
 			return err
 		}
+		if err := d.captureEditorialNotice(tx, id, briefYAML); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

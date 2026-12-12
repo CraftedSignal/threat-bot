@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -28,7 +29,8 @@ type RumourCandidate struct {
 }
 
 type DB struct {
-	db *sql.DB
+	db              *sql.DB
+	noticeAuthority atomic.Value
 }
 
 const sqliteBusyTimeout = 5 * time.Second

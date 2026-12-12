@@ -75,6 +75,9 @@ func (c *Config) ValidateFor(command string) error {
 	if c.Sources.Ronin66.Enabled && strings.TrimSpace(c.Sources.Ronin66.FeedURL) == "" {
 		return fmt.Errorf("sources.ronin66.feed_url is required when enabled")
 	}
+	if err := c.validateNotificationAuthority(); err != nil {
+		return err
+	}
 	if c.Notifier.URL != "" && c.Notifier.DispatchToken == "" {
 		return fmt.Errorf("notifier.url requires notifier.dispatch_token or NOTIFIER_DISPATCH_TOKEN")
 	}
@@ -242,4 +245,37 @@ func ephemeralDB(path string) bool {
 		return name == ":memory:" || (err == nil && values.Get("mode") == "memory")
 	}
 	return false
+}
+
+func (c *Config) validateNotificationAuthority() error {
+	mode := c.Notifier.Authority
+	if mode == "" {
+		if c.Publish.Backend == "gcs" {
+			mode = "capture-only"
+		} else {
+			mode = "legacy-git"
+		}
+	}
+	switch mode {
+	case "disabled", "capture-only":
+		return nil
+	case "legacy-git":
+		if c.Publish.Backend == "gcs" {
+			return fmt.Errorf("GCS cannot use legacy-git notification authority")
+		}
+		return nil
+	case "gcs-durable":
+	default:
+		return fmt.Errorf("invalid notifier.authority")
+	}
+	if c.Publish.Backend != "gcs" || c.Notifier.URL == "" || c.Notifier.DispatchToken == "" || c.Notifier.Epoch == "" || c.Notifier.ReceiverContract != "durable-event-v1" {
+		return fmt.Errorf("gcs-durable requires GCS, endpoint/token, epoch, and durable-event-v1 receiver contract")
+	}
+	for _, v := range []string{c.Notifier.AuthorityFingerprint, c.Notifier.ManifestDigest} {
+		raw, err := hex.DecodeString(v)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != v {
+			return fmt.Errorf("gcs-durable requires exact authority fingerprint and reviewed manifest digest")
+		}
+	}
+	return nil
 }

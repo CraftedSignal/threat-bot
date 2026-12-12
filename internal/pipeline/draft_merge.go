@@ -510,7 +510,11 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 			return errMergeReviewRequired
 		}
 	}
-	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil); err != nil {
+	var notice *storage.NoticeUpdate
+	if level == "L3" && !p.onlyStaleKEVNews(pre, post) {
+		notice = p.prepareL3Notice(draft, merged, summary, item.Source)
+	}
+	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil, notice); err != nil {
 		return err
 	}
 	if p.autoPublish && p.publisher != nil {

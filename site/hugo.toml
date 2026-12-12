@@ -55,12 +55,17 @@ mainSections = ['briefs']
 # JSONFeed is a parallel feed format (https://www.jsonfeed.org/) - same
 # items, easier to consume from scripts and modern aggregators.
 [outputs]
-  home = ["HTML", "RSS", "JSONFeed", "BuildInfoJSON", "BuildInfoHTML"]
+  home = ["HTML", "RSS", "JSONFeed", "BuildInfoJSON", "BuildInfoHTML", "RendererDiscovery"]
   section = ["HTML", "RSS", "JSONFeed"]
   taxonomy = ["HTML", "RSS", "JSONFeed", "JSON"]
   term = ["HTML", "RSS", "JSONFeed"]
 
 [outputFormats]
+  [outputFormats.RendererDiscovery]
+    mediaType = "application/x-ndjson"
+    baseName = "renderer-discovery"
+    isPlainText = true
+    notAlternative = true
   [outputFormats.BuildInfoJSON]
     mediaType = "application/json"
     baseName = "build-info"
@@ -85,6 +90,8 @@ mainSections = ['briefs']
     notAlternative = true
 
 [mediaTypes]
+  [mediaTypes."application/x-ndjson"]
+    suffixes = ["jsonl"]
   [mediaTypes."application/rss+xml"]
     suffixes = ["xml"]
   [mediaTypes."application/feed+json"]
@@ -110,6 +117,17 @@ mainSections = ['briefs']
 [services]
   [services.rss]
     limit = 2000
+
+# Discovery visits native page metadata without rendering content or CSS.
+# The full build renders every format, including discovery, which the verified
+# renderer removes before publication. Excluding one format via a segment can
+# shift Hugo's render indexes and suppress RSS. Discovery alone uses a segment.
+[segments]
+  [segments.render-discovery]
+    excludes = []
+    [[segments.render-discovery.includes]]
+      kind = "home"
+      output = "rendererdiscovery"
 
 [privacy]
   [privacy.disqus]

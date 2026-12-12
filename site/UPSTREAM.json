@@ -467,6 +467,18 @@
     "site/.gitignore": {
       "sha256": "d76cea65d7efad6efa0dd51b6e19fa0d78426a838f88abcd3fe4391bc13f2644",
       "reason": "Exclude local Python test caches from the adopted source bundle."
+    },
+    "site/hugo.toml": {
+      "sha256": "f2d50e13020fec2d314185c1a30bd0515c4fde106c24dc05a59ca368ad152df1",
+      "reason": "Add bounded native discovery output and discovery-only segment; render every format in full builds to preserve RSS. Discovery metadata is verified and removed before publication."
+    },
+    "site/layouts/partials/taxonomy-term-link.html": {
+      "sha256": "e052b02b650241285021f2a75f0850221970f4231401bb58e1c1a3aee51c4931",
+      "reason": "Resolve raw semantic taxonomy identities via native GetPage and RelPermalink, preserving labels and valid URLs while supporting exact unsafe/collision route overrides."
+    },
+    "site/layouts/partials/brief-cpes.html": {
+      "sha256": "8d7419dc366a3c7646f1899744df09467e8ff849b6ae75c19cfbc7a4466acbba",
+      "reason": "Use native raw CPE page identity and permalink; fail when an expected CPE page is absent without changing grouped semantic labels or membership."
     }
   }
 }

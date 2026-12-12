@@ -24,7 +24,10 @@
     {{ range $label := uniq $labels }}
     {{ $members := slice }}
     {{ range $i, $l := $labels }}{{ if eq $l $label }}{{ $members = $members | append (index $cpes $i) }}{{ end }}{{ end }}
-    <a href="/cpes/{{ index $members 0 | urlize }}/" class="block font-mono text-[11px] text-muted hover:text-accent transition break-all" title="{{ delimit $members "\n" }}">{{ $label }}</a>
+    {{ $term := index $members 0 }}
+    {{ $page := site.GetPage (printf "/cpes/%s" $term) }}
+    {{ if not $page }}{{ errorf "missing native CPE taxonomy page for %q" $term }}{{ end }}
+    {{ with $page }}<a href="{{ .RelPermalink }}" class="block font-mono text-[11px] text-muted hover:text-accent transition break-all" title="{{ delimit $members "\n" }}">{{ $label }}</a>{{ end }}
     {{ end }}
   </div>
 </section>

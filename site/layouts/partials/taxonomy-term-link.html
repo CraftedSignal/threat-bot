@@ -2,6 +2,7 @@
 {{- $term := .term -}}
 {{- $label := .label | default $term -}}
 {{- $class := .class | default "" -}}
-{{- $slug := urlize $term -}}
-{{- $page := site.GetPage (printf "/%s/%s" $taxonomy $slug) -}}
+{{- /* Resolve semantic terms through Hugo's logical page parser. Output URL
+     slugs may lose punctuation or contain percent escapes and are not keys. */ -}}
+{{- $page := site.GetPage (printf "/%s/%s" $taxonomy $term) -}}
 {{- if $page -}}<a href="{{ $page.RelPermalink }}" class="{{ $class }}">{{ $label }}</a>{{- else -}}<span class="{{ $class }}">{{ $label }}</span>{{- end -}}

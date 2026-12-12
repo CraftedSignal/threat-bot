@@ -90,6 +90,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = h.latest(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/snapshots/"):
 		err = h.snapshot(w, r)
+	case r.URL.Path == "/api/" || r.URL.Path == "/api/index.html" || r.URL.Path == "/api/feed.xml" || r.URL.Path == "/api/feed.json":
+		// These three pre-existing site documents share the /api namespace.
+		// Preserve them explicitly while keeping all unknown API paths reserved.
+		err = h.web(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		failure(w, http.StatusNotFound)
 	case r.URL.Path == "/stix":

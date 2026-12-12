@@ -351,13 +351,24 @@ func TestCurrentHeadChangeDoesNotMixSelection(t *testing.T) {
 }
 func mustManifest(t *testing.T) []byte { _, b := releaseBodies(); return b[feedrelease.ManifestPath] }
 
-func webFixture(t *testing.T, f *gcsFixture, source feedstore.Head, sequence uint64) feedstore.Head {
+func webFixture(t *testing.T, f *gcsFixture, source feedstore.Head, sequence uint64, extras ...map[string][]byte) feedstore.Head {
 	bodies := map[string][]byte{"index.html": []byte("<html>home</html>"), "actors/jorge-gonzález-milla/index.html": []byte("<html>Jorge</html>"), "cpes/cpe2.3aiubendaall-in-one_compliance_for_gdpr_/_ccpa_cookie_consent_%2b_morewordpress/index.html": []byte("<html>CPE</html>"), "site.css": []byte("body {color: red}"), "journal.json": []byte("private")}
+	for _, extra := range extras {
+		for p, b := range extra {
+			bodies[p] = b
+		}
+	}
 	entries := map[string]feedstore.Entry{}
 	for p, b := range bodies {
 		m := "text/html; charset=utf-8"
 		if strings.HasSuffix(p, ".css") {
 			m = "text/css; charset=utf-8"
+		}
+		if strings.HasSuffix(p, ".xml") {
+			m = "application/rss+xml; charset=utf-8"
+		}
+		if strings.HasSuffix(p, ".json") {
+			m = "application/feed+json; charset=utf-8"
 		}
 		entries[p] = feedstore.Entry{Ref: ref(b), Kind: "rendered-asset", MediaType: m}
 	}
@@ -376,6 +387,33 @@ func webFixture(t *testing.T, f *gcsFixture, source feedstore.Head, sequence uin
 	b, _ = json.Marshal(old)
 	f.put("public-catalog/web/head/current.json", b)
 	return old
+}
+
+func TestLegacyAPIDocumentsPreservedAlongsideCanonicalAPI(t *testing.T) {
+	f, h, head, _, _ := setup(t)
+	webFixture(t, f, head, 1, map[string][]byte{"api/index.html": []byte("<html>API docs</html>"), "api/feed.xml": []byte("<rss>docs</rss>"), "api/feed.json": []byte(`{"title":"API docs"}`), "api/v1/unknown": []byte("must not serve")})
+	for _, tc := range []struct{ path, body, media string }{{"/api/", "<html>API docs</html>", "text/html; charset=utf-8"}, {"/api/feed.xml", "<rss>docs</rss>", "application/rss+xml; charset=utf-8"}, {"/api/feed.json", `{"title":"API docs"}`, "application/feed+json; charset=utf-8"}} {
+		w := request(h, "GET", tc.path)
+		if w.Code != 200 || w.Body.String() != tc.body || w.Header().Get("Content-Type") != tc.media {
+			t.Fatalf("legacy API document %s: %d %q %v", tc.path, w.Code, w.Body.String(), w.Header())
+		}
+		w = request(h, "HEAD", tc.path)
+		if w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+			t.Fatalf("HEAD %s: %d %v", tc.path, w.Code, w.Header())
+		}
+	}
+	for _, p := range []string{"/api?x=1", "/api/index.html?x=1"} {
+		w := request(h, "GET", p)
+		if w.Code != 301 || w.Header().Get("Location") != "/api/?x=1" {
+			t.Fatalf("legacy API redirect %s: %d %v", p, w.Code, w.Header())
+		}
+	}
+	if w := request(h, "GET", "/api/v1/unknown"); w.Code != 404 {
+		t.Fatalf("unknown API must remain reserved: %d", w.Code)
+	}
+	if w := request(h, "GET", "/api/v1/releases/latest"); w.Code != 200 || strings.Contains(w.Body.String(), "API docs") {
+		t.Fatalf("canonical API changed: %d %s", w.Code, w.Body.String())
+	}
 }
 func TestWebRoutesPreserveUnicodePercentMIMEAndRedirectQueries(t *testing.T) {
 	f, h, head, _, _ := setup(t)

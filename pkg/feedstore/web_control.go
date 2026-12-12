@@ -13,6 +13,20 @@ const MaxWebControl = 64 * MaxShard
 
 const webControlPrefix = "private-control/web-publication/"
 
+// ReadWebArtifact verifies one already staged public Web artifact without
+// claiming that any candidate root has been committed. Private controls cannot
+// be addressed through this method.
+func (s *Store) ReadWebArtifact(ctx context.Context, entry Entry) ([]byte, error) {
+	if e := validateEntry(entry, Web); e != nil {
+		return nil, e
+	}
+	b, _, e := s.get(ctx, objectName(Web, entry.Ref), MaxArtifact)
+	if e == nil {
+		e = verify(entry.Ref, b, MaxArtifact)
+	}
+	return b, e
+}
+
 type webControlManifest struct {
 	Schema string `json:"schema"`
 	Recipe Ref    `json:"recipe"`

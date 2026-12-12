@@ -78,6 +78,13 @@ func (c *Coordinator) Resume(ctx context.Context, id string) (feedstore.CommitOu
 		if saved.Recipe != ref || saved.Outcome.Status != "committed" {
 			return zero, fmt.Errorf("invalid persisted receipt")
 		}
+		canonical, check := c.Store.Reconcile(ctx, feedstore.Web, op, saved.Outcome.Root, maxAncestry)
+		if check != nil {
+			return canonical, fmt.Errorf("persisted terminal receipt lacks canonical commitment: %w", check)
+		}
+		if canonical != saved.Outcome {
+			return zero, fmt.Errorf("persisted terminal receipt differs from canonical outcome")
+		}
 		if e = c.verifyCommitted(ctx, r, saved.Outcome); e != nil {
 			return zero, e
 		}
@@ -121,6 +128,9 @@ func (c *Coordinator) Resume(ctx context.Context, id string) (feedstore.CommitOu
 		out, e = c.Store.Resume(ctx, feedstore.Web, op, maxAncestry)
 	}
 	if e != nil {
+		if errors.Is(e, feedstore.ErrConflict) && out.Status == "conflict" {
+			e = errors.Join(e, c.Journal.AbortPublicationAttempt(id))
+		}
 		return out, e
 	}
 	if out.Status != "committed" {
@@ -155,6 +165,19 @@ func validateAttempt(a *storage.PublicationAttempt, r Recipe, ref feedstore.Ref)
 	return nil
 }
 func (c *Coordinator) verifyRecipeBindings(ctx context.Context, r Recipe) error {
+	// Recovery applies the same byte/path MIME check as fresh preparation, before
+	// any journal restoration, head mutation or terminal-success claim.
+	for _, d := range r.Desired {
+		body, e := c.Store.ReadWebArtifact(ctx, d.Entry)
+		if e != nil {
+			return fmt.Errorf("sealed Web output unavailable: %w", e)
+		}
+		actual, e := fileMIME(d.Path, body)
+		if e != nil || actual != d.Entry.MediaType {
+			return fmt.Errorf("sealed Web output MIME mismatch: %s", d.Path)
+		}
+	}
+
 	if _, e := c.verifySource(ctx, r.Trust); e != nil {
 		return e
 	}

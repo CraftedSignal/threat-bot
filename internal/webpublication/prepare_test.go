@@ -127,7 +127,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	inv := []SourceFile{{Path: "site/content/briefs/a.md", Entry: entry}}
-	trust := Trust{FeedAnchor: head, Source: feedstore.Source{Sequence: head.Sequence, Root: head.Root}, PublicInputs: inv, PublicInventorySHA256: hashJSON(inv), Revision: "reviewed-revision", Tools: []feedrenderer.File{{Path: "hugo", SHA256: strings.Repeat("b", 64), Size: 12}}, ProjectInputs: []feedrenderer.File{}}
+	trust := Trust{FeedAnchor: head, Source: feedstore.Source{Sequence: head.Sequence, Root: head.Root}, PublicInputs: inv, PublicInventorySHA256: hashJSON(inv), Revision: strings.Repeat("a", 40), Tools: []feedrenderer.File{{Path: "hugo", SHA256: strings.Repeat("b", 64), Size: 12}, {Path: "node", SHA256: strings.Repeat("c", 64), Size: 12}, {Path: "python3", SHA256: strings.Repeat("d", 64), Size: 12}, {Path: "pagefind", SHA256: strings.Repeat("e", 64), Size: 12}}, ProjectInputs: []feedrenderer.File{}}
 	c := &Coordinator{Store: store, Journal: db, Policy: policyFor(trust)}
 	return &fixture{c, backend, store, db, path, trust, ctx, t}
 }
@@ -149,6 +149,15 @@ func (f *fixture) preparedEdit(id string, files map[string]string, edit func(*fe
 	for _, s := range f.trust.PublicInputs {
 		report.Inputs = append(report.Inputs, feedrenderer.File{Path: strings.TrimPrefix(s.Path, "site/"), SHA256: s.Entry.Ref.SHA256, Size: s.Entry.Ref.Size})
 	}
+	report.Pages = 1
+	report.Briefs = 1
+	report.NativeOutputs = 1
+	report.DiscoverySHA256 = strings.Repeat("d", 64)
+	report.MembershipSHA256 = strings.Repeat("e", 64)
+	work := filepath.Join(dir, "work")
+	project := filepath.Join(work, "project")
+	report.Environment = []string{"PATH=" + filepath.Join(work, "bin") + string(filepath.ListSeparator) + filepath.Join(project, "node_modules", ".bin"), "HOME=" + filepath.Join(work, "home"), "TMPDIR=" + filepath.Join(work, "tmp"), "TZ=UTC", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "CI=true", "GITHUB_SHA=" + report.Revision, "SITE_OUTPUT=" + filepath.Join(project, "public"), "SOURCE_DATE_EPOCH=" + strconv.FormatInt(a.RenderTime.Unix(), 10), "HUGO_CACHEDIR=" + filepath.Join(work, "cache"), "HUGO_MODULE_PROXY=off", "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOWORK=off", "npm_config_offline=true", "PYTHONDONTWRITEBYTECODE=1", "GOMAXPROCS=2", "HUGO_NUMWORKERMULTIPLIER=2", "RAYON_NUM_THREADS=2"}
+
 	report.InputSHA256 = hashJSON(report.Inputs)
 	for p, b := range files {
 		if e = os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0700); e != nil {

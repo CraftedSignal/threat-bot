@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/feedrenderer"
@@ -86,6 +87,7 @@ type Journal interface {
 	MarkPublicationUnknown(string) error
 	ConfirmPublicationAttempt(string, []byte) error
 	CompletePublicationAttempt(string) error
+	AbortPublicationAttempt(string) error
 }
 
 type Coordinator struct {
@@ -128,12 +130,12 @@ func validateFiles(files []feedrenderer.File, output bool) error {
 	if len(files) > maxEntries {
 		return fmt.Errorf("file inventory cap")
 	}
-	previous := ""
+	seen := map[string]bool{}
 	for _, f := range files {
-		if f.Path <= previous || !validFile(f, output) {
+		if seen[f.Path] || !validFile(f, output) {
 			return fmt.Errorf("invalid file inventory %q", f.Path)
 		}
-		previous = f.Path
+		seen[f.Path] = true
 	}
 	return nil
 }
@@ -168,6 +170,9 @@ func validateRecipe(r Recipe) error {
 	}
 	if r.Report.InputSHA256 != hashJSON(r.Report.Inputs) {
 		return fmt.Errorf("input digest mismatch")
+	}
+	if e = validateCompleteReport(r.Report); e != nil {
+		return e
 	}
 	seenTools := map[string]bool{}
 	for _, tool := range r.Report.Tools {
@@ -208,7 +213,9 @@ func validateRecipe(r Recipe) error {
 	if e = validateFiles(expected, false); e != nil {
 		return e
 	}
-	if !same(expected, r.Report.Inputs) {
+	actualInputs := append([]feedrenderer.File{}, r.Report.Inputs...)
+	sort.Slice(actualInputs, func(i, j int) bool { return actualInputs[i].Path < actualInputs[j].Path })
+	if !same(expected, actualInputs) {
 		return fmt.Errorf("report input does not match accepted project and Feed inventory")
 	}
 	if e = validateFiles(r.Report.Files, true); e != nil {

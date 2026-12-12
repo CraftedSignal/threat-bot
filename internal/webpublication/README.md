@@ -21,7 +21,7 @@ STIX JSON nor imports old HTML. The reviewed site skeleton and installed local
 dependencies are supplied separately. `Prepare` selects canonical source, freezes
 the journal time, invokes the actual checked renderer, and requires its complete
 input/tool/output inventories to match the frozen policy/source and actual fresh
-output tree. A stale prepared project fails instead of changing source authority.
+output tree. Native directory traversal order and the original ordered input digest remain unchanged; comparison uses sorted copies. The complete sealed Report is checked structurally, including counts, digests, tools, baseline/legacy, mappings, STIX, relocations and the isolated offline environment. A stale prepared project fails instead of changing source authority.
 The renderer still owns its existing content, baseline and STIX semantic rules.
 
 A canonical recipe contains the complete Report, exact base Head/generation,
@@ -42,19 +42,21 @@ and resumes the exact fence or repeats only the same immutable Commit recipe.
 Missing binding, corrupt/missing recipe/source/output, uncertain reconciliation,
 or a changed base holds publication. It never renders, refreshes the clock,
 selects a new source/base/ID, or changes the payload. Receipt persistence precedes
-local completion. A lost local seal is repairable only for the identical original
+local completion. A terminal local receipt additionally requires exact canonical Reconcile proof, never just candidate existence. Recovery verifies staged output bytes and actual path/byte MIME before mutation or a success claim. A lost local seal is repairable only for the identical original
 empty preparing identity; another preparer's clock/payload is never adopted.
+
+A synchronous Build/validation failure is audited as aborted only when the current invocation knows no operation-binding request was attempted. A verified terminal core conflict also closes its local row so a later operation can proceed. Attempted remote seals, missing bindings after uncertainty, unknown outcomes and local receipt failures stay held. Aborted rows and exact frozen evidence remain for audit.
 
 Previous route owners and tombstones come only from the private recipe whose
 operation ID/payload, source, ancestry and complete desired output map match the
 exact prior Web root. Prior hashed SHA-384 CSS and pinned English Pagefind 1.6
-hashed files are resolved and carried byte-identically at their original URLs.
+hashed files (including gzip `.pf_filter` artifacts with their verified original MIME) are resolved and carried byte-identically at their original URLs.
 Mutable Pagefind entrypoints, foreign paths and old HTML cannot be carried. Every
 old path absent from the complete desired set receives an explicit deletion.
 
 Limits: ancestry checks inspect at most 10,000 roots; inventories at most 1,000,000
 entries. The adapter verifies bytes individually and has not established runtime
-resource/latency capacity for the physical corpus. It provides no scheduler,
+resource/latency/cost capacity for the physical corpus. Staging and repeated full-byte verification costs must be measured before enabling a runtime cadence. It provides no scheduler,
 source-event admission lease, concurrent pre-render lease, deployment, IAM or
 configuration integration. Bootstrap anchor/baseline and reviewed site/tool pins
 must be supplied from independent accepted evidence. Existing offline legacy

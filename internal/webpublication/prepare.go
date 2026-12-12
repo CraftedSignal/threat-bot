@@ -148,15 +148,22 @@ func (c *Coordinator) Prepare(ctx context.Context, in PrepareInputs) (feedstore.
 	o.PreviousRouteState = cap.previousState
 	report, e := feedrenderer.Build(ctx, o, in.Log)
 	if e != nil {
-		return feedstore.Ref{}, e
+		// This invocation knows Build returned before any operation binding or CAS.
+		return feedstore.Ref{}, errors.Join(e, c.Journal.AbortPublicationAttempt(a.ID))
 	}
 	return c.prepareReport(ctx, a, t, cap, report, o.Destination)
 }
 
-func (c *Coordinator) prepareReport(ctx context.Context, a *storage.PublicationAttempt, t Trust, cap captured, report feedrenderer.Report, destination string) (feedstore.Ref, error) {
+func (c *Coordinator) prepareReport(ctx context.Context, a *storage.PublicationAttempt, t Trust, cap captured, report feedrenderer.Report, destination string) (result feedstore.Ref, resultErr error) {
 	if a == nil || a.Namespace != "web" || a.State != "preparing" || len(a.Rows) != 0 || a.Fingerprint != hashJSON(t) || a.RenderTime.Format(time.RFC3339Nano) != report.Clock || !same(report.PreviousState, cap.previousState) {
 		return feedstore.Ref{}, fmt.Errorf("frozen attempt/report mismatch")
 	}
+	bindingAttempted := false
+	defer func() {
+		if resultErr != nil && !bindingAttempted {
+			resultErr = errors.Join(resultErr, c.Journal.AbortPublicationAttempt(a.ID))
+		}
+	}()
 	r := Recipe{Schema: "web-publication-v1", ID: a.ID, Fingerprint: a.Fingerprint, Trust: t, ObservedFeedHead: cap.observed, Base: cap.base, BaseGeneration: cap.generation, Report: report, Desired: []DesiredFile{}, Deleted: []string{}}
 	if cap.previous != nil {
 		ref := cap.previous.RecipeRef
@@ -251,6 +258,7 @@ func (c *Coordinator) prepareReport(ctx context.Context, a *storage.PublicationA
 	if e != nil {
 		return feedstore.Ref{}, e
 	}
+	bindingAttempted = true
 	if e = c.Store.SealWebOperation(ctx, a.ID, ref, hashJSON(policyFor(t))); e != nil {
 		return feedstore.Ref{}, e
 	}

@@ -1,6 +1,8 @@
 package webpublication
 
 import (
+	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,5 +172,48 @@ func TestPinnedRetainedAssetGrammar(t *testing.T) {
 		if retainedAsset(p, "application/octet-stream") {
 			t.Errorf("mutable or foreign path admitted %s", p)
 		}
+	}
+}
+
+func TestGzipPagefindFilterRetainsExactReviewedHashedURL(t *testing.T) {
+	f := newFixture(t)
+	var b bytes.Buffer
+	g := gzip.NewWriter(&b)
+	if _, err := g.Write([]byte("synthetic filter fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := "pagefind/filter/en_bd1dd5b.pf_filter"
+	_, err := f.preparedEdit("first", map[string]string{"index.html": "one", path: b.String()}, func(r *feedrenderer.Report, _ string) {
+		for i := range r.Files {
+			if r.Files[i].Path == path {
+				r.Files[i].MediaType = "application/x-gzip"
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := f.c.Resume(f.ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.newJournal()
+	if _, err := f.prepared("second", map[string]string{"index.html": "two"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.c.Resume(f.ctx, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, body, err := f.store.Resolve(f.ctx, feedstore.Web, first.Root, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, current, err := f.store.Resolve(f.ctx, feedstore.Web, second.Root, path)
+	if err != nil || old != got || !bytes.Equal(body, current) {
+		t.Fatalf("pinned hashed filter URL lost: %v", err)
 	}
 }

@@ -140,7 +140,7 @@ func (p *Publisher) recoverStorageAttempt(a *storage.PublicationAttempt) error {
 	}
 	if errors.Is(err, feedstore.ErrUnknown) {
 		// Only core Resume can retry an in-flight candidate, never the callback.
-		if err := p.requirePaidServedAdmission(); err != nil {
+		if err := p.requirePaidServedAdmission(a.ID); err != nil {
 			return err
 		}
 		out, err = p.feedStore.Resume(context.Background(), feedstore.Feed, op, 10000)
@@ -266,7 +266,7 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	return nil
 }
 func (p *Publisher) commitStorageAttempt(a *storage.PublicationAttempt) error {
-	if err := p.requirePaidServedAdmission(); err != nil {
+	if err := p.requirePaidServedAdmission(a.ID); err != nil {
 		return err
 	}
 	var plan storagePlan

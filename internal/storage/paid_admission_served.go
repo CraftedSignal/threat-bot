@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
@@ -22,8 +23,11 @@ type PaidServedReceipt struct {
 	Sequence    uint64        `json:"sequence"`
 }
 type paidServedEnvelope struct {
-	Version  int                 `json:"version"`
-	Receipts []PaidServedReceipt `json:"receipts"`
+	// Nonempty only when this incident was introduced atomically for a sealed
+	// publication fence. Existing quota incidents can never acquire this right.
+	ProvisionalAttempt string              `json:"provisional_attempt,omitempty"`
+	Version            int                 `json:"version"`
+	Receipts           []PaidServedReceipt `json:"receipts"`
 }
 
 const maxPaidServedReceipts = 128
@@ -36,7 +40,7 @@ func validateServedEnvelope(w *paidAdmissionWire) error {
 	if w.Served == nil {
 		return nil
 	}
-	if w.Served.Version != 1 || w.Served.Receipts == nil || len(w.Served.Receipts) > maxPaidServedReceipts {
+	if len(w.Served.ProvisionalAttempt) > 256 || w.Served.Version != 1 || w.Served.Receipts == nil || len(w.Served.Receipts) > maxPaidServedReceipts {
 		return errInvalidPaidAdmission
 	}
 	seen := map[string]bool{}
@@ -229,4 +233,54 @@ func (d *DB) RequirePaidServedAdmission(expectedToken string) (string, error) {
 		return "", e
 	}
 	return token, nil
+}
+
+// CreatePaidServedAdmission atomically introduces the marker, downgrade fence
+// and its journal ownership. A crash cannot leave an unclassified quota hold.
+// This is insert-only and cannot reclassify a pre-existing incident.
+func (d *DB) CreatePaidServedAdmission(hold paidadmission.Hold, attemptID string) (string, error) {
+	if attemptID == "" || len(attemptID) > 256 {
+		return "", ErrPaidAdmissionConflict
+	}
+	return d.savePaidAdmission(hold, "", attemptID)
+}
+
+// ClearProvisionalPaidServedAdmissionIfDrained restores only an admission that
+// was open before this fence and whose owned attempt positively did not commit.
+// UNKNOWN, complete-without-obligation, owed, or pre-existing incidents stay held.
+func (d *DB) ClearProvisionalPaidServedAdmissionIfDrained(expectedToken, incident string) (bool, error) {
+	if expectedToken == "" || incident == "" {
+		return false, ErrPaidAdmissionConflict
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	w, current, err := loadPaidAdmission(tx)
+	if err != nil {
+		return false, err
+	}
+	if w == nil || current != expectedToken || w.Nonce != incident || w.Served == nil || w.Served.ProvisionalAttempt == "" || len(w.Served.Receipts) != 0 {
+		return false, nil
+	}
+	var fingerprint, state string
+	if err = tx.QueryRow(`SELECT fingerprint,state FROM publication_attempts WHERE id=? AND namespace='feed'`, w.Served.ProvisionalAttempt).Scan(&fingerprint, &state); err != nil {
+		return false, err
+	}
+	if state != "aborted" || fingerprint != w.Hold.Sink {
+		return false, nil
+	}
+	var pending bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM publish_outbox WHERE brief_id<>? AND kind<>?) OR EXISTS(SELECT 1 FROM publication_intents) OR EXISTS(SELECT 1 FROM publication_attempts WHERE state NOT IN ('complete','aborted'))`, paidAdmissionID, paidAdmissionKind).Scan(&pending)
+	if err != nil || pending {
+		return false, err
+	}
+	if _, err = tx.Exec(`DELETE FROM publish_outbox WHERE brief_id=? AND kind=?`, paidAdmissionID, paidAdmissionKind); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }

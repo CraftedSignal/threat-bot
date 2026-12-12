@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -415,5 +416,70 @@ func TestPaidServedMigrationRequiresExplicitExactOldSink(t *testing.T) {
 				t.Fatalf("lost current incident/token %+v %s %v", hold, token, e)
 			}
 		})
+	}
+}
+
+func TestPaidServedProvenNoncommitReleasesOnlyIntroducedFence(t *testing.T) {
+	for _, priorQuota := range []bool{false, true} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("priorQuota=%v/restart=%v", priorQuota, restart), func(t *testing.T) {
+				p, s, db, _ := storagePublisherFixture(t)
+				p.UseSegmented = true
+				gate := paidadmission.New()
+				WithPaidAdmission(gate)(p)
+				now := time.Now().UTC()
+				p.admissionNow = func() time.Time { return now }
+				if priorQuota {
+					savedAdmissionHold(t, db, p.paidAdmissionSink(), now)
+				}
+				if err := p.InitializePaidAdmission(); err != nil {
+					t.Fatal(err)
+				}
+				if gate.Closed() != priorQuota {
+					t.Fatal("incorrect initial admission")
+				}
+				p.admissionState.probe = true
+				err := p.withAtomicPublication("maintenance", func() error {
+					paidFeedCommit(t, s, "competing-writer")
+					return putFixtureSelection(p, map[string]bool{"new": true})
+				})
+				p.admissionState.probe = false
+				if !errors.Is(err, ErrPublicationConflict) {
+					t.Fatalf("want proven conflict, got %v", err)
+				}
+				if a, err := db.UnresolvedPublicationAttempt("feed"); err != nil || a != nil {
+					t.Fatalf("unresolved: %+v %v", a, err)
+				}
+				if rows, err := db.ListPublishOutbox(); err != nil || len(rows) != 0 {
+					t.Fatalf("unexpected retained work: %+v %v", rows, err)
+				}
+				if _, owed, err := db.LoadPaidServedReceipts(); err != nil || len(owed) != 0 {
+					t.Fatalf("unexpected owed receipts: %+v %v", owed, err)
+				}
+				if restart {
+					p, db, gate = reopenPaidServedPublisher(t, p, db, s)
+				}
+				h, _, err := db.LoadPaidAdmission()
+				if err != nil || h == nil {
+					t.Fatalf("missing precommit fence: %+v %v", h, err)
+				}
+				now = h.RetryAt
+				err = p.RetryPaidAdmission(context.Background())
+				if priorQuota {
+					if err == nil || !gate.Closed() {
+						t.Fatalf("preexisting quota cleared by noncommit: %v", err)
+					}
+					assertAdmissionHeld(t, db, gate)
+				} else {
+					if err != nil || gate.Closed() {
+						t.Fatalf("proven noncommit permanently held: %v", err)
+					}
+					h, _, err = db.LoadPaidAdmission()
+					if err != nil || h != nil {
+						t.Fatalf("introduced fence not drained: %+v %v", h, err)
+					}
+				}
+			})
+		}
 	}
 }

@@ -102,6 +102,10 @@ func (d *DB) LoadPaidAdmission() (*paidadmission.Hold, string, error) {
 // SavePaidAdmission atomically inserts a new incident or updates the exact
 // current token. Empty expectedToken is insert-only, never an overwrite.
 func (d *DB) SavePaidAdmission(hold paidadmission.Hold, expectedToken string) (string, error) {
+	return d.savePaidAdmission(hold, expectedToken, "")
+}
+
+func (d *DB) savePaidAdmission(hold paidadmission.Hold, expectedToken, provisionalAttempt string) (string, error) {
 	if err := hold.Validate(); err != nil {
 		return "", err
 	}
@@ -123,6 +127,16 @@ func (d *DB) SavePaidAdmission(hold paidadmission.Hold, expectedToken string) (s
 			return "", err
 		}
 		wire = &paidAdmissionWire{Nonce: hex.EncodeToString(nonce)}
+		if provisionalAttempt != "" {
+			var fingerprint, state string
+			if err = tx.QueryRow(`SELECT fingerprint,state FROM publication_attempts WHERE id=? AND namespace='feed'`, provisionalAttempt).Scan(&fingerprint, &state); err != nil {
+				return "", err
+			}
+			if fingerprint != hold.Sink || (state != "sealed" && state != "unknown" && state != "committed") {
+				return "", ErrPaidAdmissionConflict
+			}
+			wire.Served = &paidServedEnvelope{Version: 1, Receipts: []PaidServedReceipt{}, ProvisionalAttempt: provisionalAttempt}
+		}
 	}
 	wire.Hold = hold
 	payload, err := json.Marshal(wire)

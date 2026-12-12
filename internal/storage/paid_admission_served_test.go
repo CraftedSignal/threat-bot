@@ -174,3 +174,116 @@ func TestServedAdmissionFencePrecedesRemoteCommit(t *testing.T) {
 		t.Fatal("v0.5.0 strict marker reader accepted served fence")
 	}
 }
+
+func TestServedAdmissionProvisionalCleanupRequiresExactAbortedAttempt(t *testing.T) {
+	for _, kind := range []string{"aborted", "sealed", "unknown", "committed", "complete", "pending", "intent", "wrong-token", "wrong-incident", "rotation", "preexisting", "owed"} {
+		t.Run(kind, func(t *testing.T) {
+			d := admissionDB(t)
+			hold := admissionHold()
+			a, err := d.BeginPublicationAttempt("feed", "provisional", hold.Sink, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = d.SealPublicationAttempt(a.ID, []byte(`{}`), strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+			var token string
+			if kind == "preexisting" {
+				token, err = d.SavePaidAdmission(hold, "")
+				if err == nil {
+					token, err = d.RequirePaidServedAdmission(token)
+				}
+			} else {
+				token, err = d.CreatePaidServedAdmission(hold, a.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			incident, _, err := d.LoadPaidServedReceipts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "sealed":
+			case "unknown":
+				err = d.MarkPublicationUnknown(a.ID)
+			case "committed", "complete", "owed":
+				err = d.MarkPublicationUnknown(a.ID)
+				outcome, _ := json.Marshal(feedstore.CommitOutcome{Status: "committed", Root: feedstore.Ref{SHA256: strings.Repeat("d", 64), Size: 100}, Sequence: 1})
+				if err == nil {
+					err = d.ConfirmPublicationAttempt(a.ID, outcome)
+				}
+				a.State = "committed"
+				a.Digest = strings.Repeat("a", 64)
+				a.Receipt = outcome
+				if kind == "owed" && err == nil {
+					token, err = d.SavePaidServedReceipt(token, a)
+				}
+				if kind != "committed" && err == nil {
+					err = d.CompletePublicationAttempt(a.ID)
+				}
+			default:
+				err = d.AbortPublicationAttempt(a.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "pending":
+				_, err = d.UpsertPublishOutbox("pending", OutboxKindBrief, "body")
+			case "intent":
+				_, err = d.db.Exec(`INSERT INTO drafts(id,source,brief_yaml,created_at) VALUES('draft','source','body','now'); INSERT INTO publication_intents(draft_id,brief_yaml,created_at) VALUES('draft','body','now')`)
+			case "wrong-token":
+				token = strings.Repeat("f", 64)
+			case "wrong-incident":
+				incident = strings.Repeat("f", 64)
+			case "rotation":
+				hold.Failures++
+				token, err = d.SavePaidAdmission(hold, token)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleared, err := d.ClearProvisionalPaidServedAdmissionIfDrained(token, incident)
+			want := kind == "aborted" || kind == "rotation"
+			if err != nil || cleared != want {
+				t.Fatalf("unsafe or stranded cleanup: cleared=%v want=%v err=%v", cleared, want, err)
+			}
+		})
+	}
+}
+
+func TestServedAdmissionProvisionalCreationIsAtomicAndBoundToAttempt(t *testing.T) {
+	d := admissionDB(t)
+	hold := admissionHold()
+	if _, err := d.CreatePaidServedAdmission(hold, "missing"); err == nil {
+		t.Fatal("created fence without journal attempt")
+	}
+	if h, _, err := d.LoadPaidAdmission(); err != nil || h != nil {
+		t.Fatalf("failed creation left partial marker: %+v %v", h, err)
+	}
+	a, err := d.BeginPublicationAttempt("feed", "preparing", hold.Sink, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.CreatePaidServedAdmission(hold, a.ID); err == nil {
+		t.Fatal("created fence for unsealed preparation")
+	}
+	if err = d.SealPublicationAttempt(a.ID, []byte(`{}`), strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	token, err := d.CreatePaidServedAdmission(hold, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, current, err := loadPaidAdmission(d.db)
+	if err != nil || w == nil || w.Served == nil || w.Served.ProvisionalAttempt != a.ID || current != token {
+		t.Fatalf("initial marker/envelope ownership not atomic: %+v %v", w, err)
+	}
+	if _, err = d.CreatePaidServedAdmission(hold, a.ID); err == nil {
+		t.Fatal("insert-only creation overwrote existing marker")
+	}
+	if ok, err := d.ClearPaidAdmissionIfDrained(token); err != nil || ok {
+		t.Fatalf("legacy release accepted provisional fence: %v %v", ok, err)
+	}
+}

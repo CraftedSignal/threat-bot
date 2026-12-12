@@ -230,7 +230,7 @@ func (p *Publisher) verifyPaidFeedCoverage(ctx context.Context, source feedstore
 	return errors.New("public source ancestry bound exhausted")
 }
 
-func (p *Publisher) requirePaidServedAdmission() error {
+func (p *Publisher) requirePaidServedAdmission(attemptID string) error {
 	if p.admission == nil {
 		return nil
 	}
@@ -242,7 +242,7 @@ func (p *Publisher) requirePaidServedAdmission() error {
 	if s.hold == nil {
 		now := p.paidAdmissionNow()
 		h := paidadmission.Hold{Version: 1, Sink: p.paidAdmissionSink(), Since: now, RetryAt: now, Failures: 1}
-		token, e := p.journal.SavePaidAdmission(h, "")
+		token, e := p.journal.CreatePaidServedAdmission(h, attemptID)
 		if e != nil {
 			return e
 		}

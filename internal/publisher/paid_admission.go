@@ -208,6 +208,21 @@ func (p *Publisher) releasePaidAdmissionAfterProgress() error {
 		p.admission.Release()
 		return nil
 	}
+	if s.hold != nil && p.backend == "gcs" {
+		if err := p.paidServedAuthorityAllowed(); err != nil {
+			return err
+		}
+		cleared, err := p.journal.ClearProvisionalPaidServedAdmissionIfDrained(s.token, incident)
+		if err != nil {
+			return err
+		}
+		if cleared {
+			s.hold = nil
+			s.token = ""
+			p.admission.Release()
+			return nil
+		}
+	}
 	if s.hold == nil {
 		if !p.admission.Closed() {
 			return nil
@@ -414,7 +429,7 @@ func (p *Publisher) verifiedPaidStorageReceipt(a *storage.PublicationAttempt) (b
 		return false, errors.New("paid admission publication receipt mismatch")
 	}
 
-	if err := p.requirePaidServedAdmission(); err != nil {
+	if err := p.requirePaidServedAdmission(a.ID); err != nil {
 		return false, err
 	}
 	s := p.admissionState

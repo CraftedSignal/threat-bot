@@ -821,3 +821,24 @@ func TestCaseVariantManifestHTTPFailsClosedForConsumer(t *testing.T) {
 		})
 	}
 }
+
+func TestBareSTIXPreservesDirectoryRedirectWithoutWebSnapshot(t *testing.T) {
+	f, h, _, entries, bodies := setup(t)
+	body := []byte(`{"schema":"stix-release-index-v1"}`)
+	logical := "site/static/stix/index.json"
+	entries[logical] = feedstore.Entry{Ref: ref(body), Kind: "public-stix", MediaType: "application/json"}
+	bodies[logical] = body
+	f.snapshot(t, feedstore.Feed, 2, entries, bodies)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		response := request(h, method, "/stix?version=abc&escaped=%252f")
+		if response.Code != http.StatusMovedPermanently || response.Header().Get("Location") != "/stix/?version=abc&escaped=%252f" {
+			t.Fatalf("%s: %d %v", method, response.Code, response.Header())
+		}
+		if response.Header().Get("Cache-Control") != mutableCache {
+			t.Fatal(response.Header())
+		}
+		if method == http.MethodHead && response.Body.Len() != 0 {
+			t.Fatal("HEAD redirect returned body")
+		}
+	}
+}

@@ -27,6 +27,40 @@ adapted hashes bind this correction and its regression tests. Other historical
 identifiers remain available. Identifier existence does not establish that a
 source documents the corresponding behavior.
 
+Technique-to-tactic relationships were added separately on 2026-12-12 from
+[MITRE's ATT&CK Enterprise v18.1 STIX bundle](https://github.com/mitre-attack/attack-stix-data/blob/b4eb2b84c02b84bb4cceb71c97ae05cb2f33ab38/enterprise-attack/enterprise-attack-18.1.json),
+pinned to commit `b4eb2b84c02b84bb4cceb71c97ae05cb2f33ab38`. The exact
+50,713,170-byte source has SHA-256
+`f857d8f78f2f0c0b7db321a711a39fba98546c1e3076a657684850c83d0962fb`.
+Only `attack-pattern.kill_chain_phases` entries with `kill_chain_name` equal to
+`mitre-attack` are extracted; phase names resolve to tactic IDs using the same
+bundle's `x-mitre-tactic` objects. The generated table covers exactly the 658
+identifiers already in the local catalog, including its retained historical
+identifiers. No technique/tactic IDs or names are refreshed, added or removed.
+All original import and existing adaptation hashes remain unchanged; the
+generator, relationship data, helper and tests have separate local-file hashes.
+
+For example, the pinned data associates T1489 with TA0040, consistent with the
+official [Service Stop page](https://attack.mitre.org/techniques/T1489/). This is
+taxonomy identity only. A source supporting the mapped behavior need not print
+the ATT&CK IDs or names. A canonical association does not establish that behavior
+occurred, nor an actor's objective, observed outcome or impact; those claims
+still need evidence from the original source. Catalog metadata is excluded from
+source quotes and completeness evidence.
+
+To reproduce the relationship file offline after obtaining the exact pinned
+bundle, run:
+
+```sh
+python3 pkg/mitre/generate_tactic_data.py /path/to/enterprise-attack-18.1.json \
+  | gofmt > /tmp/technique_tactics_data.go
+cmp pkg/mitre/technique_tactics_data.go /tmp/technique_tactics_data.go
+```
+
+The generator rejects a different source hash, unresolved tactics, duplicate
+technique rows, or coverage that differs from the existing local catalog. It
+does not download data or infer behavioral facts.
+
 The upstream commit includes a GNU Affero General Public License, Version 3
 `LICENSE` file, verified directly with `git show` against the full repository.
 Its SHA-256 is recorded in `provenance.json`; the initial sparse audit checkout

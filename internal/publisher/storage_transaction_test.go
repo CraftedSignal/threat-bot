@@ -95,7 +95,8 @@ func (r rejectGitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 func TestStorageTransactionCompletePinnedNestedOverlay(t *testing.T) {
 	p, s, _, _ := storagePublisherFixture(t)
 	ctx := context.Background()
-	raw := []byte(`{"version":"1","published_at":"2026-12-12","checksum":"test","content":"ciphertext"}`)
+	envelope, _ := EncryptSegment(&SegmentContent{}, "1", "2026-12-12T00:00:00Z", p.publicKey)
+	raw, _ := json.Marshal(envelope)
 	old, err := s.Commit(ctx, feedstore.Feed, nil, 0, feedstore.Operation{ID: "seed", PayloadSHA256: strings.Repeat("a", 64)}, nil, []feedstore.Change{{Path: "output/briefs/2025.json", Data: raw, Kind: "encrypted-envelope", MediaType: "application/json"}, {Path: "site/static/stix/releases/sha256-" + strings.Repeat("a", 64) + ".json", Data: []byte(`{}`), Kind: "public-stix", MediaType: "application/json"}})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +119,7 @@ func TestStorageTransactionCompletePinnedNestedOverlay(t *testing.T) {
 		if e != nil || b != nil {
 			t.Fatalf("read escaped pinned root: %s %v", b, e)
 		}
-		return p.withAtomicPublication("nested", func() error { return p.putJSONFile(manifestPath, map[string]bool{"new": true}, "", "") })
+		return p.withAtomicPublication("nested", func() error { return putFixtureSelection(p, map[string]bool{"new": true}) })
 	})
 	if !errors.Is(err, ErrPublicationConflict) {
 		t.Fatalf("expected caller observed head conflict: %v", err)
@@ -127,11 +128,11 @@ func TestStorageTransactionCompletePinnedNestedOverlay(t *testing.T) {
 		if _, e := p.stageGitFile("output/briefs/2025.json", raw); e != nil {
 			return e
 		}
-		if e := p.putJSONFile(manifestPath, map[string]bool{"new": true}, "", ""); e != nil {
+		if e := putFixtureSelection(p, map[string]bool{"new": true}); e != nil {
 			return e
 		}
 		b, _, e := p.fetchJSONFile(manifestPath)
-		if e != nil || string(b) != `{"new":true}` {
+		if e != nil || !bytes.Contains(b, []byte(`"new":true`)) {
 			t.Fatalf("staged overlay: %s %v", b, e)
 		}
 		return nil
@@ -154,7 +155,13 @@ func TestStorageTransactionFailsClosedAndRetainsHistoricalSTIX(t *testing.T) {
 		t.Fatal("standalone GCS write allowed")
 	}
 	release := "site/static/stix/releases/sha256-" + strings.Repeat("a", 64) + ".json"
-	if err := p.withAtomicPublication("first", func() error { _, err := p.stageGitFile(release, []byte(`{}`)); return err }); err != nil {
+	if err := p.withAtomicPublication("first", func() error {
+		_, err := p.stageGitFile(release, []byte(`{}`))
+		if err != nil {
+			return err
+		}
+		return putFixtureSelection(p, nil)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, mutate := range []func() error{func() error { _, err := p.stageGitFile(release, []byte(`{"changed":true}`)); return err }, func() error { return p.stageGitDelete(release) }, func() error { _, err := p.stageGitFile("internal/raw.json", []byte(`{}`)); return err }} {
@@ -182,7 +189,7 @@ func TestStoragePreparationCrashAllowsLaterWork(t *testing.T) {
 	if _, _, err = s.ReadHead(context.Background(), feedstore.Feed); !errors.Is(err, feedstore.ErrNotFound) {
 		t.Fatalf("preparation moved head: %v", err)
 	}
-	if err = p.withAtomicPublication("later", func() error { return p.putJSONFile(manifestPath, map[string]int{"ok": 1}, "", "") }); err != nil {
+	if err = p.withAtomicPublication("later", func() error { return putFixtureSelection(p, map[string]bool{"ok": true}) }); err != nil {
 		t.Fatal(err)
 	}
 	a, err := db.UnresolvedPublicationAttempt("feed")
@@ -302,7 +309,7 @@ func TestStorageRemoteCommitLocalReceiptFailureRecoversWithoutRendering(t *testi
 	p.draftPublished = func(DraftPublication) error { completed++; return nil }
 	err = p.withAtomicPublication("commit", func() error {
 		rendered++
-		return p.putJSONFile(manifestPath, map[string]bool{"committed": true}, "", "")
+		return putFixtureSelection(p, map[string]bool{"committed": true})
 	})
 	if err == nil {
 		t.Fatal("receipt failure hidden")
@@ -347,7 +354,7 @@ func TestStorageCommittedCallbackFailureRetainsExactCompletion(t *testing.T) {
 		}
 		return nil
 	}
-	if err := p.withAtomicPublication("first", func() error { return p.putJSONFile(manifestPath, map[string]bool{"committed": true}, "", "") }); err == nil {
+	if err := p.withAtomicPublication("first", func() error { return putFixtureSelection(p, map[string]bool{"committed": true}) }); err == nil {
 		t.Fatal("callback failure hidden")
 	}
 	rows, _ := db.ListPublishOutbox()
@@ -440,7 +447,7 @@ func TestStorageBackfillUsesJournaledMaintenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = p.withAtomicPublication("seed", func() error { _, err := p.putFile("output/briefs/2026-03.json", envelope, "", ""); return err }); err != nil {
+	if err = p.withAtomicPublication("seed", func() error { return putFixtureSegmentSelection(p, "briefs/2026-03.json", envelope) }); err != nil {
 		t.Fatal(err)
 	}
 	if err = p.BackfillMarkdownSlugs([]string{brief.ID}); err != nil {
@@ -540,7 +547,7 @@ func TestStorageActiveCallerBlocksSecondPublisherBeforeRemoteWork(t *testing.T) 
 	p.feedStore = slow
 	result := make(chan error, 1)
 	go func() {
-		result <- p.withAtomicPublication("first", func() error { return p.putJSONFile(manifestPath, map[string]int{"one": 1}, "", "") })
+		result <- p.withAtomicPublication("first", func() error { return putFixtureSelection(p, map[string]bool{"one": true}) })
 	}()
 	select {
 	case <-block.entered:
@@ -682,7 +689,7 @@ func TestStorageRepairManifestUsesPinnedJournaledTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = p.withAtomicPublication("seed", func() error { _, err := p.putFile("output/briefs/2026-03.json", envelope, "", ""); return err }); err != nil {
+	if err = p.withAtomicPublication("seed", func() error { return putFixtureSegmentSelection(p, "briefs/2026-03.json", envelope) }); err != nil {
 		t.Fatal(err)
 	}
 	if err = p.RepairManifest(); err != nil {
@@ -697,4 +704,38 @@ func TestStorageRepairManifestUsesPinnedJournaledTransaction(t *testing.T) {
 	if err = json.Unmarshal(raw, &manifest); err != nil || len(manifest.Segments) != 1 || h.Sequence != 2 {
 		t.Fatalf("repair %+v %v", manifest, err)
 	}
+}
+
+// A real minimal selection keeps transaction/recovery fixtures consumer-valid.
+func putFixtureSelection(p *Publisher, extra map[string]bool) error {
+	checksum, err := p.getFileSHA("output/briefs/2025.json")
+	if err != nil {
+		return err
+	}
+	if checksum == "" {
+		envelope, e := EncryptSegment(&SegmentContent{}, "1", "2026-03-22T00:00:00Z", p.publicKey)
+		if e != nil {
+			return e
+		}
+		checksum, err = p.putFile("output/briefs/2025.json", envelope, "", "")
+		if err != nil {
+			return err
+		}
+	}
+	manifest := map[string]any{"version": "1", "segments": []SegmentEntry{{Path: "briefs/2025.json", Checksum: checksum}}}
+	for key, value := range extra {
+		manifest[key] = value
+	}
+	return p.putJSONFile(manifestPath, manifest, "", "")
+}
+func putFixtureSegmentSelection(p *Publisher, name string, envelope *BundleManifest) error {
+	checksum, err := p.putFile("output/"+name, envelope, "", "")
+	if err != nil {
+		return err
+	}
+	content, err := DecryptSegment(envelope, p.publicKey)
+	if err != nil {
+		return err
+	}
+	return p.putJSONFile(manifestPath, &SegmentManifest{Version: "1", Segments: []SegmentEntry{{Path: name, Checksum: checksum, BriefCount: len(content.Briefs)}}}, "", "")
 }

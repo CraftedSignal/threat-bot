@@ -19,7 +19,7 @@ func TestHealthServerHasBoundedRedactedProbesAndTimeouts(t *testing.T) {
 	monitor := llm.NewHealthMonitor()
 	monitor.Register("primary", "model")
 	monitor.RecordError("primary", "model", errors.New("BENIGN_HEALTH_SENTINEL"))
-	srv := newHealthServer(&poll, monitor)
+	srv := newHealthServer(&poll, monitor, nil)
 	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
 		t.Error("health server has unbounded timeouts")
 	}

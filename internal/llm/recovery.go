@@ -46,6 +46,9 @@ func (b *VertexBatch) recover(ctx context.Context, reqs []Request) (map[string]s
 	return b.runRecoverable(ctx, reqs, false)
 }
 func (b *VertexBatch) runRecoverable(ctx context.Context, reqs []Request, allowCreate bool) (map[string]string, error) {
+	if checkGate(b.admission) != nil {
+		allowCreate = false
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -47,7 +47,11 @@ type processingCandidate struct {
 	// existed.
 	GroundingRepairedIssues []string `yaml:",omitempty"`
 	GroundingAttemptCount   int
-	GroundingRecheckFailed  bool
+	// An admission deferral resumes this exact reserved round, including when
+	// an earlier transport attempt may already have incurred cost. Never refund
+	// an ambiguous request or reserve another round merely to resume it.
+	GroundingDeferredReservation string `yaml:",omitempty"`
+	GroundingRecheckFailed       bool
 	// Retains the need to check sanitized Sploitus evidence across restarts.
 	SploitusPoCRecheckPending bool `yaml:",omitempty"`
 	CNAEndpointRecheckPending bool `yaml:",omitempty"`
@@ -84,6 +88,7 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.GroundingIssueHistory = nil
 	s.GroundingRepairedIssues = nil
 	s.GroundingAttemptCount = 0
+	s.GroundingDeferredReservation = ""
 	s.GroundingRecheckFailed = false
 	s.SploitusPoCRecheckPending = false
 	s.CNAEndpointRecheckPending = false

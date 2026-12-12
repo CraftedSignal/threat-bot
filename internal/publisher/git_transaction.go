@@ -63,10 +63,16 @@ type gitPublication struct {
 	afterCommit []func()
 }
 
-func (p *Publisher) withAtomicPublication(message string, publish func() error) error {
+func (p *Publisher) withAtomicPublication(message string, publish func() error) (err error) {
 	if p.publication != nil {
 		return publish()
 	}
+
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 
 	if p.backend != "" && p.backend != "git" {
 		return p.withStoragePublication(message, publish)
@@ -348,15 +354,29 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 	if commit.SHA == "" {
 		return fmt.Errorf("GitHub returned an empty commit SHA")
 	}
+	var ref struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
 	if err := p.gitJSON(context.Background(), http.MethodPatch, "git/refs/heads/"+url.PathEscape(p.publicationBranch()), map[string]any{
 		"sha": commit.SHA, "force": false,
-	}, nil, nil); err != nil {
+	}, &ref, nil); err != nil {
 		return &publicationRefError{err: err}
+	}
+	if ref.Object.SHA != commit.SHA {
+		return errors.New("GitHub returned an unexpected committed ref SHA")
+	}
+	if p.admission != nil {
+		p.admissionState.proof = true
 	}
 	return nil
 }
 
 func (p *Publisher) gitJSON(ctx context.Context, method, endpoint string, input, output any, headers http.Header) error {
+	if err := p.checkPaidPublication(); err != nil {
+		return err
+	}
 	var payload []byte
 	var err error
 	if input != nil {
@@ -398,7 +418,7 @@ func (p *Publisher) gitJSON(ctx context.Context, method, endpoint string, input,
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, githubErrorBodyBytes))
 			_ = resp.Body.Close()
-			lastErr = &githubAPIError{status: resp.StatusCode, body: string(body)}
+			lastErr = p.captureRepositoryQuota(&githubAPIError{status: resp.StatusCode, body: string(body)})
 			if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 				return lastErr
 			}

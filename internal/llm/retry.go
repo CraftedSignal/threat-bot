@@ -32,6 +32,9 @@ func retryDo(client *http.Client, req *http.Request) (*http.Response, error) {
 	var lastErr error
 	retryAfter := ""
 	for attempt := 0; attempt <= maxRetryAttempts; attempt++ {
+		if err := checkPaidAdmission(req.Context()); err != nil {
+			return nil, err
+		}
 		if attempt > 0 {
 			delay := retryDelay(attempt-1, retryAfter, time.Now())
 			retryAfter = ""
@@ -56,6 +59,9 @@ func retryDo(client *http.Client, req *http.Request) (*http.Response, error) {
 			}
 		}
 
+		if err := checkPaidAdmission(req.Context()); err != nil {
+			return nil, err
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			// Network error — retry if we have attempts left.

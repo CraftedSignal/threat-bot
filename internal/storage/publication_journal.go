@@ -80,6 +80,11 @@ func (d *DB) LockPublication() (func(), error) {
 	return func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN); _ = f.Close() }, nil
 }
 func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected []OutboxRow) (*PublicationAttempt, error) {
+	for _, r := range expected {
+		if isAdmissionControl(r.ID, r.Kind) {
+			return nil, errReservedAdmissionControl
+		}
+	}
 	if id == "" || namespace != "feed" || fingerprint == "" {
 		return nil, fmt.Errorf("invalid publication attempt identity")
 	}
@@ -133,6 +138,11 @@ func (d *DB) UnresolvedPublicationAttempt(namespace string) (*PublicationAttempt
 	}
 	if err = json.Unmarshal(raw, &a.Rows); err != nil {
 		return nil, err
+	}
+	for _, r := range a.Rows {
+		if isAdmissionControl(r.ID, r.Kind) {
+			return nil, errReservedAdmissionControl
+		}
 	}
 	return a, nil
 }
@@ -197,14 +207,50 @@ func (d *DB) transitionPublication(id, from, to string, receipt []byte) error {
 
 // Exact comparisons include payload bytes, because seq resets on an empty table.
 func (d *DB) DeletePublishOutboxExact(r OutboxRow) error {
+	if isAdmissionControl(r.ID, r.Kind) {
+		return errReservedAdmissionControl
+	}
 	_, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, r.ID, r.Kind, r.Seq, r.Payload)
 	return err
 }
 func (d *DB) ReplacePublishOutboxExact(r OutboxRow, payload string) (bool, error) {
+	if isAdmissionControl(r.ID, r.Kind) {
+		return false, errReservedAdmissionControl
+	}
 	result, err := d.db.Exec(`UPDATE publish_outbox SET brief_yaml=? WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, payload, r.ID, r.Kind, r.Seq, r.Payload)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
 	return n == 1, err
+}
+
+// PublicationJournalPath returns the SQLite canonical file path without taking a transaction.
+// Transient publication bodies must reside on this same durable volume.
+func (d *DB) PublicationJournalPath() (string, error) {
+	rows, err := d.db.Query(`PRAGMA database_list`)
+	if err != nil {
+		return "", err
+	}
+	filename := ""
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err = rows.Scan(&seq, &name, &file); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if name == "main" {
+			filename = file
+		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return "", err
+	}
+	if filename == "" {
+		return "", fmt.Errorf("publication requires a file-backed durable journal")
+	}
+	return filename, nil
 }

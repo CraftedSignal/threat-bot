@@ -14,7 +14,7 @@ import (
 
 // newServicePublisher builds a publisher with durable outbox and idempotent
 // completion callbacks. GCS commands share this lifecycle and journal.
-func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *slog.Logger, llmClient llm.Client, db *storage.DB) *publisher.Publisher {
+func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *slog.Logger, llmClient llm.Client, db *storage.DB, opts ...publisher.PublisherOption) *publisher.Publisher {
 	pub := publisher.New(cfg.Publish.RepoSlug, cfg.Publish.FeedPublicKey, ghTokenFn, logger, publicationSettings(cfg),
 		publisher.WithLLMClient(llmClient), publisher.WithOutbox(db),
 		publisher.WithBlobCache(cfg.Publish.CacheDir),
@@ -27,6 +27,9 @@ func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *sl
 		publisher.WithRetirementApplied(func(r publisher.Retirement) error {
 			return finishRestoredRetirement(db, r)
 		}))
+	for _, opt := range opts {
+		opt(pub)
+	}
 	return pub
 }
 

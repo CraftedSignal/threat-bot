@@ -4,15 +4,21 @@ import (
 	"context"
 	"fmt"
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"net/http"
 	"sync/atomic"
 	"time"
 )
 
-func newHealthServer(poll *atomic.Bool, monitor *llm.HealthMonitor) *http.Server {
+func newHealthServer(poll *atomic.Bool, monitor *llm.HealthMonitor, gate *paidadmission.Gate) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if poll.Load() {
+			if gate != nil && gate.Closed() {
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintln(w, "ok publication_backpressure collect_only")
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintln(w, "ok")
 		} else {
@@ -21,6 +27,16 @@ func newHealthServer(poll *atomic.Bool, monitor *llm.HealthMonitor) *http.Server
 		}
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if gate != nil && gate.Closed() {
+			if !poll.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintln(w, "poll loop unhealthy")
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintln(w, "ok publication_backpressure collect_only")
+			return
+		}
 		status := monitor.Status()
 		if !status.OK {
 			w.WriteHeader(http.StatusServiceUnavailable)

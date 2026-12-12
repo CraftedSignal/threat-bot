@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -15,8 +17,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/craftedsignal/threat-bot/pkg/feedrelease"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/feedstore"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 // WithBackend explicitly selects git (the default) or the source-only gcs
@@ -36,7 +41,8 @@ type storagePublication struct {
 	base       *feedstore.Head
 	generation int64
 	staged     map[string]feedstore.Change
-	bytes      map[string][]byte
+	spoolDir   string
+	spool      *publicationSpool
 	attempt    *storage.PublicationAttempt
 }
 
@@ -74,7 +80,12 @@ func (p *Publisher) initializeStorage() error {
 
 // RecoverPublication runs before restoring any outbox inputs. An unresolved GCS
 // attempt also blocks legacy rollback; it is never reinterpreted as Git work.
-func (p *Publisher) RecoverPublication() error {
+func (p *Publisher) RecoverPublication() (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
 	if p.journal == nil {
 		if p.backend == "gcs" {
 			return fmt.Errorf("gcs publication requires a durable journal")
@@ -86,6 +97,9 @@ func (p *Publisher) RecoverPublication() error {
 		return err
 	}
 	defer unlock()
+	if err := p.cleanupInactiveSpools(); err != nil {
+		return err
+	}
 	a, err := p.journal.UnresolvedPublicationAttempt("feed")
 	if err != nil || a == nil {
 		return err
@@ -148,6 +162,9 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 		return err
 	}
 	defer unlock()
+	if err := p.cleanupInactiveSpools(); err != nil {
+		return err
+	}
 	unresolved, err := p.journal.UnresolvedPublicationAttempt("feed")
 	if err != nil {
 		return err
@@ -159,7 +176,7 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	}
 	rows := []storage.OutboxRow{}
 	if p.captureOutbox {
-		for id, seq := range p.outboxSeq {
+		for id, seq := range p.outboxSnapshot() {
 			row, ok := p.outboxRows[id]
 			if !ok || row.Seq != seq {
 				return fmt.Errorf("missing exact buffered outbox identity: %s", id)
@@ -172,7 +189,12 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	if err != nil {
 		return err
 	}
-	tx := &storagePublication{staged: map[string]feedstore.Change{}, bytes: map[string][]byte{}, attempt: a}
+	spool, err := p.newPublicationSpool(a.ID)
+	if err != nil {
+		return err
+	}
+	defer p.closePublicationSpool(spool)
+	tx := &storagePublication{staged: map[string]feedstore.Change{}, spoolDir: spool.path, spool: spool, attempt: a}
 	// The attempt identity and frozen input predate even head reads and uploads.
 	h, g, err := p.feedStore.ReadHead(context.Background(), feedstore.Feed)
 	if err != nil && !errors.Is(err, feedstore.ErrNotFound) {
@@ -185,7 +207,13 @@ func (p *Publisher) withStoragePublication(message string, publish func() error)
 	p.storageTx = tx
 	p.publication = &gitPublication{message: message, staged: map[string]stagedGitFile{}, readPaths: map[string]struct{}{}}
 	defer func() { p.storageTx = nil; p.publication = nil }()
-	if err = publish(); err != nil {
+	if err = publish(); err == nil && len(tx.staged) == 0 && len(a.Rows) == 0 {
+		return p.journal.AbortPublicationAttempt(a.ID)
+	}
+	if err == nil {
+		err = p.validateStorageCandidate()
+	}
+	if err != nil {
 		// No Commit was called; the exclusive lock and local state prove noncommit.
 		if abortErr := p.journal.AbortPublicationAttempt(a.ID); abortErr != nil {
 			return errors.Join(err, abortErr)
@@ -276,6 +304,10 @@ func (p *Publisher) confirmStorageAttempt(a *storage.PublicationAttempt, out fee
 	return p.finishStorageAttempt(a)
 }
 func (p *Publisher) finishStorageAttempt(a *storage.PublicationAttempt) error {
+	verified, err := p.verifiedPaidStorageReceipt(a)
+	if err != nil {
+		return err
+	}
 	var plan storagePlan
 	if err := json.Unmarshal(a.Plan, &plan); err != nil {
 		return err
@@ -343,7 +375,13 @@ func (p *Publisher) finishStorageAttempt(a *storage.PublicationAttempt) error {
 			}
 		}
 	}
-	return p.journal.CompletePublicationAttempt(a.ID)
+	if err := p.journal.CompletePublicationAttempt(a.ID); err != nil {
+		return err
+	}
+	if verified {
+		p.admissionState.proof = true
+	}
+	return nil
 }
 func (p *Publisher) storageHead() (*feedstore.Head, error) {
 	if p.storageTx != nil {
@@ -382,7 +420,8 @@ func (p *Publisher) storageRead(name string) ([]byte, string, error) {
 			if c.Delete {
 				return nil, "", nil
 			}
-			return bytes.Clone(p.storageTx.bytes[name]), c.Entry.Ref.SHA256, nil
+			body, err := p.storageTx.readSpool(c.Entry.Ref)
+			return body, c.Entry.Ref.SHA256, err
 		}
 	}
 	h, err := p.storageHead()
@@ -413,6 +452,11 @@ func publicationArtifact(name string) (kind, media string, limit int, errorOut e
 	if name == "" || path.Clean(name) != name || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\\x00\r\n") {
 		return "", "", 0, fmt.Errorf("invalid publication path %q", name)
 	}
+	if strings.HasPrefix(name, "output/briefs/") {
+		if _, err := feedsegment.Parse(strings.TrimPrefix(name, "output/")); err != nil {
+			return "", "", 0, err
+		}
+	}
 	media = "application/json"
 	limit = feedstore.MaxArtifact
 	switch {
@@ -423,7 +467,7 @@ func publicationArtifact(name string) (kind, media string, limit int, errorOut e
 		kind = "feed-metadata"
 		limit = 1 << 20
 	case name == cveMetadataPath:
-		kind = "public-input"
+		kind = "encrypted-envelope"
 	case name == bundlePath || (strings.HasPrefix(name, "output/briefs/") || strings.HasPrefix(name, "output/digests/")) && strings.HasSuffix(name, ".json"):
 		kind = "encrypted-envelope"
 	case strings.HasPrefix(name, publicMarkdownDir) && strings.HasSuffix(name, ".md"):
@@ -474,7 +518,9 @@ func (p *Publisher) stageStorageFile(name string, data []byte) (string, error) {
 		return "", err
 	}
 	p.storageTx.staged[name] = feedstore.Change{Path: name, Entry: &entry}
-	p.storageTx.bytes[name] = bytes.Clone(data)
+	if err = p.storageTx.writeSpool(entry.Ref, data); err != nil {
+		return "", err
+	}
 	return entry.Ref.SHA256, nil
 }
 func (p *Publisher) deleteStorageFile(name string) error {
@@ -488,7 +534,6 @@ func (p *Publisher) deleteStorageFile(name string) error {
 		return fmt.Errorf("historical STIX path is append-only: %s", name)
 	}
 	p.storageTx.staged[name] = feedstore.Change{Path: name, Delete: true}
-	delete(p.storageTx.bytes, name)
 	return nil
 }
 func (p *Publisher) storageReadDir(dir string) ([]repoDirEntry, error) {
@@ -574,9 +619,13 @@ func (p *Publisher) backfillStorageMarkdown(slugs []string) error {
 		return err
 	}
 	selection := newBackfillSelection(slugs)
-	names, err := p.listDir("output/briefs")
+	manifest, _, err := p.fetchManifest()
 	if err != nil {
 		return err
+	}
+	names := make([]string, 0, len(manifest.Segments))
+	for _, entry := range manifest.Segments {
+		names = append(names, strings.TrimPrefix(entry.Path, "briefs/"))
 	}
 	var failures []error
 	for _, name := range names {
@@ -645,4 +694,82 @@ func validSTIXMonthName(name string) bool {
 	}
 	_, err := time.Parse("2006-01", strings.TrimSuffix(name, ".json"))
 	return err == nil
+}
+
+// Spool filenames are verified content hashes, never logical publication paths.
+// Durable Stage refs, rather than these transient files, supply crash recovery.
+func (tx *storagePublication) writeSpool(ref feedstore.Ref, data []byte) error {
+	if int64(len(data)) != ref.Size || ComputeChecksum(data) != ref.SHA256 {
+		return fmt.Errorf("spool reference mismatch")
+	}
+	f, err := openSpoolAt(tx.spool.dir, ref.SHA256, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		_, err = tx.readSpool(ref)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("creating spool: %w", err)
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
+}
+func (tx *storagePublication) readSpool(ref feedstore.Ref) ([]byte, error) {
+	if len(ref.SHA256) != 64 || strings.ContainsAny(ref.SHA256, "/\\") || ref.Size <= 0 || ref.Size > feedstore.MaxArtifact {
+		return nil, fmt.Errorf("invalid spool reference")
+	}
+	f, err := openSpoolAt(tx.spool.dir, ref.SHA256, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening spool: %w", err)
+	}
+	defer discardClose(f)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != ref.Size {
+		return nil, fmt.Errorf("spool size mismatch")
+	}
+	body, err := io.ReadAll(io.LimitReader(f, ref.Size+1))
+	if err != nil || int64(len(body)) != ref.Size || ComputeChecksum(body) != ref.SHA256 {
+		return nil, fmt.Errorf("spool integrity mismatch")
+	}
+	return body, nil
+}
+
+// storageCandidate resolves the exact pinned base with its staged overlay.
+// This also verifies untouched selected assets rather than trusting a touched manifest.
+type storageCandidate struct{ p *Publisher }
+
+func (r storageCandidate) Lookup(_ context.Context, name string) (feedstore.Entry, error) {
+	return r.p.storageLookup(name)
+}
+func (r storageCandidate) Resolve(_ context.Context, name string) (feedstore.Entry, []byte, error) {
+	e, err := r.p.storageLookup(name)
+	if err != nil {
+		return e, nil, err
+	}
+	b, _, err := r.p.storageRead(name)
+	return e, b, err
+}
+func (p *Publisher) validateStorageCandidate() error {
+	r := storageCandidate{p}
+	selection, err := feedrelease.Validate(context.Background(), r)
+	if err != nil {
+		return fmt.Errorf("invalid release candidate: %w", err)
+	}
+	for _, asset := range selection.Assets {
+		if asset.Path == manifestPath {
+			continue
+		}
+		entry, body, readErr := r.Resolve(context.Background(), asset.Path)
+		if readErr != nil {
+			return readErr
+		}
+		if entry != asset.Entry {
+			return fmt.Errorf("candidate asset changed")
+		}
+		if err = feedrelease.ValidateAsset(entry, body); err != nil {
+			return fmt.Errorf("invalid candidate asset %s: %w", asset.Path, err)
+		}
+	}
+	// The tag/root string lengths are maximal here; the final real root is fixed width.
+	_, err = selection.Latest(p.settings.SiteURL, feedstore.Head{Namespace: feedstore.Feed, Sequence: ^uint64(0), Root: feedstore.Ref{SHA256: strings.Repeat("a", 64), Size: feedstore.MaxMetadata}})
+	return err
 }

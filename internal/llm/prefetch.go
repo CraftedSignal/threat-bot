@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sync"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 // Request is one model call as a caller makes it: what Generate is given, or
@@ -109,6 +111,7 @@ type PrefetchClient struct {
 	logger     *slog.Logger
 	model      string
 	store      CacheStore
+	admission  *paidadmission.Gate
 	pending    map[string]error
 
 	mu           sync.Mutex
@@ -164,6 +167,11 @@ func (c *PrefetchClient) WithCache(model string, store CacheStore) *PrefetchClie
 }
 
 func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
+	c.prefetch(ctx, reqs, false)
+}
+
+func (c *PrefetchClient) prefetch(ctx context.Context, reqs []Request, recoverOnly bool) {
+	recoverOnly = recoverOnly || checkGate(c.admission) != nil
 	if len(reqs) == 0 {
 		return
 	}
@@ -197,15 +205,17 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	if len(missing) == 0 {
 		return
 	}
-	if c.maxPrompts > 0 && len(missing) > c.maxPrompts {
+	if !recoverOnly && c.maxPrompts > 0 && len(missing) > c.maxPrompts {
 		c.logger.Warn("batch prefetch over max_prompts; the rest run live", "requests", len(missing), "max_prompts", c.maxPrompts)
 		missing = missing[:c.maxPrompts]
 	}
 	start := time.Now()
 	var answers map[string]string
 	var err error
-	if len(missing) < c.minPrompts {
-		c.logger.Info("batch prefetch skipped; too few prompts to batch, running live", "requests", len(missing), "min_prompts", c.minPrompts)
+	if recoverOnly || len(missing) < c.minPrompts {
+		if !recoverOnly {
+			c.logger.Info("batch prefetch skipped; too few prompts to batch, running live", "requests", len(missing), "min_prompts", c.minPrompts)
+		}
 		if recoverer, ok := c.runner.(interface {
 			recover(context.Context, []Request) (map[string]string, error)
 		}); ok {
@@ -353,7 +363,10 @@ func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (s
 		c.markServed(answer)
 		return answer.text, nil
 	}
-	return c.live.Generate(ctx, prompt, system)
+	if err := checkGate(c.admission); err != nil {
+		return "", err
+	}
+	return c.live.Generate(withPaidAdmission(ctx, c.admission), prompt, system)
 }
 
 func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string, out any) error {
@@ -382,7 +395,15 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	if err := c.pendingError(req, unusableCompletedAnswer); err != nil {
 		return err
 	}
-	if err := fillFresh(out, func(fresh any) error { return c.live.GenerateJSON(ctx, prompt, system, fresh) }); err != nil {
+	if err := checkGate(c.admission); err != nil {
+		if c.CachedJSON(ctx, prompt, system, out) {
+			return nil
+		}
+		return err
+	}
+	if err := fillFresh(out, func(fresh any) error {
+		return c.live.GenerateJSON(withPaidAdmission(ctx, c.admission), prompt, system, fresh)
+	}); err != nil {
 		return err
 	}
 	c.persistDecoded(ctx, req, out)
@@ -394,7 +415,15 @@ func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.live.GenerateStructured(ctx, prompt, system, schema, out)
+	if err := checkGate(c.admission); err != nil {
+		if hit, cacheErr := c.CachedStructured(ctx, prompt, system, schema, out); cacheErr != nil {
+			return cacheErr
+		} else if hit {
+			return nil
+		}
+		return err
+	}
+	return c.live.GenerateStructured(withPaidAdmission(ctx, c.admission), prompt, system, schema, out)
 }
 
 // Release drops the cache and reports batch results consumed during this round.

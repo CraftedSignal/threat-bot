@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
@@ -202,14 +203,18 @@ func (p *Publisher) persistOutbox(id, kind, payload string) error {
 // outboxSnapshot captures the outbox sequence of every buffered item, to be
 // handed to clearOutbox once the flush that publishes them succeeds.
 func (p *Publisher) outboxSnapshot() map[string]int64 {
-	return maps.Clone(p.outboxSeq)
+	snapshot := maps.Clone(p.outboxSeq)
+	maps.DeleteFunc(snapshot, func(id string, _ int64) bool {
+		return id == paidadmission.ControlID || p.outboxRows[id].Kind == paidadmission.ControlKind
+	})
+	return snapshot
 }
 
 // outboxSnapshotExcludingRetirements is outboxSnapshot for the non-segmented
 // Flush, which publishes briefs and digests only: retirement rows stay until
 // a segmented flush applies them.
 func (p *Publisher) outboxSnapshotExcludingRetirements() map[string]int64 {
-	snapshot := maps.Clone(p.outboxSeq)
+	snapshot := p.outboxSnapshot()
 	maps.DeleteFunc(snapshot, func(id string, _ int64) bool {
 		return strings.HasPrefix(id, retirementOutboxPrefix)
 	})
@@ -231,6 +236,9 @@ func (p *Publisher) clearOutbox(flushed map[string]int64) {
 		return
 	}
 	for id, seq := range flushed {
+		if id == paidadmission.ControlID || p.outboxRows[id].Kind == paidadmission.ControlKind {
+			continue
+		}
 		var err error
 		if exact, ok := p.outbox.(interface{ DeletePublishOutboxExact(storage.OutboxRow) error }); ok {
 			row, exists := p.outboxRows[id]
@@ -276,6 +284,9 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 	// one of them must not be applied either.
 	unrestorable := map[string]bool{}
 	for _, row := range rows {
+		if row.ID == paidadmission.ControlID || row.Kind == paidadmission.ControlKind {
+			continue
+		}
 		switch row.Kind {
 		case storage.OutboxKindRetirement:
 			var payload retirementOutboxPayload

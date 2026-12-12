@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/publisher"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -51,6 +52,7 @@ func runScraper() {
 		os.Exit(1)
 	}
 	defer func() { _ = db.Close() }()
+	admission := paidadmission.New()
 
 	if err := db.PruneProcessingArtifacts(time.Now().UTC()); err != nil {
 		logger.Warn("pruning completed processing artifacts", "error", err)
@@ -63,22 +65,19 @@ func runScraper() {
 		os.Exit(1)
 	}
 	llmHealth := llm.NewHealthMonitor()
-	llmClient := llmHealth.Wrap("primary", llmClients.PrimaryModel, llmClients.Primary)
+	llmClient := llm.WithPaidAdmission(llmHealth.Wrap("primary", llmClients.PrimaryModel, llmClients.Primary), admission)
 	llmChecks := []llmCheck{{Role: "primary", Model: llmClients.PrimaryModel, Client: llmClient}}
 	var fastLLMClient llm.Client
 	if llmClients.Fast != nil {
-		fastLLMClient = llmHealth.Wrap("fast", llmClients.FastModel, llmClients.Fast)
+		fastLLMClient = llm.WithPaidAdmission(llmHealth.Wrap("fast", llmClients.FastModel, llmClients.Fast), admission)
 		llmChecks = append(llmChecks, llmCheck{Role: "fast", Model: llmClients.FastModel, Client: fastLLMClient})
 	}
 	var repairLLMClient llm.Client
 	if llmClients.Repair != nil {
-		repairLLMClient = llmHealth.Wrap("repair", llmClients.RepairModel, llmClients.Repair)
+		repairLLMClient = llm.WithPaidAdmission(llmHealth.Wrap("repair", llmClients.RepairModel, llmClients.Repair), admission)
 		llmChecks = append(llmChecks, llmCheck{Role: "repair", Model: llmClients.RepairModel, Client: repairLLMClient})
 	}
-	if err := smokeCheckLLMs(ctx, llmChecks, logger); err != nil {
-		fmt.Fprintf(os.Stderr, "error checking LLM models: %v\n", err)
-		os.Exit(1)
-	}
+	smoke := newStartupSmoke(admission, llmChecks, logger)
 	// Keep readiness checks live, then cache only successful runtime structured
 	// calls. Plain-text generation (including brief assembly) is never cached.
 	llmClient = llm.NewCachedClient(llmClient, llmClients.PrimaryModel, db, logger)
@@ -89,13 +88,13 @@ func runScraper() {
 	// Put batch caches outside health monitoring: only actual online requests
 	// should affect the model health counters. Smoke checks above stay online.
 	if cfg.LLM.Batch.Enabled {
-		llmClient, err = withBatchPrefetch(cfg.LLM, llmClients.PrimaryModel, llmClient, logger)
+		llmClient, err = withBatchPrefetch(cfg.LLM, llmClients.PrimaryModel, llmClient, logger, admission)
 		if err != nil {
 			logger.Error("creating batch client", "error", err)
 			os.Exit(1)
 		}
 		if fastLLMClient != nil {
-			fastLLMClient, err = withBatchPrefetch(cfg.LLM, llmClients.FastModel, fastLLMClient, logger)
+			fastLLMClient, err = withBatchPrefetch(cfg.LLM, llmClients.FastModel, fastLLMClient, logger, admission)
 			if err != nil {
 				logger.Error("creating fast batch client", "error", err)
 				os.Exit(1)
@@ -155,10 +154,22 @@ func runScraper() {
 	// Publisher (for auto-publish)
 	var pub *publisher.Publisher
 	if cfg.Pipeline.AutoPublish && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || publishTokenFn != nil) {
-		pub = newServicePublisher(cfg, publishTokenFn, logger, llmClient, db)
+		pub = newServicePublisher(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
 		pub.UseSegmented = true
-		flushRestored(pub, logger)
 		logger.Info("auto-publish enabled", "repo", cfg.Publish.RepoSlug)
+	}
+
+	if err := initializeServiceAdmission(ctx, pub, db, admission, logger); err != nil {
+		fmt.Fprintf(os.Stderr, "error initializing publication admission: %v\n", err)
+		os.Exit(1)
+	}
+	if err := smoke.Check(ctx); err != nil {
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			logger.Info("publication backpressure; startup smoke deferred, polling and collection continue")
+		} else {
+			fmt.Fprintf(os.Stderr, "error checking LLM models: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	// Pipeline
@@ -182,6 +193,8 @@ func runScraper() {
 	}
 	pipe := pipeline.New(pipeline.Config{
 		DB:                     db,
+		PaidAdmission:          admission,
+		BeforePaidWork:         smoke.Check,
 		LLMClient:              llmClient,
 		FastLLMClient:          fastLLMClient,
 		RepairLLMClient:        repairLLMClient,
@@ -212,7 +225,7 @@ func runScraper() {
 
 	var lastPollOK atomic.Bool
 	lastPollOK.Store(true)
-	srv := newHealthServer(&lastPollOK, llmHealth)
+	srv := newHealthServer(&lastPollOK, llmHealth, admission)
 	go func() {
 		logger.Info("health server listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -261,7 +274,7 @@ func runScraper() {
 
 	// Catch up any missed digests before entering the main loop.
 	if pub != nil {
-		catchUpDigests(ctx, db, pub, &lastDailyDigest, &lastWeeklyDigest, logger)
+		catchUpDigests(ctx, db, pub, &lastDailyDigest, &lastWeeklyDigest, logger, admission)
 	}
 
 	lastArtifactPrune := time.Now()
@@ -299,7 +312,7 @@ func runScraper() {
 		}
 
 		llmStatus := llmHealth.Status()
-		if llmStatus.OK != prevLLMHealthy {
+		if !admission.Closed() && llmStatus.OK != prevLLMHealthy {
 			if llmStatus.OK {
 				logger.Info("llm dependency recovered")
 			} else {
@@ -313,7 +326,7 @@ func runScraper() {
 
 		// Auto-publish digests if publisher is configured.
 		if pub != nil {
-			if time.Since(lastDailyDigest) >= 24*time.Hour {
+			if !admission.Closed() && time.Since(lastDailyDigest) >= 24*time.Hour {
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 24}); err != nil {
 					logger.Error("daily digest publish failed", "error", err)
 				} else {
@@ -324,7 +337,7 @@ func runScraper() {
 					}
 				}
 			}
-			if time.Since(lastWeeklyDigest) >= 7*24*time.Hour {
+			if !admission.Closed() && time.Since(lastWeeklyDigest) >= 7*24*time.Hour {
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 7 * 24}); err != nil {
 					logger.Error("weekly digest publish failed", "error", err)
 				} else {
@@ -345,7 +358,7 @@ func runScraper() {
 			}
 
 			// EPSS refresh: periodically re-score CVEs across all segments.
-			if time.Since(lastEPSSRefresh) >= cfg.EPSS.RefreshInterval {
+			if !admission.Closed() && time.Since(lastEPSSRefresh) >= cfg.EPSS.RefreshInterval {
 				if err := pub.RefreshEPSS(epssCache, kevCatalog, publisher.EPSSRefreshConfig{
 					Interval:      cfg.EPSS.RefreshInterval,
 					MinScoreDelta: cfg.EPSS.MinScoreDelta,
@@ -359,7 +372,7 @@ func runScraper() {
 
 		// Exploitation reconciliation: mark briefs whose CVEs CISA has since
 		// listed, unmark briefs exploited only on an exploit-code listing.
-		if kevReconcile.due(time.Now()) {
+		if !admission.Closed() && kevReconcile.due(time.Now()) {
 			result, err := pipe.ReconcileExploitation(ctx, pipeline.ExploitationReconcileOptions{Limit: kevReconcileLimit, NotifyWithin: kevReconcileNotifyWithin})
 			if handleLoopError(ctx, logger, "exploitation reconciliation failed", err) {
 				logger.Info("shutting down")
@@ -470,6 +483,10 @@ func handleLoopError(ctx context.Context, logger *slog.Logger, message string, e
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return true
 	}
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		logger.Info("publication backpressure; polling and paid-result collection continue")
+		return false
+	}
 	logger.Error(message, "error", err)
 	return false
 }
@@ -492,7 +509,10 @@ func loadDigestTime(db *storage.DB, digestType string, logger *slog.Logger) time
 // catchUpDigests generates digests for any days/weeks missed while threat-bot was
 // down. Daily digests are generated for each missed day; weekly digests are
 // generated if more than 7 days have elapsed since the last one.
-func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publisher, lastDaily, lastWeekly *time.Time, logger *slog.Logger) {
+func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publisher, lastDaily, lastWeekly *time.Time, logger *slog.Logger, gate *paidadmission.Gate) {
+	if gate != nil && gate.Closed() {
+		return
+	}
 	now := time.Now()
 
 	// Catch up missed daily digests (one per missed day, up to 7).
@@ -504,6 +524,9 @@ func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publishe
 		if missedDays > 1 {
 			logger.Warn("catching up missed daily digests", "missed_days", missedDays-1)
 			for i := missedDays - 1; i >= 1; i-- {
+				if gate != nil && gate.Closed() {
+					return
+				}
 				lookback := 24
 				target := now.AddDate(0, 0, -i)
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: lookback, Now: target}); err != nil {
@@ -521,7 +544,7 @@ func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publishe
 	}
 
 	// Catch up missed weekly digest.
-	if !lastWeekly.IsZero() && now.Sub(*lastWeekly) > 8*24*time.Hour {
+	if (gate == nil || !gate.Closed()) && !lastWeekly.IsZero() && now.Sub(*lastWeekly) > 8*24*time.Hour {
 		logger.Warn("catching up missed weekly digest", "last_published", *lastWeekly)
 		if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 7 * 24, Now: now}); err != nil {
 			logger.Error("catch-up weekly digest failed", "error", err)

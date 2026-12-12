@@ -355,21 +355,23 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 	firstMonth := SegmentKey(cutoff90)
 	segmentMonths := make([]string, 0, len(manifest.Segments))
 	seenSegments := make(map[string]struct{}, len(manifest.Segments))
-	entriesByMonth := make(map[string]SegmentEntry, len(manifest.Segments))
+	entriesByMonth := make(map[string][]SegmentEntry, len(manifest.Segments))
 	for _, segment := range manifest.Segments {
 		if !monthlySegmentPath.MatchString(segment.Path) {
 			continue
 		}
-		month := strings.TrimSuffix(strings.TrimPrefix(segment.Path, "briefs/"), ".json")
+		month := logicalSegmentMonth(strings.TrimSuffix(strings.TrimPrefix(segment.Path, "briefs/"), ".json"))
 		if month < firstMonth {
 			continue
 		}
-		if _, duplicate := seenSegments[month]; duplicate {
+		if _, duplicate := seenSegments[segment.Path]; duplicate {
 			return nil, fmt.Errorf("duplicate eligible STIX segment %q", segment.Path)
 		}
-		seenSegments[month] = struct{}{}
-		entriesByMonth[month] = segment
-		segmentMonths = append(segmentMonths, month)
+		seenSegments[segment.Path] = struct{}{}
+		if len(entriesByMonth[month]) == 0 {
+			segmentMonths = append(segmentMonths, month)
+		}
+		entriesByMonth[month] = append(entriesByMonth[month], segment)
 	}
 	files, err := p.listDir("output/briefs")
 	if err != nil {
@@ -380,9 +382,9 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 		if !monthlySegmentPath.MatchString(path) {
 			continue
 		}
-		month := strings.TrimSuffix(name, ".json")
+		month := logicalSegmentMonth(strings.TrimSuffix(name, ".json"))
 		if month >= firstMonth {
-			if _, listed := seenSegments[month]; !listed {
+			if _, listed := seenSegments[path]; !listed {
 				return nil, fmt.Errorf("eligible STIX source segment %q is not listed in the manifest", path)
 			}
 		}
@@ -393,9 +395,13 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 	seenBriefs := make(map[string]string)
 	for _, month := range segmentMonths {
 		path := "output/" + segmentPath(month)
-		content, _, err := p.fetchManifestSegment(entriesByMonth[month])
-		if err != nil {
-			return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", path, err)
+		content := &SegmentContent{}
+		for _, entry := range entriesByMonth[month] {
+			part, _, err := p.fetchManifestSegment(entry)
+			if err != nil {
+				return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", entry.Path, err)
+			}
+			content.Briefs = append(content.Briefs, part.Briefs...)
 		}
 		briefs := content.Briefs[:0]
 		for _, raw := range content.Briefs {

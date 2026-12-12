@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"strconv"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 // CallMetadata attributes model work without retaining source text or prompts.
@@ -89,6 +91,9 @@ type batchJobTelemetry struct {
 }
 
 func logUsage(ctx context.Context, logger *slog.Logger, model, mode, key string, response vertexResponse, elapsed time.Duration, err error) {
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		return
+	}
 	job, _ := ctx.Value(batchJobTelemetryKey{}).(batchJobTelemetry)
 	identity := model + "\x00" + mode + "\x00" + key + "\x00" + job.Name + "\x00" + response.ResponseID
 	if mode != "batch" && response.ResponseID == "" {

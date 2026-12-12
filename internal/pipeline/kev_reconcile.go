@@ -78,6 +78,9 @@ func (h *exploitationReconcileHolds) firstSeen(draftID, briefYAML string) bool {
 // the CVE is not exploited) stays unchanged and is reported for review.
 func (p *Pipeline) ReconcileExploitation(ctx context.Context, opts ExploitationReconcileOptions) (ExploitationReconcileResult, error) {
 	var result ExploitationReconcileResult
+	if err := p.checkPaidAdmission(); err != nil {
+		return result, err
+	}
 	if p.cveVerifier == nil || p.db == nil {
 		return result, nil
 	}

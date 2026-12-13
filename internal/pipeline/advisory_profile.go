@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -122,12 +123,26 @@ var (
 	assemblyUnknownFixPattern       = regexp.MustCompile(`(?i)\b(?:(?:fixed|patched) (?:version|release)\s*(?:(?:is|are)\s+)?(?:not (?:yet )?(?:available|published|specified|known)|unknown|unavailable|pending|unspecified)|no (?:fix|patch) (?:is )?(?:yet )?available)\b`)
 	assemblyReleaseVersionPattern   = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)*\b`)
 	assemblyReleaseBranchPattern    = regexp.MustCompile(`(?i)\b(?:branches|branch|release lines?|release streams?)\b`)
+	assemblyCVSSMetricPattern       = regexp.MustCompile(`(?i)\bCVSS(?:\s*(?:v(?:ersion)?|base\s+score|score))?\s*:?\s*\d+(?:\.\d+)?(?:/[A-Z][A-Z0-9]*:[A-Z0-9.]+)*(?:\s+(?:base\s+)?score\s*:?\s*\d+(?:\.\d+)?)?`)
 )
 
 // This only selects extra writing guidance; it does not infer a fix, parse an
 // affected range, or remove facts. A normal affected/fixed pair in one branch
 // keeps its exact existing prompt, as does unrelated prose containing numbers.
 func hasReleaseSpecificRemediation(evidence string) bool {
+	// Primary metric facts and CVSS notation carry schema versions and scores,
+	// not product releases. Filter only this selector's view: the writer and
+	// independent checker must still receive every original evidence field.
+	var releaseEvidence strings.Builder
+	for _, line := range strings.Split(evidence, "\n") {
+		var fact cnaSourceFact
+		if json.Unmarshal([]byte(line), &fact) == nil && fact.Kind == "metric" {
+			continue
+		}
+		releaseEvidence.WriteString(assemblyCVSSMetricPattern.ReplaceAllString(line, ""))
+		releaseEvidence.WriteByte('\n')
+	}
+	evidence = releaseEvidence.String()
 	if !assemblyRemedyPattern.MatchString(evidence) {
 		return false
 	}

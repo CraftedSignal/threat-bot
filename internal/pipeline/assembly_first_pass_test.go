@@ -55,6 +55,7 @@ func TestFirstPassAssemblyPreservesBranchSpecificRemedies(t *testing.T) {
 		{"qualified update", "Example Mail Server 2019 CU15 is fixed by the CU15 SU; Example Mail Server 2016 CU23 requires the CU23 SU. Keep the 2019 and 2016 updates separate.", ""},
 		{"service pack", "Example Reporting Server 2022 SP3 is fixed in 2022 SP3 CU4. The 2024 SP1 branch is fixed in 2024 SP1 CU2.", ""},
 		{"independent branches", "CVE-2099-1001 is fixed in releases 10.11.14, 11.4.8 and 11.8.4. Each supported branch needs its own update.", ""},
+		{"branches with cvss metric", "Example Database fixes are 5.2.9 for the 5.2 branch and 6.1.4 for the 6.1 branch. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N. CVSS base score: 5.4.", ""},
 		{"verified primary only", "The vendor has released security updates.", "Example Database fixes: release 5.2.9 for the 5.2 branch and release 6.1.4 for the 6.1 branch."},
 		{"unknown fixed release", "CVE-2099-1001 affects Example Appliance 3.2. A fixed version is not yet available; the vendor recommends disabling the exposed handler.", ""},
 	} {
@@ -96,6 +97,33 @@ func TestFirstPassAssemblyLeavesUnrelatedRequestsUnchanged(t *testing.T) {
 			}
 			if client.systems[0] != briefSystemPrompt {
 				t.Fatal("unrelated request changed its exact system/cache identity")
+			}
+		})
+	}
+}
+
+func TestFirstPassAssemblyDoesNotTreatCVSSMetricsAsReleaseBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, primary string
+	}{
+		{"structured primary metric", "Example Harbor is affected through 2.3 and fixed in 2.4.", `Verified primary CVE evidence. A record-wide solution is not a fix for every product.
+{"cve_id":"CVE-2099-4001","product":"Example Harbor","kind":"solution","text":"Update Example Harbor to at least 2.4."}
+{"cve_id":"CVE-2099-4001","product":"Example Harbor","kind":"metric","text":"{\"cvssV3_1\":{\"version\":\"3.1\",\"vectorString\":\"CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N\",\"baseScore\":5.4}}"}
+{"cve_id":"CVE-2099-4001","product":"Example Harbor","kind":"affected","text":"{\"versions\":[{\"version\":\"0\",\"lessThanOrEqual\":\"2.3\",\"status\":\"affected\"}]}"}`},
+		{"source vector and score", "Example Harbor is affected through 2.3 and fixed in 2.4. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N. CVSS base score: 5.4.", ""},
+		{"source metric version", "Example Harbor is affected through 2.3 and fixed in 2.4. CVSS v3.1 score 5.4.", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := scraper.RawItem{Source: "nvd", Title: "Example Harbor CVE-2099-4001", Content: tc.content}
+			client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
+			if _, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, nil, tc.primary); err != nil {
+				t.Fatal(err)
+			}
+			if client.systems[0] != compactAdvisorySystemPrompt+nvdAssemblyPrivilegeGuidance+nvdAssemblyVersionConflictGuidance+nvdPackageScopeGuidance {
+				t.Fatal("metric version/score changed an ordinary single-branch NVD request")
+			}
+			if !strings.Contains(client.prompts[0], tc.content) || tc.primary != "" && !strings.Contains(client.prompts[0], tc.primary) {
+				t.Fatal("release-guidance selection removed evidence from the model request")
 			}
 		})
 	}

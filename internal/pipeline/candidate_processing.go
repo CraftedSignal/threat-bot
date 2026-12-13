@@ -398,10 +398,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return groundingErr
 	}
 	if groundingErr != nil {
-		consumeDeferredGrounding()
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {
 			return ctxErr
 		}
+		consumeDeferredGrounding()
 		groundingUnavailable = true
 		return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding check: %w", groundingErr))
 	}
@@ -426,7 +426,6 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 				return err
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-				consumeDeferredGrounding()
 				return ctxErr
 			}
 			var invalid *InvalidBriefYAMLError
@@ -488,10 +487,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
 			}
-			consumeDeferredGrounding()
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
+			consumeDeferredGrounding()
 			groundingUnavailable = true
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
 		}

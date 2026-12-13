@@ -266,3 +266,60 @@ func TestResumedGroundingDefiniteFailureConsumesReservedRound(t *testing.T) {
 		})
 	}
 }
+
+// Cancellation can leave a paid batch request running. Its old association
+// must keep the exact prefix instead of granting a new round on the next poll.
+func TestResumedGroundingCancellationRetainsReservedRound(t *testing.T) {
+	for _, boundary := range []string{"check", "repair", "recheck"} {
+		t.Run(boundary, func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			pending := true
+			var cancel context.CancelFunc
+			client := referenceTestLLM{respond: func(ctx context.Context, _, system string, _ *llm.Schema, out any) error {
+				callStage := llm.CallMetadataFromContext(ctx).Stage
+				pauses := boundary == "check" && callStage == "grounding" || boundary == "repair" && system == groundingRepairSystemPrompt || boundary == "recheck" && callStage == "grounding_recheck"
+				if pauses {
+					if pending {
+						return &llm.PendingBatchError{Keys: []string{"reserved-cancelled"}}
+					}
+					cancel()
+					return context.Canceled
+				}
+				if system == groundingRepairSystemPrompt {
+					return structuredFromText(keptClaimBrief("Review Windows process creation telemetry."), out)
+				}
+				out.(*groundingReport).Issues = []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: keptClaimSentence, Reason: "The source reports no exploit chain or privilege escalation."}}
+				return nil
+			}}
+			cfg := Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 2, RetryBackoff: time.Minute}
+			item := scraper.RawItem{SourceID: "batch:cancelled:" + boundary, Source: "research", URL: "https://vendor.example/windows", Title: "Windows path detection", Content: strings.Repeat("Windows process creation telemetry shows cmd.exe. ", 10), Enriched: true}
+			p := New(cfg)
+			ctx, _ := llm.WithStructuredBatch(context.Background())
+			var wait *llm.PendingBatchError
+			err := p.processCandidate(ctx, p.processingInputKey(item), processingCandidate{Item: item, BriefYAML: keptClaimBrief("Review Windows process creation telemetry. " + keptClaimSentence), Score: 5, Confidence: 1})
+			if !errors.As(err, &wait) {
+				t.Fatalf("fixture did not queue at %s: %v", boundary, err)
+			}
+			_, before, _ := pendingCheckpoint(t, db, item.SourceID)
+			if before.GroundingDeferredReservation == "" {
+				t.Fatal("fixture did not reserve pending round")
+			}
+			pending = false
+			ctx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			ctx, _ = llm.WithStructuredBatch(ctx)
+			if err := New(cfg).processItem(ctx, item); !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost resumed cancellation: %v", err)
+			}
+			_, after, _ := pendingCheckpoint(t, db, item.SourceID)
+			if after.GroundingDeferredReservation != before.GroundingDeferredReservation || after.GroundingDeferredStage != before.GroundingDeferredStage || after.GroundingAttemptCount != 1 {
+				t.Fatalf("cancelled %s changed paid round identity: before=%q/%q after=%q/%q count=%d", boundary, before.GroundingDeferredReservation, before.GroundingDeferredStage, after.GroundingDeferredReservation, after.GroundingDeferredStage, after.GroundingAttemptCount)
+			}
+			summary, err := db.ProcessingSummary(time.Now().Add(-time.Hour))
+			if err != nil || summary.GroundingUnavailable != 0 {
+				t.Fatalf("cancelled pending work recorded outage: %+v %v", summary, err)
+			}
+		})
+	}
+}

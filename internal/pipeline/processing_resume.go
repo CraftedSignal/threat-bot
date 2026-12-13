@@ -24,22 +24,26 @@ const processingPolicyVersion = "evidence-quality-2026-11-15-v5"
 const groundingFindingPolicyVersion = "source-evidence-v2"
 
 type processingCandidate struct {
-	Stage                  string
-	PolicyKey              string
-	EvidenceKey            string
-	AttemptID              string
-	Item                   scraper.RawItem
-	Extraction             *ExtractionResult
-	PreCVEs                []string
-	Score, Confidence      float64
-	BriefYAML              string
-	DoSSeverityWitness     *dosSeverityWitness `yaml:",omitempty"`
-	Issues                 []string
-	GroundingFindingPolicy string
+	Stage              string
+	PolicyKey          string
+	EvidenceKey        string
+	AttemptID          string
+	Item               scraper.RawItem
+	Extraction         *ExtractionResult
+	PreCVEs            []string
+	Score, Confidence  float64
+	BriefYAML          string
+	DoSSeverityWitness *dosSeverityWitness `yaml:",omitempty"`
+	Issues             []string
+	// Structured findings are reusable only for the exact checked input.
+	GroundingFindings       []GroundingFinding `yaml:",omitempty"`
+	GroundingFindingsDigest string             `yaml:",omitempty"`
+	GroundingFindingPolicy  string
 	// An accepted factual check is retained separately from finalization.
 	// Publication/merge outages must not buy another check of identical input.
 	GroundingAcceptedDigest  string   `yaml:",omitempty"`
 	GroundingValidationNotes []string `yaml:",omitempty"`
+	FinalizationAttempts     int      `yaml:",omitempty"`
 	GroundingIssueHistory    []string
 	// Identities of the findings a repair was already asked to fix. A finding
 	// that survives its repair is not repaired again; one a re-check raises
@@ -85,6 +89,7 @@ type processingCandidate struct {
 // has passed its check, so a later check of the same candidate starts clean.
 func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.Issues = nil
+	s.GroundingFindings, s.GroundingFindingsDigest = nil, ""
 	s.GroundingIssueHistory = nil
 	s.GroundingRepairedIssues = nil
 	s.GroundingAttemptCount = 0
@@ -370,6 +375,91 @@ func (p *Pipeline) acceptedGroundingCurrent(state processingCandidate) bool {
 		!state.SploitusPoCRecheckPending && !state.CNAEndpointRecheckPending && p.currentCandidateEvidence(state) &&
 		state.GroundingAcceptedDigest == p.acceptedGroundingDigest(state)
 }
+
+// A retained finding can suppress only a recheck of the same rejected claim;
+// it never supplies a positive grounding verdict.
+func (p *Pipeline) groundingFindingsDigest(state processingCandidate) string {
+	data, _ := json.Marshal([]any{p.acceptedGroundingDigest(state), state.Issues, state.GroundingFindings})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (p *Pipeline) retainGroundingFindings(state *processingCandidate, result *GroundingResult) {
+	state.GroundingFindings = append([]GroundingFinding(nil), result.Findings...)
+	state.GroundingFindingsDigest = ""
+	if len(state.GroundingFindings) > 0 {
+		state.GroundingFindingsDigest = p.groundingFindingsDigest(*state)
+	}
+}
+
+func (p *Pipeline) currentGroundingFindings(state processingCandidate) []GroundingFinding {
+	if len(state.GroundingFindings) == 0 || state.GroundingFindingsDigest == "" ||
+		state.GroundingFindingPolicy != groundingFindingPolicyVersion || !p.currentCandidateEvidence(state) ||
+		state.GroundingFindingsDigest != p.groundingFindingsDigest(state) {
+		return nil
+	}
+	return append([]GroundingFinding(nil), state.GroundingFindings...)
+}
+
+// A finalization outage is recoverable indefinitely, with a bounded delay.
+// Even explicitly disabled ordinary retries cannot repurchase it every poll.
+func (p *Pipeline) finalizationRetryDelay(attempt int) time.Duration {
+	delay := max(p.retryBackoff, time.Minute)
+	const limit = 2 * time.Hour
+	delay = min(delay, limit)
+	for n := 1; n < attempt && delay < limit; n++ {
+		delay = min(delay, limit/2) * 2
+	}
+	return delay
+}
+
+type finalizationReservationKey struct{}
+type finalizationReservationError struct{ err error }
+
+func (e finalizationReservationError) Error() string { return e.err.Error() }
+func (e finalizationReservationError) Unwrap() error { return e.err }
+
+var errFinalizationNotDue = errors.New("grounded candidate finalization retry is not due")
+
+// Reserve the continuation before any of its paid calls. The checkpoint's
+// deadline is authoritative across delivery, restart and direct resumption.
+func (p *Pipeline) reserveFinalization(ctx context.Context, key string, state *processingCandidate) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return false, err
+	}
+	saved, err := p.db.GetProcessingCheckpoint(state.Item.SourceID)
+	if err != nil {
+		return false, err
+	}
+	if saved != nil {
+		var previous processingCandidate
+		if err := yaml.Unmarshal([]byte(saved.Payload), &previous); err != nil {
+			return false, err
+		}
+		if previous.GroundingAcceptedDigest != "" && previous.GroundingAcceptedDigest == state.GroundingAcceptedDigest {
+			if previous.FinalizationAttempts > 0 && time.Now().Before(saved.RetryAt) {
+				return false, nil
+			}
+			state.FinalizationAttempts = max(state.FinalizationAttempts, previous.FinalizationAttempts)
+		}
+	}
+	// Clamp corrupt/legacy counts and avoid integer overflow without exhausting
+	// the retry path or reducing an already capped delay.
+	state.FinalizationAttempts = min(max(state.FinalizationAttempts, 0), 16) + 1
+	if err := p.saveCandidate(key, *state, time.Now().Add(p.finalizationRetryDelay(state.FinalizationAttempts))); err != nil {
+		return false, fmt.Errorf("reserving grounded candidate finalization: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := p.checkPaidAdmission(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (p *Pipeline) groundingFailureHeld(state processingCandidate) bool {
 	return state.GroundingFailure != nil && state.GroundingFailure.ContextDigest == p.groundingFailureContextDigest(state)
 }

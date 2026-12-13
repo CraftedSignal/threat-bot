@@ -33,9 +33,10 @@ func safeDiscoveryDiagnosticSourceID(id string) string {
 }
 
 type processingClaimAssessment struct {
-	RequestDigest string
-	Outcome       string
-	Attempts      int
+	RequestDigest  string
+	Outcome        string
+	Attempts       int
+	AcceptedDigest string `yaml:",omitempty"`
 }
 
 // IsClaimAssessmentCheckpoint lets scheduling route pre-assembly checkpoints
@@ -96,14 +97,39 @@ func (p *Pipeline) discoveryClaimRequestDigest(item scraper.RawItem, extraction 
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
+// The acceptance record binds the model-facing request and the pipeline-only
+// provenance issued by its successful live checker. An outcome string alone
+// cannot attest a saved extraction.
+func (p *Pipeline) acceptedDiscoveryClaimDigest(state processingCandidate) string {
+	canonical, err := canonicalDiscoveryClaimExtraction(state.Extraction)
+	if err != nil {
+		return ""
+	}
+	extraction, err := yaml.Marshal(canonical)
+	if err != nil {
+		return ""
+	}
+	data, _ := json.Marshal([]any{discoveryClaimStage, p.processingPolicyKey(), state.Item.EvidenceRevision(), state.ClaimAssessment.RequestDigest, string(extraction)})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (p *Pipeline) acceptedDiscoveryClaimCurrent(state processingCandidate, digest string) bool {
+	a := state.ClaimAssessment
+	return a != nil && a.Outcome == "accepted" && a.Attempts > 0 && a.RequestDigest == digest &&
+		a.AcceptedDigest != "" && p.currentCandidateEvidence(state) && a.AcceptedDigest == p.acceptedDiscoveryClaimDigest(state)
+}
+
 func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item scraper.RawItem, attemptID string, checkpoint storage.ProcessingCheckpoint, state processingCandidate) error {
 	if state.Stage != discoveryClaimStage || state.ClaimAssessment == nil || state.Extraction == nil || state.Item.Discovery == nil {
 		return fmt.Errorf("unrecognized or incomplete discovery claim checkpoint; retaining saved work")
 	}
 	switch state.ClaimAssessment.Outcome {
-	case "pending", "unsupported", "transient":
+	case "pending", "unsupported", "transient", "accepted":
 	default:
 		return fmt.Errorf("unrecognized discovery claim outcome; retaining saved work")
+	}
+	if state.ReviewHold {
+		return nil
 	}
 	refreshed, err := p.refreshSourceEvidence(ctx, item)
 	if err != nil {
@@ -157,7 +183,7 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		state.ClaimAssessment = nil
 		state.Issues = nil
 	} else {
-		if state.ClaimAssessment.Outcome == "unsupported" || time.Now().Before(checkpoint.RetryAt) {
+		if state.ClaimAssessment.Outcome == "unsupported" || (state.ClaimAssessment.Outcome != "accepted" && time.Now().Before(checkpoint.RetryAt)) {
 			if err := p.saveCandidate(key, state, checkpoint.RetryAt); err != nil {
 				return err
 			}
@@ -250,11 +276,15 @@ func (p *Pipeline) assessDiscoveryClaim(ctx context.Context, key string, state *
 	if err != nil {
 		return false, err
 	}
+	if p.acceptedDiscoveryClaimCurrent(*state, digest) {
+		return true, nil
+	}
 	if state.ClaimAssessment == nil || state.ClaimAssessment.RequestDigest != digest {
 		state.ClaimAssessment = &processingClaimAssessment{RequestDigest: digest}
 	}
 	state.Stage = discoveryClaimStage
 	state.ClaimAssessment.Outcome = "pending"
+	state.ClaimAssessment.AcceptedDigest = ""
 	state.ClaimAssessment.Attempts++
 	retryAt := time.Now().Add(p.discoveryClaimRetryDelay(state.ClaimAssessment.Attempts))
 	// Reserve before the live checker: process death or persistence failure
@@ -278,6 +308,12 @@ func (p *Pipeline) assessDiscoveryClaim(ctx context.Context, key string, state *
 		}
 		p.logger.Warn("holding unsupported discovery claim", "source_id", state.Item.SourceID, "stage", discoveryClaimStage, "error_class", "discovery_claim_unsupported", "request_digest", digest)
 		return false, nil
+	}
+	state.ClaimAssessment.Outcome = "accepted"
+	state.Issues = nil
+	state.ClaimAssessment.AcceptedDigest = p.acceptedDiscoveryClaimDigest(*state)
+	if err := p.saveCandidate(key, *state, time.Time{}); err != nil {
+		return false, fmt.Errorf("saving accepted discovery claim: %w", err)
 	}
 	return true, nil
 }

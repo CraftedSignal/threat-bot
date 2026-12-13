@@ -88,3 +88,35 @@ func TestGCSCommandPublisherNeedsJournalAndNoGitAuth(t *testing.T) {
 		t.Fatal("command did not persist work")
 	}
 }
+
+func TestGitExactRetirementCommandRetainsPublicationJournal(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "test-token-no-network")
+	cfg := &config.Config{}
+	cfg.Publish.Backend = "git"
+	cfg.Publish.RepoSlug = "test/feed"
+	cfg.Publish.FeedPublicKey = strings.Repeat("a", 64)
+	db, err := storage.Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pub, err := newCommandPublisher(cfg, logger, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.RetireExactBriefInFavourOf("duplicate", "duplicate", "canonical"); err != nil {
+		t.Fatalf("current Git maintenance command cannot queue an exact retirement: %v", err)
+	}
+	rows, err := db.ListPublishOutbox()
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("exactness was downgraded into an ordinary outbox row: %+v %v", rows, err)
+	}
+	_, err = db.BeginPublicationAttempt("feed", "unresolved-storage-work", "other-config", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCommandPublisher(cfg, logger, db, nil); err == nil {
+		t.Fatal("exact retirement command dropped the unresolved publication rollback guard")
+	}
+}

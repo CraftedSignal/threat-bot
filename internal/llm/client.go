@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,23 @@ type Client interface {
 // JSONCacheReader only reads an already completed JSON result; it never infers.
 type JSONCacheReader interface {
 	CachedJSON(context.Context, string, string, any) bool
+}
+
+// ErrJSONCacheDisabled indicates that no persistent store was configured.
+var ErrJSONCacheDisabled = errors.New("JSON cache disabled")
+
+// ErrJSONCacheUnsupported indicates that a wrapper cannot perform this lookup.
+var ErrJSONCacheUnsupported = errors.New("JSON cache lookup unsupported")
+
+// ErrJSONCacheInvalid indicates a stored response cannot be safely reused.
+var ErrJSONCacheInvalid = errors.New("invalid cached JSON")
+
+// JSONCacheLookup performs a cache-only JSON lookup and reports read errors.
+// A false result with nil error means no reusable answer was observed.
+// A miss alone does not establish ownership or rule out concurrent paid work.
+// It neither invokes the provider nor modifies the cache.
+type JSONCacheLookup interface {
+	LookupCachedJSON(context.Context, string, string, any) (bool, error)
 }
 
 // StructuredCacheReader reads only a completed assembly, never a verdict or provider.

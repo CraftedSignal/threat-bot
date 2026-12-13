@@ -2,6 +2,7 @@ package publisher
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ func TestRetirementSurvivesRestartAndRemovesDuplicate(t *testing.T) {
 	canonical := BundleBrief{ID: "brief-canon", EventID: "brief-canon", Slug: key + "-canon", Title: "Canon", PublishedAt: now.Format(time.RFC3339)}
 	dup := BundleBrief{ID: "brief-dup", EventID: "brief-dup", Slug: key + "-dup", Title: "Dup", PublishedAt: now.Format(time.RFC3339)}
 	repo.putSegment(t, key, canonical, dup)
+	repo.files[publicMarkdownPath(canonical)] = []byte("---\nbrief_id: " + canonical.ID + "\ndate: \"" + canonical.PublishedAt + "\"\n---\n")
 	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 2}}})
 	repo.putJSON(t, changelogPath, NewChangelog())
 
@@ -69,6 +71,14 @@ func TestRetirementSurvivesRestartAndRemovesDuplicate(t *testing.T) {
 	}
 	if !slices.Equal(ids, []string{"brief-canon"}) {
 		t.Fatalf("segment briefs = %v, want only canonical", ids)
+	}
+	redirectPath := "site/static/briefs/" + dup.Slug + "/index.html"
+	redirect := string(repo.files[redirectPath])
+	if !strings.Contains(redirect, "url=/briefs/"+canonical.Slug+"/") || !strings.Contains(redirect, `rel="canonical"`) {
+		t.Fatalf("retired URL did not redirect to survivor: %q", redirect)
+	}
+	if _, exists := repo.files[publicMarkdownPath(dup)]; exists {
+		t.Fatal("retired Markdown remains in the public listing")
 	}
 	if rows := retirementRows(t, db); len(rows) != 0 {
 		t.Fatalf("outbox not emptied: %+v", rows)

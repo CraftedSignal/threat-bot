@@ -128,7 +128,7 @@ func TestRetirementWithPendingCanonicalStillApplies(t *testing.T) {
 	repo.putSegment(t, key, dup)
 	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 1}}})
 	repo.putJSON(t, changelogPath, NewChangelog())
-	canon := BundleBrief{ID: "brief-canon", EventID: "brief-canon", Slug: key + "-canon", Title: "Canon", PublishedAt: now.Format(time.RFC3339)}
+	canon := BundleBrief{ID: "brief-canon", EventID: "brief-canon", Slug: key + "-canon", Title: "Canon", Summary: "A vendor advisory requires review.", Content: "A vendor advisory requires administrator review.", Severity: "high", References: []string{"https://example.com/advisory"}, PublishedAt: now.Format(time.RFC3339)}
 	p.pending = []BundleBrief{canon}
 	if err := p.RetireBriefForDrafts(dup.ID, dup.Slug, canon.ID, "d", "c"); err != nil {
 		t.Fatal(err)
@@ -179,6 +179,7 @@ func TestFailedRetirementCallbackKeepsRowForNextStart(t *testing.T) {
 	canon := BundleBrief{ID: "brief-canon", EventID: "brief-canon", Slug: key + "-canon", Title: "Canon", PublishedAt: now.Format(time.RFC3339)}
 	dup := BundleBrief{ID: "brief-dup", EventID: "brief-dup", Slug: key + "-dup", Title: "Dup", PublishedAt: now.Format(time.RFC3339)}
 	repo.putSegment(t, key, canon, dup)
+	repo.files[publicMarkdownPath(canon)] = []byte("---\nbrief_id: " + canon.ID + "\ndate: \"" + canon.PublishedAt + "\"\n---\n")
 	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: segmentPath(key), BriefCount: 2}}})
 	repo.putJSON(t, changelogPath, NewChangelog())
 	if err := p.RetireBriefForDrafts(dup.ID, dup.Slug, canon.ID, "draft-dup", "draft-canon"); err != nil {

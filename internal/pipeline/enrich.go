@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/urlsafe"
@@ -69,15 +72,35 @@ func (e *ContentEnricher) Enrich(ctx context.Context, item *scraper.RawItem) []e
 	item.Enriched = true
 	required := item.NeedsFullArticle
 	var appended []string
+	var plainFlags []bool
 	var enrichmentErrors []error
 	if len(advisoryURLs) > 0 {
 		for _, advisoryURL := range advisoryURLs {
-			text, err := e.fetchText(ctx, advisoryURL)
+			text, plain, err := e.fetchVendorText(ctx, advisoryURL, *item)
 			if err == nil && strings.TrimSpace(text) != "" {
 				appended = append(appended, "Vendor advisory ("+advisoryURL+"):\n"+text)
+				plainFlags = append(plainFlags, plain)
 			} else if err != nil {
 				enrichmentErrors = append(enrichmentErrors, fmt.Errorf("fetching vendor advisory %s: %w", advisoryURL, err))
 			}
+		}
+		// Keep all existing HTML behavior. Plain text is admitted only if the
+		// full combined source fits assembly and grounding, including the
+		// bounded verified-primary supplement that precedes the source.
+		prospective := *item
+		prospective.Content += "\n\n---\n\n" + strings.Join(appended, "\n\n---\n\n")
+		const primaryEvidenceReserve = maxCNAEvidenceBytes + 1024
+		fits := len(prospective.Content) <= 12000 && len(item.Title)+2+primaryEvidenceReserve+len("\nOriginal source:\n")+len(groundingSource(prospective)) <= maxSourceLen
+		if !fits {
+			kept := appended[:0]
+			for i, advisory := range appended {
+				if plainFlags[i] {
+					enrichmentErrors = append(enrichmentErrors, fmt.Errorf("plain-text vendor advisory does not fit complete assembly and grounding evidence windows"))
+				} else {
+					kept = append(kept, advisory)
+				}
+			}
+			appended = kept
 		}
 		if len(appended) > 0 {
 			item.Content += "\n\n---\n\n" + strings.Join(appended, "\n\n---\n\n")
@@ -151,48 +174,105 @@ func shouldEnrich(item scraper.RawItem) bool {
 }
 
 func (e *ContentEnricher) fetchText(ctx context.Context, url string) (string, error) {
-	text, status, err := e.fetchTextWithUA(ctx, url, enrichUserAgent)
-	if err == nil {
-		return text, nil
-	}
-	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
-		text, _, err = e.fetchTextWithUA(ctx, url, enrichBrowserUserAgent)
-		return text, err
-	}
-	return "", err
+	text, _, err := e.fetchTextWithOptions(ctx, url, nil)
+	return text, err
 }
 
-func (e *ContentEnricher) fetchTextWithUA(ctx context.Context, url, userAgent string) (string, int, error) {
+func (e *ContentEnricher) fetchVendorText(ctx context.Context, url string, item scraper.RawItem) (string, bool, error) {
+	return e.fetchTextWithOptions(ctx, url, &item)
+}
+
+func (e *ContentEnricher) fetchTextWithOptions(ctx context.Context, url string, item *scraper.RawItem) (string, bool, error) {
+	text, status, plain, err := e.fetchTextWithUA(ctx, url, enrichUserAgent, item)
+	if err == nil {
+		return text, plain, nil
+	}
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+		text, _, plain, err = e.fetchTextWithUA(ctx, url, enrichBrowserUserAgent, item)
+		return text, plain, err
+	}
+	return "", false, err
+}
+
+func (e *ContentEnricher) fetchTextWithUA(ctx context.Context, url, userAgent string, item *scraper.RawItem) (string, int, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html")
+	if item != nil {
+		req.Header.Set("Accept", "text/html, text/plain;q=0.9")
+	}
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	// Closing a response body only releases the connection after its result is handled.
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", resp.StatusCode, false, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	// Only process HTML responses.
+	// Plain text is supported only for explicit NVD-linked vendor advisories.
+	// Its operators and email addresses must not pass through the HTML stripper.
 	ct := resp.Header.Get("Content-Type")
+	mediaType, params, parseErr := mime.ParseMediaType(ct)
+	if item != nil && parseErr == nil && strings.EqualFold(mediaType, "text/plain") {
+		charset := strings.ToLower(params["charset"])
+		if charset != "" && charset != "utf-8" && charset != "us-ascii" {
+			return "", resp.StatusCode, true, fmt.Errorf("unsupported text charset: %s", charset)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes+1))
+		if err != nil {
+			return "", resp.StatusCode, true, err
+		}
+		if len(body) > maxFetchBytes || !utf8.Valid(body) {
+			return "", resp.StatusCode, true, fmt.Errorf("invalid or oversized text advisory")
+		}
+		for _, r := range string(body) {
+			if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+				return "", resp.StatusCode, true, fmt.Errorf("text advisory contains control characters")
+			}
+			if charset == "us-ascii" && r > unicode.MaxASCII {
+				return "", resp.StatusCode, true, fmt.Errorf("text advisory is not ASCII")
+			}
+		}
+		text := strings.TrimSpace(string(body))
+		if text == "" {
+			return "", resp.StatusCode, true, fmt.Errorf("text advisory was empty")
+		}
+		id := strings.ToUpper(strings.TrimSpace(item.Metadata["cve"]))
+		matches := sourceCVEPattern.FindAllString(text, -1)
+		if id == "" || sourceCVEPattern.FindString(id) != id || !strings.EqualFold(item.SourceID, "nvd:"+id) || len(matches) == 0 {
+			return "", resp.StatusCode, true, fmt.Errorf("plain-text advisory does not unambiguously match NVD source CVE")
+		}
+		for _, match := range matches {
+			if !strings.EqualFold(match, id) {
+				return "", resp.StatusCode, true, fmt.Errorf("plain-text advisory does not unambiguously match NVD source CVE")
+			}
+		}
+		// The URL is included in the source text too and can itself contain a
+		// distinct CVE. Do not make that identifier eligible for lookup.
+		for _, match := range sourceCVEPattern.FindAllString(url, -1) {
+			if !strings.EqualFold(match, id) {
+				return "", resp.StatusCode, true, fmt.Errorf("plain-text advisory does not unambiguously match NVD source CVE")
+			}
+		}
+		return text, resp.StatusCode, true, nil
+	}
 	if !strings.Contains(ct, "text/html") && !strings.Contains(ct, "text/xml") && ct != "" {
-		return "", resp.StatusCode, fmt.Errorf("not HTML: %s", ct)
+		return "", resp.StatusCode, false, fmt.Errorf("not HTML: %s", ct)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
 	if err != nil {
-		return "", resp.StatusCode, err
+		return "", resp.StatusCode, false, err
 	}
 
-	return htmlToText(string(body)), resp.StatusCode, nil
+	return htmlToText(string(body)), resp.StatusCode, false, nil
 }
 
 func htmlToText(html string) string {

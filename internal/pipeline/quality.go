@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
 
@@ -142,6 +143,9 @@ func (g *QualityGate) Evaluate(ctx context.Context, item scraper.RawItem) (float
 
 	var score QualityScore
 	if err := g.client.GenerateJSON(ctx, req.Prompt, req.System, &score); err != nil {
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			return 0, false, err
+		}
 		var pending *llm.PendingBatchError
 		if errors.As(err, &pending) {
 			return 0, false, fmt.Errorf("quality gate deferred: %w", err)

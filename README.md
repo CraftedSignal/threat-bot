@@ -6,7 +6,7 @@ Run locally with Ollama or use Vertex AI. Drafts are stored in SQLite for review
 
 ## Quick start
 
-Requires Go 1.27.4 and a running [Ollama](https://ollama.com/) server.
+Requires Go 1.27.5 and a running [Ollama](https://ollama.com/) server.
 
 ```sh
 make build

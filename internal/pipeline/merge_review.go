@@ -22,6 +22,15 @@ const mergeReviewPolicyVersion = "merge-review-2026-11-19-v2"
 var errMergeReviewRequired = errors.New("merge requires editorial review")
 var errMergeTargetMissing = errors.New("merge target is missing")
 
+// mergeTargetPublicationError identifies a problem in the existing target
+// that this kind of merge cannot repair. Preserve the source for review
+// before buying a relevance or grounding assessment for an unusable update.
+type mergeTargetPublicationError struct{ issues []string }
+
+func (e *mergeTargetPublicationError) Error() string {
+	return "canonical brief requires editorial correction: " + strings.Join(e.issues, "; ")
+}
+
 // MergeClaimsRejectedError is a completed negative assessment. It is never an
 // unavailable checker or evidence that the source is a separate story.
 type MergeClaimsRejectedError struct {
@@ -134,6 +143,7 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		}
 		if p.mergeCheckpointMatches(saved, item, draftID, targetKey) {
 			state.MergeAttempts = saved.MergeAttempts
+			state.MergeBatchPending = saved.MergeBatchPending
 			if saved.ReviewHold {
 				if err := p.ensureMergeReviewVisible(key, saved, strings.Join(saved.Issues, "; ")); err != nil {
 					return err
@@ -145,23 +155,51 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 			}
 		}
 	}
-	if state.MergeAttempts >= p.maxGroundingAttempts {
+	if !state.MergeBatchPending && state.MergeAttempts >= p.maxGroundingAttempts {
 		state.Issues = []string{fmt.Sprintf("merge assessment retry budget exhausted after %d attempts", state.MergeAttempts)}
 		if err := p.holdMergeCandidate(key, state, state.Issues[0]); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: %s", errMergeReviewRequired, state.Issues[0])
 	}
-	state.MergeAttempts++
+	if !state.MergeBatchPending {
+		state.MergeAttempts++
+	}
 	originalExtraction := cloneMergeProbeExtraction(extraction)
-	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
+	retryAt := time.Now().Add(p.retryBackoff)
+	if err := p.saveCandidate(key, state, retryAt); err != nil {
 		return err
 	}
-	err = p.unionIntoDraft(ctx, draftID, extraction, item)
+	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%s:%d", p.processingKey(item), draftID, targetKey, state.MergeAttempts))
+	err = p.unionIntoDraft(mergeCtx, draftID, extraction, item)
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return ctxErr
 	}
 	if err != nil {
+		var pending *llm.PendingBatchError
+		if errors.As(err, &pending) {
+			state.MergeBatchPending = true
+			if saveErr := p.saveCandidate(key, state, time.Time{}); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+			return err
+		}
+		if state.MergeBatchPending {
+			// A completed provider/validation failure is a real attempt. Only
+			// asynchronous suspension reuses the reserved assessment indefinitely.
+			state.MergeBatchPending = false
+			if saveErr := p.saveCandidate(key, state, retryAt); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+		}
+		var invalidTarget *mergeTargetPublicationError
+		if errors.As(err, &invalidTarget) {
+			state.Issues = append([]string(nil), invalidTarget.issues...)
+			if holdErr := p.holdMergeCandidate(key, state, invalidTarget.Error()); holdErr != nil {
+				return holdErr
+			}
+			return fmt.Errorf("%w: %s", errMergeReviewRequired, invalidTarget)
+		}
 		var rejected *MergeClaimsRejectedError
 		if errors.As(err, &rejected) {
 			state.Issues = append([]string(nil), rejected.Issues...)
@@ -171,6 +209,12 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 			if holdErr := p.holdMergeCandidate(key, state, err.Error()); holdErr != nil {
 				return holdErr
 			}
+			return err
+		}
+		// A publication hold has already quarantined the candidate and marked
+		// the input seen. It is not a successful merge: callers must not index
+		// its extraction against the unchanged draft.
+		if errors.Is(err, errMergeReviewRequired) {
 			return err
 		}
 		if errors.Is(err, errMergeNotRelevant) || errors.Is(err, errNonAuthoritativeRoundupSource) {

@@ -397,6 +397,10 @@ func extractionBatchRequest(item scraper.RawItem) llm.Request {
 	return r
 }
 
+// ExtractionRecoveryRequest constructs the exact normal extraction request for
+// a retained ingestion payload. It performs no model calls or storage writes.
+func ExtractionRecoveryRequest(item scraper.RawItem) llm.Request { return extractionBatchRequest(item) }
+
 var extractedTechniqueID = regexp.MustCompile(`^T[0-9]{4}(?:\.[0-9]{3})?$`)
 
 // ValidateLLMResponse rejects unusable typed artifacts before either online or

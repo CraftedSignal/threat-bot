@@ -574,7 +574,7 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 			return nil, false
 		}
 	}
-	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected) && !unaffectedIsExclusiveOpenSemverEndpoint(affected, unaffected)) {
+	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected) && !unaffectedIsExclusiveSemverEndpoint(affected, unaffected)) {
 		return nil, false
 	}
 	var out []string
@@ -590,26 +590,48 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 	return out, true
 }
 
-// Some CNAs state a single open semver range and redundantly list its
-// exclusive upper endpoint as unaffected. Accept only numeric release
-// versions and a single interval, so no other affected range can contain the
-// endpoint. All other mixed entries continue to require explicit review.
-func unaffectedIsExclusiveOpenSemverEndpoint(affected, unaffected []cnaAffectedVersion) bool {
+// Some CNAs state one semver interval and redundantly list its exclusive
+// upper endpoint as unaffected. Prove the numeric interval is nonempty and
+// accept only that exact endpoint, so it cannot contradict the affected set.
+// Other mixed entries continue to require explicit review.
+func unaffectedIsExclusiveSemverEndpoint(affected, unaffected []cnaAffectedVersion) bool {
 	if len(affected) != 1 || len(unaffected) != 1 {
 		return false
 	}
 	a, u := affected[0], unaffected[0]
+	from := strings.TrimSpace(a.Version)
 	bound := strings.TrimSpace(a.LessThan)
 	changes := strings.TrimSpace(string(u.Changes))
 	if !strings.EqualFold(strings.TrimSpace(a.VersionType), "semver") ||
 		!strings.EqualFold(strings.TrimSpace(u.VersionType), "semver") ||
-		strings.TrimSpace(a.Version) != "0" || !numericSemverRelease.MatchString(bound) || bound == "0.0.0" ||
+		!numericSemverRelease.MatchString(bound) || bound == "0.0.0" ||
 		strings.TrimSpace(u.Version) != bound || strings.TrimSpace(u.LessThan) != "" ||
 		strings.TrimSpace(u.LessThanOrEqual) != "" || (changes != "" && changes != "null" && changes != "[]") {
 		return false
 	}
+	if from != "0" && !numericSemverBefore(from, bound) {
+		return false
+	}
 	_, ok := a.render()
 	return ok
+}
+
+// Compare the numeric components without integer conversion, so overflow
+// cannot turn a very large or reversed lower bound into an accepted interval.
+func numericSemverBefore(from, bound string) bool {
+	if !numericSemverRelease.MatchString(from) || !numericSemverRelease.MatchString(bound) {
+		return false
+	}
+	lower, upper := strings.Split(from, "."), strings.Split(bound, ".")
+	for i := range lower {
+		if len(lower[i]) != len(upper[i]) {
+			return len(lower[i]) < len(upper[i])
+		}
+		if lower[i] != upper[i] {
+			return lower[i] < upper[i]
+		}
+	}
+	return false
 }
 
 // Mixed affected/unaffected endpoint entries are only newly renderable when

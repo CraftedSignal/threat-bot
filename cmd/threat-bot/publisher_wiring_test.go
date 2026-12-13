@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/craftedsignal/threat-bot/internal/config"
@@ -55,5 +56,67 @@ func TestFlushRestoredFlushesOnlyWhenSomethingRestored(t *testing.T) {
 		if f.flushes != tc.wants {
 			t.Errorf("%s: flushes = %d, want %d", name, f.flushes, tc.wants)
 		}
+	}
+}
+
+func TestGCSCommandPublisherNeedsJournalAndNoGitAuth(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Publish.Backend = "gcs"
+	cfg.Publish.ObjectBucket = "test-feed"
+	cfg.Publish.FeedPublicKey = strings.Repeat("a", 64)
+	cfg.Publish.SiteURL = "https://example.org"
+	// Partial App config would fail if this path touched GitHub auth.
+	cfg.GitHub.AppID = 123
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if _, err := newCommandPublisher(cfg, logger, nil, nil); err == nil {
+		t.Fatal("GCS command accepted missing journal")
+	}
+	db, err := storage.Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pub, err := newCommandPublisher(cfg, logger, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = pub.Publish("id: brief-1\nslug: 2026-02-20-one\ntitle: One\nsummary: s\ncontent: A security notice records suspicious host activity for analyst review.\nseverity: high\npublished_at: 2026-02-20T10:00:00Z\n"); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := db.ListPublishOutbox()
+	if len(rows) != 1 {
+		t.Fatal("command did not persist work")
+	}
+}
+
+func TestGitExactRetirementCommandRetainsPublicationJournal(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "test-token-no-network")
+	cfg := &config.Config{}
+	cfg.Publish.Backend = "git"
+	cfg.Publish.RepoSlug = "test/feed"
+	cfg.Publish.FeedPublicKey = strings.Repeat("a", 64)
+	db, err := storage.Open(filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pub, err := newCommandPublisher(cfg, logger, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.RetireExactBriefInFavourOf("duplicate", "duplicate", "canonical"); err != nil {
+		t.Fatalf("current Git maintenance command cannot queue an exact retirement: %v", err)
+	}
+	rows, err := db.ListPublishOutbox()
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("exactness was downgraded into an ordinary outbox row: %+v %v", rows, err)
+	}
+	_, err = db.BeginPublicationAttempt("feed", "unresolved-storage-work", "other-config", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCommandPublisher(cfg, logger, db, nil); err == nil {
+		t.Fatal("exact retirement command dropped the unresolved publication rollback guard")
 	}
 }

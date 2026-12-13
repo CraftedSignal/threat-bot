@@ -44,6 +44,46 @@ func (e *CVEEnricher) EnrichListedCVEs(briefYAML string, keep map[string]bool) (
 	return e.enrich(briefYAML, listedCVEs(briefYAML), keep, false)
 }
 
+// EnrichSubjects is Enrich for a candidate whose subject CVEs are established
+// (candidateSubjectCVEs). Only a subject lends the brief its registry data:
+// CVSS, EPSS, CPEs and KEV membership, which marks the whole brief exploited.
+// Any other CVE the brief names is a mention and stays listed without that
+// data. When the brief names none of the subjects there is nothing to
+// restrict to, and every recorded mention is enriched as Enrich does.
+func (e *CVEEnricher) EnrichSubjects(briefYAML string, subjects map[string]bool) (string, []BundleCVE) {
+	named := map[string]bool{}
+	for _, id := range cveRe.FindAllString(briefYAML, -1) {
+		if id = strings.ToUpper(id); subjects[id] {
+			named[id] = true
+		}
+	}
+	if len(named) == 0 {
+		return e.Enrich(briefYAML, nil)
+	}
+	return e.enrich(briefYAML, named, nil, false)
+}
+
+// corroborationCVEs returns the CVEs whose coverage by other sources
+// corroborates a brief: the subjects it names, or every CVE it mentions when
+// it names none. Earlier reports on a CVE the brief only cross-references are
+// not further sources for the brief's own claim.
+func corroborationCVEs(briefYAML string, subjects map[string]bool) []string {
+	var named, mentioned []string
+	for _, id := range cveRe.FindAllString(briefYAML, -1) {
+		if slices.Contains(mentioned, id) {
+			continue
+		}
+		mentioned = append(mentioned, id)
+		if subjects[strings.ToUpper(id)] {
+			named = append(named, id)
+		}
+	}
+	if len(named) > 0 {
+		return named
+	}
+	return mentioned
+}
+
 // listedCVEs returns the CVEs the front matter lists, or nil when it lists none.
 func listedCVEs(briefYAML string) map[string]bool {
 	listed := briefCVEIDs(parseBriefFrontmatter(briefYAML))
@@ -116,7 +156,7 @@ func (e *CVEEnricher) enrich(briefYAML string, only, keep map[string]bool, exemp
 		cves = append(cves, BundleCVE{ID: id})
 	}
 	cves = mergeStructuredCVEs(existingStructured, cves, excludedIDs)
-	e.applyKEV(cves, existingStructured)
+	e.applyKEV(cves, existingStructured, only, keep)
 	cpes := cpesFromCVEMetas(metas)
 	enriched := EnrichBriefWithCVEs(briefYAML, cves)
 	enriched = scrubAffectedFieldsToScope(enriched, scope, metas, excludedMetas)
@@ -127,14 +167,19 @@ func (e *CVEEnricher) enrich(briefYAML string, only, keep map[string]bool, exemp
 // applyKEV sets each CVE's KEV fields from the CISA catalog. Membership does
 // not depend on NVD, so CVEs NVD could not verify are marked too. While the
 // catalog has not loaded, a CVE keeps the KEV fields the brief already had, so
-// an outage cannot erase an earlier listing.
-func (e *CVEEnricher) applyKEV(cves, existing []BundleCVE) {
+// an outage cannot erase an earlier listing. With only set, a CVE outside it
+// (and outside keep) is a mention this update does not enrich, so the catalog
+// entry of that other vulnerability is not applied to the brief.
+func (e *CVEEnricher) applyKEV(cves, existing []BundleCVE, only, keep map[string]bool) {
 	prior := make(map[string]BundleCVE, len(existing))
 	for _, cve := range existing {
 		prior[strings.ToUpper(strings.TrimSpace(cve.ID))] = cve
 	}
 	for i := range cves {
 		id := strings.ToUpper(strings.TrimSpace(cves[i].ID))
+		if only != nil && !only[id] && !keep[id] {
+			continue
+		}
 		if listed, known := e.cveVerifier.KEV(id); known {
 			cves[i].KEV, cves[i].KEVStatus = listed, kevStatus(listed, true)
 		} else if before, ok := prior[id]; ok {

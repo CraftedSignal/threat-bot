@@ -179,7 +179,7 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 	source = materialOmissionSource(source)
 	quote, subject := normalizeForQuote(issue.SourceQuote), normalizeForQuote(issue.Subject)
 	if quote == "" || subject == "" || len(issue.SourceQuote) > 4000 {
-		return fmt.Errorf("material omission requires a verbatim source quote with its target subject")
+		return omissionEvidenceValidationError{"missing_or_overlong_quote_or_subject", "material omission requires a verbatim source quote with its target subject"}
 	}
 	doc := parseBriefFrontmatter(brief)
 	ids := groundingTargetCVEs(doc)
@@ -195,7 +195,7 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 		}
 	}
 	if !matched {
-		return fmt.Errorf("material omission subject does not match the brief target")
+		return omissionEvidenceValidationError{"subject_not_target", "material omission subject does not match the brief target"}
 	}
 	// Structured primary evidence carries identity/product outside its text
 	// value. Bind a complete verbatim field to that explicit scope rather than
@@ -211,11 +211,11 @@ func validateMaterialOmission(issue groundingIssue, source, brief string) error 
 	// A complete structured record carries a CVE even when its product is a
 	// neighbor. Its metadata must not bypass the explicit product binding.
 	if !scoped && (structuredQuote || !materialQuoteInProse(issue.SourceQuote, source) || !mentionsSubject) {
-		return fmt.Errorf("material omission requires a verbatim source quote with its target subject")
+		return omissionEvidenceValidationError{"quote_not_scoped_or_verbatim", "material omission requires a verbatim source quote with its target subject"}
 	}
 	for _, id := range sourceCVEPattern.FindAllString(issue.SourceQuote, -1) {
 		if !ids[strings.ToUpper(id)] {
-			return fmt.Errorf("material omission quote belongs to another CVE")
+			return omissionEvidenceValidationError{"quote_other_cve", "material omission quote belongs to another CVE"}
 		}
 	}
 	return nil
@@ -341,6 +341,12 @@ func (g *GroundingChecker) checkWithSystem(ctx context.Context, sourceTitle, sou
 %s
 
 Assess the supplied YAML according to the system instructions, with verbatim quotes for factual blockers.`, source, briefYAML)
+	prompt += groundingAttackIdentityPrompt(briefYAML)
+	if completeness && hasMultipleCVEs(source) {
+		// This is an instruction to the checker, not additional source evidence.
+		// Keep the locally resolved evidence references restricted to source text.
+		prompt += "\n\nResolve an unambiguous cross-reference using its surrounding source context. A claim linked to a CVE by clear source context is supported; retain a finding when the link is ambiguous or the claim exceeds the source."
+	}
 	system := groundingClaimsSystem
 	schema := claimGroundingReportSchema
 	var refs []scopedGroundingEvidence
@@ -388,7 +394,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 			if err := validateMaterialOmission(issue, source, briefYAML); err != nil {
 				return nil, fmt.Errorf("grounding completeness evidence: %w", err)
 			}
-			if sourceRatingAlreadyPresent(issue, sourceTitle, briefYAML) {
+			if titleRatingAlreadyInBrief(issue, sourceTitle, briefYAML) {
 				g.logger.Info("material omission already satisfied: source rating", "field", issue.Field)
 				continue
 			}
@@ -715,10 +721,13 @@ var pipelineOwnedTopLevelFields = []string{"has_poc", "poc_references", "exploit
 // placeholders before enrichment, authoritative values after it), the
 // pipeline-derived has_poc, poc_references and exploited, and an exploitation
 // state of unknown, which asserts nothing. Enrichment is a source of claims,
-// not something to ground against the article. The severity label stays
-// visible: the pipeline only ever lowers it, so an LLM label can be published.
-// Every LLM-authored claim is left untouched. If the YAML cannot be parsed the
-// brief is returned unchanged.
+// not something to ground against the article. The model's severity label
+// stays visible: the pipeline only ever lowers it, so an LLM label can be
+// published. A label the pipeline derived from a rating, a score or a policy
+// is hidden with its basis, except the CERT-Bund rating: the checker reads it
+// in the advisory title and reported a brief without it as omitting the
+// source's rating. Every LLM-authored claim is left untouched. If the YAML
+// cannot be parsed the brief is returned unchanged.
 func groundingView(briefYAML, itemURL string) string {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &doc); err != nil || doc == nil {
@@ -761,7 +770,9 @@ func groundingView(briefYAML, itemURL string) string {
 	if basis, ok := asStringMap(doc["severity_basis"]); ok {
 		switch fmt.Sprint(basis["kind"]) {
 		case "operational_policy", "source_cvss", "source_severity":
-			delete(doc, "severity")
+			if fmt.Sprint(basis["rule"]) != certBundRatingRule {
+				delete(doc, "severity")
+			}
 		}
 		delete(doc, "severity_basis")
 	}

@@ -14,7 +14,11 @@ func (p *Pipeline) enqueuePublicationIntent(intent storage.PublicationIntent) er
 	if intent.CompleteDraft {
 		err = p.queueDraftPublication(intent.BriefYAML, intent.DraftID, intent.ClaimKey)
 	} else {
-		err = p.publisher.Publish(intent.BriefYAML)
+		if editorial, ok := p.publisher.(interface{ PublishEditorial(string) error }); ok {
+			err = editorial.PublishEditorial(intent.BriefYAML)
+		} else {
+			err = p.publisher.Publish(intent.BriefYAML)
+		}
 	}
 	if err != nil {
 		return err

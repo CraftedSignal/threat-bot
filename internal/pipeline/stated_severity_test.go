@@ -45,13 +45,13 @@ func TestBSIAdvisoryTakesCertBundTitleRating(t *testing.T) {
 	p := statedSeverityPipeline(nil)
 	for _, c := range cases {
 		item := scraper.RawItem{Source: "bsi", Title: c.title, URL: "https://wid.cert-bund.de/portal/wid/securityadvisory?name=WID-SEC-2026-0001"}
-		got, basis := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: "+c.model+"\n", item))
+		got, basis := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: "+c.model+"\n", item, nil))
 		if got != c.want || basis.Kind != SeveritySourceRating || basis.Rule != "cert-bund-rating/v1" || basis.Value != c.want {
 			t.Errorf("%q: severity=%q basis=%+v, want %q from the CERT-Bund rating", c.title, got, basis, c.want)
 		}
 	}
 	// A title without a rating leaves the model label, recorded as inference.
-	got, basis := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: medium\n", scraper.RawItem{Source: "bsi", Title: "[NEU] Produkt: Schwachstelle"}))
+	got, basis := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: medium\n", scraper.RawItem{Source: "bsi", Title: "[NEU] Produkt: Schwachstelle"}, nil))
 	if got != "medium" || basis.Kind != SeverityModelInference {
 		t.Errorf("unrated BSI title: severity=%q basis=%+v, want the model label as inference", got, basis)
 	}
@@ -63,13 +63,13 @@ func TestBSIAdvisoryTakesCertBundTitleRating(t *testing.T) {
 func TestExploitTrackerBriefTakesPrimaryCVSSBand(t *testing.T) {
 	item := scraper.RawItem{Source: "sploitus", Title: "Exploit for CVE-2026-50001", Content: "PoC for CVE-2026-50001 in Example Server."}
 	brief := "title: 'Example Server: auth bypass (CVE-2026-50001)'\nseverity: critical\ncves:\n  - CVE-2026-50001\n"
-	got, basis := severityAndBasis(t, statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 8.8}).normalizeSeverity(brief, item))
+	got, basis := severityAndBasis(t, statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 8.8}).normalizeSeverity(brief, item, nil))
 	if got != "high" || basis.Kind != SeveritySourceCVSS || basis.Rule != "primary-cve-cvss-band/v1" || basis.Source != "nvd" {
 		t.Fatalf("severity=%q basis=%+v, want high from the record's CVSS band", got, basis)
 	}
 
 	oss := scraper.RawItem{Source: "oss-security", Title: "CVE-2026-50001: Example Server", Content: "CVE-2026-50001 allows ..."}
-	if got, _ := severityAndBasis(t, statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 5.3}).normalizeSeverity(brief, oss)); got != "medium" {
+	if got, _ := severityAndBasis(t, statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 5.3}).normalizeSeverity(brief, oss, nil)); got != "medium" {
 		t.Fatalf("oss-security severity=%q, want medium for CVSS 5.3", got)
 	}
 }
@@ -94,7 +94,7 @@ func TestPrimaryCVSSBandStaysWithModelWhenItCannotBeStated(t *testing.T) {
 		{"no verifier", &Pipeline{}, one, oneBrief, "no records loaded"},
 	}
 	for _, c := range cases {
-		if got, basis := severityAndBasis(t, c.p.normalizeSeverity(c.brief, c.item)); got != "critical" || basis.Kind == SeveritySourceCVSS {
+		if got, basis := severityAndBasis(t, c.p.normalizeSeverity(c.brief, c.item, nil)); got != "critical" || basis.Kind == SeveritySourceCVSS {
 			t.Errorf("%s: severity=%q basis=%+v, want the model label kept (%s)", c.name, got, basis, c.reason)
 		}
 	}
@@ -105,11 +105,11 @@ func TestPrimaryCVSSBandStaysWithModelWhenItCannotBeStated(t *testing.T) {
 func TestStatedSeverityKeepsExistingPrecedence(t *testing.T) {
 	p := statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 9.8})
 	nvd := scraper.RawItem{Source: "nvd", Title: "CVE-2026-50001", Content: "CVE-2026-50001", Metadata: map[string]string{"cvss": "5.0"}}
-	if got, _ := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: critical\ncves:\n  - CVE-2026-50001\n", nvd)); got != "medium" {
+	if got, _ := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: critical\ncves:\n  - CVE-2026-50001\n", nvd, nil)); got != "medium" {
 		t.Errorf("nvd severity=%q, want medium from the item's own advisory data", got)
 	}
 	rumour := scraper.RawItem{Source: "sploitus", Title: "CVE-2026-50001", Content: "CVE-2026-50001"}
-	if got, _ := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: rumour\ncves:\n  - CVE-2026-50001\n", rumour)); got != "rumour" {
+	if got, _ := severityAndBasis(t, p.normalizeSeverity("title: x\nseverity: rumour\ncves:\n  - CVE-2026-50001\n", rumour, nil)); got != "rumour" {
 		t.Errorf("rumour severity=%q, want rumour kept", got)
 	}
 }
@@ -119,9 +119,9 @@ func TestStatedSeverityKeepsExistingPrecedence(t *testing.T) {
 func TestStatedSeverityOverridesRepairedLabel(t *testing.T) {
 	p := statedSeverityPipeline(map[string]float64{"CVE-2026-50001": 7.2})
 	item := scraper.RawItem{Source: "sploitus", Title: "Exploit for CVE-2026-50001", Content: "CVE-2026-50001"}
-	first := p.normalizeSeverity("title: x\nseverity: medium\ncves:\n  - CVE-2026-50001\n", item)
+	first := p.normalizeSeverity("title: x\nseverity: medium\ncves:\n  - CVE-2026-50001\n", item, nil)
 	repaired := setBriefSeverity(first, "critical")
-	if got, basis := severityAndBasis(t, p.normalizeSeverity(repaired, item)); got != "high" || basis.Value != "high" {
+	if got, basis := severityAndBasis(t, p.normalizeSeverity(repaired, item, nil)); got != "high" || basis.Value != "high" {
 		t.Fatalf("after repair severity=%q basis=%+v, want the stated band high", got, basis)
 	}
 }

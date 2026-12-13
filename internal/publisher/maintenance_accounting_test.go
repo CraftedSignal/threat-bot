@@ -18,18 +18,18 @@ func TestMarkdownMaintenanceReportsEveryUnreadableSegment(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				name := strings.TrimPrefix(r.URL.Path, "/repos/CraftedSignal/threat-feed/contents/output/briefs/")
 				if strings.HasSuffix(r.URL.Path, "/contents/output/briefs") {
-					json.NewEncoder(w).Encode([]map[string]string{{"name": "missing.json", "type": "file"}, {"name": "unreadable.json", "type": "file"}, {"name": "invalid.json", "type": "file"}, {"name": "decrypt.json", "type": "file"}})
+					json.NewEncoder(w).Encode([]map[string]string{{"name": "2026-01.json", "type": "file"}, {"name": "2026-02.json", "type": "file"}, {"name": "2026-03.json", "type": "file"}, {"name": "2026-04.json", "type": "file"}})
 					return
 				}
 				visited[name] = true
 				switch name {
-				case "missing.json":
+				case "2026-01.json":
 					w.WriteHeader(http.StatusNotFound)
-				case "unreadable.json":
+				case "2026-02.json":
 					w.WriteHeader(http.StatusForbidden)
-				case "invalid.json":
+				case "2026-03.json":
 					json.NewEncoder(w).Encode(map[string]string{"sha": "invalid", "content": base64.StdEncoding.EncodeToString([]byte("invalid JSON"))})
-				case "decrypt.json":
+				case "2026-04.json":
 					json.NewEncoder(w).Encode(map[string]string{"sha": "decrypt", "content": base64.StdEncoding.EncodeToString([]byte(`{"version":"1","content":"invalid ciphertext"}`))})
 				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
@@ -49,7 +49,7 @@ func TestMarkdownMaintenanceReportsEveryUnreadableSegment(t *testing.T) {
 			if err == nil {
 				t.Error("maintenance reported success after omitting unreadable segments")
 			}
-			for _, name := range []string{"missing.json", "unreadable.json", "invalid.json", "decrypt.json"} {
+			for _, name := range []string{"2026-01.json", "2026-02.json", "2026-03.json", "2026-04.json"} {
 				if !visited[name] {
 					t.Errorf("maintenance stopped before inspecting %s", name)
 				}

@@ -39,7 +39,7 @@ func TestPublicationUsesConfiguredBranchAndAuthorForReadsAndWrites(t *testing.T)
 			_, _ = io.WriteString(w, `{"sha":"commit"}`)
 		case strings.Contains(r.URL.Path, "/git/refs/heads/"):
 			patchPath = r.URL.Path
-			_, _ = io.WriteString(w, `{}`)
+			_, _ = io.WriteString(w, `{"object":{"sha":"commit"}}`)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(500)

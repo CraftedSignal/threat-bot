@@ -1,0 +1,2 @@
+# Unified diff context lines contain a required leading space before Go tabs.
+dependency-security.patch whitespace=-space-before-tab

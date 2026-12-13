@@ -252,7 +252,7 @@ func TestPipelineStopsBeforePublishWhenRuleRepairIsCanceledByShutdown(t *testing
 	client := shutdownStageLLM{
 		generate: func(callCtx context.Context, _, system string) (string, error) {
 			switch system {
-			case briefSystemPrompt, compactAdvisorySystemPrompt:
+			case compactAdvisorySystemPrompt + assemblyRuleSourceGuidance:
 				return repairBrief, nil
 			case ruleRepairSystemPrompt:
 				cancel()

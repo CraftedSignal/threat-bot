@@ -10,3 +10,5 @@ Start with [getting started](getting-started.md), then follow the guide for your
 | Release maintainer | [Releases](releases.md), [governance](../GOVERNANCE.md), [source provenance](source-provenance.md) |
 
 The documents describe the current source tree. Release notes record the behavior of an actual version. Internal work plans and production deployment configuration are not part of the public documentation contract.
+
+- [Durable GCS notifications](durable-notifications.md): capture modes, immutable publication binding, baseline/backlog requirements, receiver acceptance, and activation holds.

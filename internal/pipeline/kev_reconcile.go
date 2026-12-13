@@ -78,6 +78,9 @@ func (h *exploitationReconcileHolds) firstSeen(draftID, briefYAML string) bool {
 // the CVE is not exploited) stays unchanged and is reported for review.
 func (p *Pipeline) ReconcileExploitation(ctx context.Context, opts ExploitationReconcileOptions) (ExploitationReconcileResult, error) {
 	var result ExploitationReconcileResult
+	if err := p.checkPaidAdmission(); err != nil {
+		return result, err
+	}
 	if p.cveVerifier == nil || p.db == nil {
 		return result, nil
 	}
@@ -172,7 +175,11 @@ func (p *Pipeline) ReconcileExploitation(ctx context.Context, opts ExploitationR
 		if len(listed) > 0 {
 			sourceID = "cisa-kev:" + listed[0]
 		}
-		if err := p.db.RecordDraftUpdateIfUnchanged(draft.ID, c.briefYAML, updated, event, sourceID, publish); err != nil {
+		var notice *storage.NoticeUpdate
+		if level == "L3" && kevListedWithin(listed, catalog, now, opts.NotifyWithin) {
+			notice = p.prepareL3Notice(draft, updated, summary, "cisa-kev")
+		}
+		if err := p.db.RecordDraftUpdateIfUnchanged(draft.ID, c.briefYAML, updated, event, sourceID, publish, notice); err != nil {
 			if errors.Is(err, storage.ErrDraftChanged) {
 				continue // an operator or merge changed it; the next pass re-reads it
 			}

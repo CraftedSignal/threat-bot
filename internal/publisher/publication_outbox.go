@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
@@ -26,6 +27,9 @@ type OutboxStore interface {
 func WithOutbox(store OutboxStore) PublisherOption {
 	return func(p *Publisher) {
 		p.outbox = store
+		if db, ok := store.(*storage.DB); ok {
+			p.journal = db
+		}
 	}
 }
 
@@ -95,7 +99,7 @@ func (p *Publisher) RetireBriefForDrafts(id, slug, canonicalID, draftID, canonic
 // It is limited to standalone publishers so exactness cannot be downgraded by
 // another process replacing an outbox row.
 func (p *Publisher) RetireExactBriefInFavourOf(id, slug, canonicalID string) error {
-	if p.outbox != nil {
+	if p.backend == "gcs" || p.outbox != nil {
 		return fmt.Errorf("exact retirement requires a standalone publisher without an outbox")
 	}
 	if strings.TrimSpace(canonicalID) == "" {
@@ -193,6 +197,17 @@ func (p *Publisher) dropRetirementsFavouring(canonicalID string) bool {
 // persistOutbox records a buffered item in the outbox. Brief enqueueing must
 // succeed here before acknowledging a configured durable publication.
 func (p *Publisher) persistOutbox(id, kind, payload string) error {
+	if p.backend == "gcs" {
+		if p.journal == nil {
+			return fmt.Errorf("gcs enqueue requires a durable journal")
+		}
+		if p.outbox == nil {
+			p.outbox = p.journal
+		}
+		if db, ok := p.outbox.(*storage.DB); !ok || db != p.journal {
+			return fmt.Errorf("gcs outbox must share its durable journal")
+		}
+	}
 	if p.outbox == nil {
 		return nil
 	}
@@ -207,20 +222,28 @@ func (p *Publisher) persistOutbox(id, kind, payload string) error {
 		p.outboxSeq = make(map[string]int64)
 	}
 	p.outboxSeq[id] = seq
+	if p.outboxRows == nil {
+		p.outboxRows = map[string]storage.OutboxRow{}
+	}
+	p.outboxRows[id] = storage.OutboxRow{ID: id, Kind: kind, Seq: seq, Payload: payload}
 	return nil
 }
 
 // outboxSnapshot captures the outbox sequence of every buffered item, to be
 // handed to clearOutbox once the flush that publishes them succeeds.
 func (p *Publisher) outboxSnapshot() map[string]int64 {
-	return maps.Clone(p.outboxSeq)
+	snapshot := maps.Clone(p.outboxSeq)
+	maps.DeleteFunc(snapshot, func(id string, _ int64) bool {
+		return id == paidadmission.ControlID || p.outboxRows[id].Kind == paidadmission.ControlKind
+	})
+	return snapshot
 }
 
 // outboxSnapshotExcludingRetirements is outboxSnapshot for the non-segmented
 // Flush, which publishes briefs and digests only: retirement rows stay until
 // a segmented flush applies them.
 func (p *Publisher) outboxSnapshotExcludingRetirements() map[string]int64 {
-	snapshot := maps.Clone(p.outboxSeq)
+	snapshot := p.outboxSnapshot()
 	maps.DeleteFunc(snapshot, func(id string, _ int64) bool {
 		return strings.HasPrefix(id, retirementOutboxPrefix)
 	})
@@ -242,12 +265,26 @@ func (p *Publisher) clearOutbox(flushed map[string]int64) {
 		return
 	}
 	for id, seq := range flushed {
-		if err := p.outbox.DeletePublishOutboxIfSeq(id, seq); err != nil {
+		if id == paidadmission.ControlID || p.outboxRows[id].Kind == paidadmission.ControlKind {
+			continue
+		}
+		var err error
+		if exact, ok := p.outbox.(interface{ DeletePublishOutboxExact(storage.OutboxRow) error }); ok {
+			row, exists := p.outboxRows[id]
+			if !exists || row.Seq != seq {
+				continue
+			}
+			err = exact.DeletePublishOutboxExact(row)
+		} else {
+			err = p.outbox.DeletePublishOutboxIfSeq(id, seq)
+		}
+		if err != nil {
 			p.logger.Warn("removing published item from outbox failed", "id", id, "error", err)
 			continue
 		}
 		if p.outboxSeq[id] == seq {
 			delete(p.outboxSeq, id)
+			delete(p.outboxRows, id)
 		}
 	}
 }
@@ -256,6 +293,9 @@ func (p *Publisher) clearOutbox(flushed map[string]int64) {
 // through the normal buffering path, without writing them back. Rows that no
 // longer pass publication validation are logged once and deleted.
 func (p *Publisher) RestoreOutbox() (int, error) {
+	if err := p.RecoverPublication(); err != nil {
+		return 0, err
+	}
 	if p.outbox == nil {
 		return 0, nil
 	}
@@ -273,6 +313,9 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 	// one of them must not be applied either.
 	unrestorable := map[string]bool{}
 	for _, row := range rows {
+		if row.ID == paidadmission.ControlID || row.Kind == paidadmission.ControlKind {
+			continue
+		}
 		switch row.Kind {
 		case storage.OutboxKindRetirement:
 			var payload retirementOutboxPayload
@@ -308,6 +351,10 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 				continue
 			}
 			if payload.Committed {
+				if p.completionRows == nil {
+					p.completionRows = map[string]storage.OutboxRow{}
+				}
+				p.completionRows[row.ID] = row
 				if p.pendingDrafts == nil {
 					p.pendingDrafts = make(map[string]draftOutboxPayload)
 				}
@@ -332,6 +379,10 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 			p.outboxSeq = make(map[string]int64)
 		}
 		p.outboxSeq[row.ID] = row.Seq
+		if p.outboxRows == nil {
+			p.outboxRows = map[string]storage.OutboxRow{}
+		}
+		p.outboxRows[row.ID] = row
 		restored++
 	}
 	p.logger.Info("restored pending briefs outbox", "count", restored)
@@ -362,7 +413,13 @@ func (p *Publisher) restoreRetirement(r Retirement) {
 // can be republished later with `drafts republish`.
 func (p *Publisher) dropUnrestorable(row storage.OutboxRow, cause error) {
 	p.logger.Error("dropping unrestorable outbox row", "brief_id", row.ID, "error", cause)
-	if err := p.outbox.DeletePublishOutboxIfSeq(row.ID, row.Seq); err != nil {
+	var err error
+	if exact, ok := p.outbox.(interface{ DeletePublishOutboxExact(storage.OutboxRow) error }); ok {
+		err = exact.DeletePublishOutboxExact(row)
+	} else {
+		err = p.outbox.DeletePublishOutboxIfSeq(row.ID, row.Seq)
+	}
+	if err != nil {
 		p.logger.Warn("removing unrestorable outbox row failed", "brief_id", row.ID, "error", err)
 	}
 }

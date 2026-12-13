@@ -39,6 +39,9 @@ func runDraftsNotifyUpdate(ctx context.Context, db *storage.DB, args []string, o
 	if err != nil {
 		return err
 	}
+	if *send && cfg.Publish.Backend == "gcs" {
+		return fmt.Errorf("GCS manual notification sending is held; use the durable publication queue and served gate; --force cannot bypass it")
+	}
 	draft, err := db.GetDraft(*id)
 	if err != nil {
 		return err

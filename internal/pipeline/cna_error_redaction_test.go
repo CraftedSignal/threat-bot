@@ -23,7 +23,7 @@ func TestCNAOptionalOutageRedactsTransportDetailsFromEvidence(t *testing.T) {
 		t.Fatalf("optional outage changed verified identity: exists=%v err=%v", exists, err)
 	}
 	meta := v.GetMeta("CVE-2099-4001")
-	source := (&Pipeline{cveVerifier: v}).groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: syntheticCompletenessSource}, syntheticIncompleteBrief)
+	source := (&Pipeline{cveVerifier: v}).groundingEvidence(scraper.RawItem{Title: "Example Harbor CVE-2099-4001", Content: syntheticCompletenessSource}, nil, syntheticIncompleteBrief)
 	if strings.Contains(meta.CNAGap, diagnostic) || strings.Contains(source, diagnostic) {
 		t.Fatal("raw transport diagnostics escaped into cached evidence or the model source")
 	}

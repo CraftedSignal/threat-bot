@@ -158,10 +158,11 @@ func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T
 		t.Fatal("unfinished job reported completed progress")
 	}
 	var manifest struct {
-		Request *Request
-		Model   string
+		Request  *Request
+		Model    string
+		SourceID string `json:"source_id"`
 	}
-	if json.Unmarshal([]byte(store.values[key]), &manifest) != nil || manifest.Request == nil || manifest.Model != "gemini-test" {
+	if json.Unmarshal([]byte(store.values[key]), &manifest) != nil || manifest.Request == nil || manifest.Model != "gemini-test" || manifest.SourceID != "retained" {
 		t.Fatal("paid request lacks recoverable exact manifest")
 	}
 	if len(store.jobs) != 1 {
@@ -174,6 +175,13 @@ func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T
 	api.mu.Unlock()
 	restarted := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", store).WithPaidAdmission(gate)
 	restarted.RecoverStructuredRequests(context.Background(), []string{key, "unrecognized"})
+	var terminal struct {
+		SourceID string `json:"source_id"`
+		Request  *Request
+	}
+	if json.Unmarshal([]byte(store.values[key]), &terminal) != nil || terminal.SourceID != "retained" || terminal.Request != nil {
+		t.Fatal("terminal artifact lost immutable source identity")
+	}
 	if len(store.jobs) != 1 {
 		t.Fatal("recovery accepted output before normal typed consumption")
 	}
@@ -487,5 +495,27 @@ func TestStructuredBatchDoesNotCopyOlderJobAnswerIntoUnknownSameWireAttempt(t *t
 	err := client.GenerateStructured(WithBatchScope(WithCallMetadata(context.Background(), old.Metadata), "new"), old.Prompt, old.System, old.Schema, &out)
 	if !errors.As(err, &pending) || out.Answer != "untouched" {
 		t.Fatalf("old response accepted for unknown new job: %+v %v", out, err)
+	}
+}
+
+func TestStructuredBatchRejectsSourceMetadataDrift(t *testing.T) {
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
+	defer stop()
+	store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
+	batch.WithJobStore(store)
+	req := Request{Prompt: "current", JSON: true, Structured: true, Schema: MustSchemaOf[structuredBatchReply](), Scope: "same-scope", Metadata: CallMetadata{Stage: "grounding", SourceID: "current-source"}}
+	key := persistentRequestKey("gemini-test", req)
+	store.values[key] = fmt.Sprintf(`{"version":1,"model":"gemini-test","request_key":%q,"source_id":"different-source","response":{"candidates":[{"content":{"parts":[{"text":"{\"answer\":\"wrong\"}"}]},"finishReason":"STOP"}]}}`, key)
+	client := newPrefetchClient(&structuredCacheClient{}, batch, 100, quietLogger()).WithCache("gemini-test", store)
+	ctx, session := WithStructuredBatch(context.Background())
+	ctx = WithBatchScope(WithCallMetadata(ctx, req.Metadata), req.Scope)
+	out := structuredBatchReply{Answer: "untouched"}
+	var pending *PendingBatchError
+	if err := client.GenerateStructured(ctx, req.Prompt, "", req.Schema, &out); !errors.As(err, &pending) || out.Answer != "untouched" {
+		t.Fatalf("source metadata drift accepted: %+v %v", out, err)
+	}
+	if session.Flush(ctx, nil) {
+		t.Fatal("source drift bought work")
 	}
 }

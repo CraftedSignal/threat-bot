@@ -241,6 +241,7 @@ type structuredBatchArtifact struct {
 	Request    *Request `json:"request,omitempty"`
 	Model      string   `json:"model,omitempty"`
 	RequestKey string   `json:"request_key,omitempty"`
+	SourceID   string   `json:"source_id,omitempty"`
 }
 type structuredBatchFailure struct {
 	Kind       string `json:"kind"`
@@ -254,11 +255,11 @@ func (a structuredBatchArtifact) valid() bool {
 }
 
 func (c *PrefetchClient) validStructuredManifest(a structuredBatchArtifact, key string) bool {
-	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.Model == c.model && a.Request.Structured && c.structuredBatchEligible(*a.Request) && persistentRequestKey(c.model, *a.Request) == key
+	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.Model == c.model && a.SourceID == a.Request.Metadata.SourceID && a.Request.Structured && c.structuredBatchEligible(*a.Request) && persistentRequestKey(c.model, *a.Request) == key
 }
 
-func (c *PrefetchClient) boundStructuredArtifact(a structuredBatchArtifact, key string) bool {
-	return a.valid() && a.Model == c.model && a.RequestKey == key
+func (c *PrefetchClient) boundStructuredArtifact(a structuredBatchArtifact, key, sourceID string) bool {
+	return a.valid() && a.Model == c.model && a.RequestKey == key && (sourceID == "" || a.SourceID == sourceID)
 }
 func (a structuredBatchArtifact) decode(out any) error {
 	if !a.valid() {
@@ -298,7 +299,7 @@ func (c *PrefetchClient) readStructuredArtifact(ctx context.Context, req Request
 	if c.validStructuredManifest(artifact, key) {
 		return artifact, false, nil
 	}
-	if !c.boundStructuredArtifact(artifact, key) {
+	if !c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID) {
 		return artifact, false, fmt.Errorf("invalid saved structured batch artifact")
 	}
 	return artifact, true, nil
@@ -429,7 +430,7 @@ func (c *PrefetchClient) persistStructuredAnswers(ctx context.Context, reqs []Re
 		if json.Unmarshal([]byte(raw), &artifact) != nil || !artifact.valid() {
 			continue
 		}
-		artifact.Model, artifact.RequestKey = c.model, key
+		artifact.Model, artifact.RequestKey, artifact.SourceID = c.model, key, req.Metadata.SourceID
 		encoded, _ := json.Marshal(artifact)
 		raw = string(encoded)
 		if err := c.store.PutLLMCache(key, raw); err != nil {
@@ -460,9 +461,9 @@ func (c *PrefetchClient) retainStructuredManifest(ctx context.Context, req Reque
 		if json.Unmarshal([]byte(raw), &artifact) != nil {
 			return false, false
 		}
-		return c.boundStructuredArtifact(artifact, key), c.validStructuredManifest(artifact, key)
+		return c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID), c.validStructuredManifest(artifact, key)
 	}
-	encoded, err := json.Marshal(structuredBatchArtifact{Version: 1, Request: &req, Model: c.model})
+	encoded, err := json.Marshal(structuredBatchArtifact{Version: 1, Request: &req, Model: c.model, SourceID: req.Metadata.SourceID})
 	if err != nil {
 		return false, false
 	}

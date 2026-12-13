@@ -325,7 +325,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if reservationToken == "" {
 			return durableGroundingHoldError{err: fmt.Errorf("grounding reservation changed before dispatch; candidate retained for review")}
 		}
-		state.GroundingDeferredReservation = ""
+		// A resumed cached artifact can be consumed before its verdict is saved.
+		// Keep the durable token/stage through every pre-call checkpoint write.
 		defer func() {
 			var pending *llm.PendingBatchError
 			if (!errors.Is(resultErr, paidadmission.ErrDeferred) && !errors.As(resultErr, &pending)) || state.GroundingAcceptedDigest != "" || groundingRoundComplete {
@@ -346,7 +347,23 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// Only failed model calls count as unavailable grounding. Storage or
 	// publication errors must preserve the candidate for retry.
 	groundingUnavailable := false
+	groundingConsumed := false
+	consumeDeferredGrounding := func() {
+		if state.GroundingDeferredReservation != "" {
+			groundingConsumed = true
+			state.GroundingDeferredReservation, state.GroundingDeferredStage = "", ""
+		}
+	}
 	defer func() {
+		// A definite failure consumes the reserved round. Persist that transition
+		// before unavailable accounting/quarantine so online failures cannot keep
+		// reusing one round forever. A failed write retains the old exact identity.
+		if groundingConsumed && state.GroundingFailure == nil {
+			if saveErr := p.saveCandidate(key, state, time.Now().Add(retryDelay)); saveErr != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("saving consumed grounding reservation: %w", saveErr))
+				return
+			}
+		}
 		if !groundingUnavailable || resultErr == nil || ctx.Err() != nil || state.GroundingFailure != nil {
 			return
 		}
@@ -381,6 +398,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return groundingErr
 	}
 	if groundingErr != nil {
+		consumeDeferredGrounding()
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {
 			return ctxErr
 		}
@@ -408,12 +426,14 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 				return err
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				consumeDeferredGrounding()
 				return ctxErr
 			}
 			var invalid *InvalidBriefYAMLError
 			if errors.As(err, &invalid) {
 				return p.quarantineInvalidBrief(item, invalid)
 			}
+			consumeDeferredGrounding()
 			groundingUnavailable = true
 			return fmt.Errorf("grounding repair: %w", err)
 		}
@@ -468,6 +488,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
 			}
+			consumeDeferredGrounding()
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
@@ -475,6 +496,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
 		}
 		if !groundingResult.Grounded {
+			state.GroundingDeferredReservation, state.GroundingDeferredStage = "", ""
 			groundingRoundComplete = true
 			if p.paidAdmissionClosed() {
 				state.Issues = groundingResult.Issues

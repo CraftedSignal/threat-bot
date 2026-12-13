@@ -44,11 +44,18 @@ func TestPendingGroundingBatchReusesRoundAndRecheckStageAcrossRestart(t *testing
 			defer func() { _ = db.Close() }()
 			pending := true
 			var stages []string
+			var reservedToken string
 			client := referenceTestLLM{respond: func(ctx context.Context, _, system string, _ *llm.Schema, out any) error {
 				callStage := llm.CallMetadataFromContext(ctx).Stage
 				stages = append(stages, callStage)
 				if system == groundingRepairSystemPrompt {
 					return structuredFromText(keptClaimBrief("Review Windows process creation telemetry."), out)
+				}
+				if !pending {
+					_, saved, _ := pendingCheckpoint(t, db, "batch:"+stage)
+					if saved.GroundingDeferredReservation != reservedToken || saved.GroundingDeferredStage != callStage {
+						t.Fatalf("resumed completed artifact lost durable round before consumption: token=%q want=%q stage=%q want=%q", saved.GroundingDeferredReservation, reservedToken, saved.GroundingDeferredStage, callStage)
+					}
 				}
 				report := out.(*groundingReport)
 				if stage == "recheck" && callStage == "grounding" {
@@ -78,6 +85,7 @@ func TestPendingGroundingBatchReusesRoundAndRecheckStageAcrossRestart(t *testing
 			}
 			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
 			token := state.GroundingDeferredReservation
+			reservedToken = token
 			if !cp.RetryAt.IsZero() || token == "" || state.GroundingAttemptCount != 1 {
 				t.Fatalf("queued %s lost dispatch eligibility/reserved round: retry=%v token=%q count=%d", stage, cp.RetryAt, token, state.GroundingAttemptCount)
 			}
@@ -201,5 +209,60 @@ func TestPendingRuleRepairKeepsDurableIdentityBeforeGroundingRound(t *testing.T)
 	}
 	if len(tokens) != 2 || tokens[0] == "" || tokens[0] != tokens[1] || attempts[0] == attempts[1] {
 		t.Fatalf("rule slot changed with process attempt: tokens=%v attempts=%v", tokens, attempts)
+	}
+}
+
+// Keeping a cached-result reservation through consumption must not reuse it
+// forever after a definite provider/online-repair failure consumes the round.
+func TestResumedGroundingDefiniteFailureConsumesReservedRound(t *testing.T) {
+	for _, boundary := range []string{"check", "repair", "recheck"} {
+		t.Run(boundary, func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			pending := true
+			client := referenceTestLLM{respond: func(ctx context.Context, _, system string, _ *llm.Schema, out any) error {
+				callStage := llm.CallMetadataFromContext(ctx).Stage
+				fails := boundary == "check" && callStage == "grounding" || boundary == "repair" && system == groundingRepairSystemPrompt || boundary == "recheck" && callStage == "grounding_recheck"
+				if fails {
+					if pending {
+						return &llm.PendingBatchError{Keys: []string{"reserved-failure"}}
+					}
+					return errors.New("definite provider failure")
+				}
+				if system == groundingRepairSystemPrompt {
+					return structuredFromText(keptClaimBrief("Review Windows process creation telemetry."), out)
+				}
+				out.(*groundingReport).Issues = []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: keptClaimSentence, Reason: "The source reports no exploit chain or privilege escalation."}}
+				return nil
+			}}
+			cfg := Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 2, RetryBackoff: time.Minute}
+			item := scraper.RawItem{SourceID: "batch:failure:" + boundary, Source: "research", URL: "https://vendor.example/windows", Title: "Windows path detection", Content: strings.Repeat("Windows process creation telemetry shows cmd.exe. ", 10), Enriched: true}
+			p := New(cfg)
+			ctx, _ := llm.WithStructuredBatch(context.Background())
+			var wait *llm.PendingBatchError
+			err := p.processCandidate(ctx, p.processingInputKey(item), processingCandidate{Item: item, BriefYAML: keptClaimBrief("Review Windows process creation telemetry. " + keptClaimSentence), Score: 5, Confidence: 1})
+			if !errors.As(err, &wait) {
+				t.Fatalf("fixture did not queue at %s: %v", boundary, err)
+			}
+			_, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			if state.GroundingDeferredReservation == "" {
+				t.Fatal("fixture did not reserve pending round")
+			}
+			pending = false
+			ctx, _ = llm.WithStructuredBatch(context.Background())
+			if err := New(cfg).processItem(ctx, item); err == nil || !strings.Contains(err.Error(), "definite provider failure") {
+				t.Fatalf("definite failure not returned: %v", err)
+			}
+			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			if state.GroundingDeferredReservation != "" || state.GroundingDeferredStage != "" || !cp.RetryAt.After(time.Now()) || state.GroundingAttemptCount != 1 {
+				t.Fatalf("definite failure kept reserved round: token=%q stage=%q attempts=%d retry=%v", state.GroundingDeferredReservation, state.GroundingDeferredStage, state.GroundingAttemptCount, cp.RetryAt)
+			}
+			expireClaimRetry(t, db, item.SourceID)
+			ctx, _ = llm.WithStructuredBatch(context.Background())
+			_ = New(cfg).processItem(ctx, item)
+			if reason, ok, err := db.PipelineQuarantineReason(item.SourceID); err != nil || !ok || !strings.Contains(reason, "grounding unavailable within retry budget") {
+				t.Fatalf("definite %s failure reused same round beyond budget: held=%v reason=%q err=%v", boundary, ok, reason, err)
+			}
+		})
 	}
 }

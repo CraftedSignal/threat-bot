@@ -519,3 +519,176 @@ func TestStructuredBatchRejectsSourceMetadataDrift(t *testing.T) {
 		t.Fatal("source drift bought work")
 	}
 }
+
+type pausedStructuredManifestStore struct {
+	*combinedMemoryStore
+	paused      chan struct{}
+	release     chan struct{}
+	once        sync.Once
+	beforeClaim bool
+}
+
+func (s *pausedStructuredManifestStore) pauseManifest(response string) {
+	if s.beforeClaim {
+		return
+	}
+	var value struct {
+		Request *Request `json:"request"`
+	}
+	if json.Unmarshal([]byte(response), &value) != nil || value.Request == nil {
+		return
+	}
+	s.once.Do(func() { close(s.paused); <-s.release })
+}
+func (s *pausedStructuredManifestStore) PutLLMCache(key, response string) error {
+	s.pauseManifest(response)
+	return s.combinedMemoryStore.PutLLMCache(key, response)
+}
+func (s *pausedStructuredManifestStore) PutLLMCacheIfAbsent(key, response string) (bool, error) {
+	s.pauseManifest(response)
+	return s.combinedMemoryStore.PutLLMCacheIfAbsent(key, response)
+}
+
+func (s *pausedStructuredManifestStore) ClaimBatchJob(keys []string, intent string) (bool, error) {
+	if s.beforeClaim {
+		s.once.Do(func() { close(s.paused); <-s.release })
+	}
+	return s.combinedMemoryStore.ClaimBatchJob(keys, intent)
+}
+
+func TestStructuredBatchDelayedManifestCannotOverwriteCompletedOtherClient(t *testing.T) {
+	testStructuredBatchDelayedClient(t, false)
+}
+
+func TestStructuredBatchDelayedClaimCannotRepurchaseCompletedOtherClient(t *testing.T) {
+	testStructuredBatchDelayedClient(t, true)
+}
+
+func testStructuredBatchDelayedClient(t *testing.T, beforeClaim bool) {
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
+			posts.Add(1)
+		}
+		api.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	base := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
+	delayed := &pausedStructuredManifestStore{combinedMemoryStore: base, paused: make(chan struct{}), release: make(chan struct{}), beforeClaim: beforeClaim}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(delayed.release) }) }
+	defer release()
+	// The runner's job-store interface intentionally exposes no cache access.
+	// Its final duplicate check must use the PrefetchClient artifact store.
+	jobsOnly := struct {
+		BatchJobStore
+		BatchJobClaimer
+		BatchJobReconciler
+	}{delayed, delayed, delayed}
+	first := newPrefetchClient(&structuredCacheClient{}, reviewTestBatch(server, jobsOnly), 100, quietLogger()).WithCache("gemini-test", delayed)
+	second := newPrefetchClient(&structuredCacheClient{}, reviewTestBatch(server, base), 100, quietLogger()).WithCache("gemini-test", base)
+	schema := MustSchemaOf[structuredBatchReply]()
+	scope := func(ctx context.Context) context.Context {
+		return WithBatchScope(WithCallMetadata(ctx, CallMetadata{Stage: "grounding", SourceID: "retained"}), "stable-round")
+	}
+	ctxA, sessionA := WithStructuredBatch(context.Background())
+	ctxA = scope(ctxA)
+	var out structuredBatchReply
+	_ = first.GenerateStructured(ctxA, "same", "s", schema, &out)
+	done := make(chan bool, 1)
+	go func() { done <- sessionA.Flush(ctxA, nil) }()
+	select {
+	case <-delayed.paused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first client did not reach delayed reservation boundary")
+	}
+	ctxB, sessionB := WithStructuredBatch(context.Background())
+	ctxB = scope(ctxB)
+	_ = second.GenerateStructured(ctxB, "same", "s", schema, &out)
+	if !sessionB.Flush(ctxB, nil) {
+		t.Fatal("second client did not finish its paid job")
+	}
+	if err := second.GenerateStructured(ctxB, "same", "s", schema, &out); err != nil || out.Answer != "same" {
+		t.Fatalf("second typed acceptance: %+v %v", out, err)
+	}
+	req := Request{Prompt: "same", System: "s", JSON: true, Structured: true, Scope: "stable-round", Schema: schema, Metadata: CallMetadata{Stage: "grounding", SourceID: "retained"}}
+	key := persistentRequestKey("gemini-test", req)
+	completed, exists, err := base.GetLLMCache(key)
+	if err != nil || !exists {
+		t.Fatal("second artifact was not durable")
+	}
+	release()
+	select {
+	case progress := <-done:
+		if !progress {
+			t.Fatalf("first client lost completed artifact progress: paid POSTs=%d", posts.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("delayed manifest did not resume")
+	}
+	final, exists, err := base.GetLLMCache(key)
+	if posts.Load() != 1 || err != nil || !exists || final != completed {
+		t.Fatalf("delayed manifest replaced completed work: posts=%d unchanged=%v err=%v", posts.Load(), final == completed, err)
+	}
+	out = structuredBatchReply{}
+	if err := first.GenerateStructured(scope(context.Background()), "same", "s", schema, &out); err != nil || out.Answer != "same" {
+		t.Fatalf("first did not reuse completed artifact: %+v %v", out, err)
+	}
+	if ref, exists, err := base.GetBatchJob(key); err != nil || exists {
+		t.Fatalf("completed work retained an unsent creation intent: %q %v", ref, err)
+	}
+}
+
+// Deliberately exposes neither optional atomic capability.
+type nonAtomicStructuredStore struct {
+	CacheStore
+	BatchJobStore
+}
+
+func TestStructuredBatchAtomicCapabilitiesOnlyGateFreshCreation(t *testing.T) {
+	for _, capability := range []string{"cache insertion", "job claim"} {
+		t.Run(capability, func(t *testing.T) {
+			req := Request{Prompt: "paid", System: "s", JSON: true, Structured: true, Scope: "round", Schema: MustSchemaOf[structuredBatchReply](), Metadata: CallMetadata{Stage: "grounding", SourceID: "retained"}}
+			batch, base, posts, _ := admissionBatchFixture(t, []Request{req}, []string{`{"answer":"paid-result"}`})
+			masked := nonAtomicStructuredStore{CacheStore: base, BatchJobStore: base}
+			var cache CacheStore = base
+			if capability == "cache insertion" {
+				cache = masked
+			} else {
+				batch.WithJobStore(masked)
+			}
+			live := &structuredCacheClient{response: `{"answer":"online"}`}
+			client := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", cache)
+			ctx, session := WithStructuredBatch(context.Background())
+			ctx = WithBatchScope(WithCallMetadata(ctx, req.Metadata), req.Scope)
+			var out structuredBatchReply
+			if err := client.GenerateStructured(ctx, "fresh", req.System, req.Schema, &out); err != nil || out.Answer != "online" || live.calls != 1 || session.Flush(ctx, nil) {
+				t.Fatalf("fresh request without atomic %s was queued: %+v %v calls=%d", capability, out, err, live.calls)
+			}
+			manifest, _ := json.Marshal(structuredBatchArtifact{Version: 1, Request: &req, Model: "gemini-test", SourceID: req.Metadata.SourceID})
+			key := persistentRequestKey("gemini-test", req)
+			if err := base.PutLLMCache(key, string(manifest)); err != nil {
+				t.Fatal(err)
+			}
+			client.RecoverStructuredRequests(ctx, []string{key})
+			out = structuredBatchReply{}
+			if err := client.GenerateStructured(ctx, req.Prompt, req.System, req.Schema, &out); err != nil || out.Answer != "paid-result" || live.calls != 1 || posts.Load() != 0 {
+				t.Fatalf("existing paid work depended on fresh atomic %s: %+v %v live=%d posts=%d", capability, out, err, live.calls, posts.Load())
+			}
+
+			// A queued manifest with no association is still retained work. Losing
+			// a fresh-creation capability must not silently route it online.
+			queued := req
+			queued.Prompt = "queued-unsent"
+			manifest, _ = json.Marshal(structuredBatchArtifact{Version: 1, Request: &queued, Model: "gemini-test", SourceID: queued.Metadata.SourceID})
+			if err := base.PutLLMCache(persistentRequestKey("gemini-test", queued), string(manifest)); err != nil {
+				t.Fatal(err)
+			}
+			var pending *PendingBatchError
+			if err := client.GenerateStructured(ctx, queued.Prompt, queued.System, queued.Schema, &out); !errors.As(err, &pending) || live.calls != 1 || session.Flush(ctx, nil) {
+				t.Fatalf("queued work fell through without atomic %s: %v live=%d", capability, err, live.calls)
+			}
+		})
+	}
+}

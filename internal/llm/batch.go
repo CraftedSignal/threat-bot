@@ -144,10 +144,14 @@ type batchOutputConfig struct {
 // run answers reqs in one batch job and returns the answer text by request
 // key. Requests that fail inside the job are left out of the result.
 func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]string, error) {
+	return b.runNewChecked(ctx, reqs, nil)
+}
+
+func (b *VertexBatch) runNewChecked(ctx context.Context, reqs []Request, beforeCreate func(context.Context) error) (map[string]string, error) {
 	ctx = withBatchCallMetadata(ctx, reqs)
 	ctx, stop := context.WithTimeout(ctx, b.maxWait)
 	defer stop()
-	job, err := b.submitNew(ctx, reqs)
+	job, err := b.submitNewChecked(ctx, reqs, beforeCreate)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +168,10 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 // submitNew reserves creation before the non-retried provider POST, then saves
 // its association. Submission is separate from collecting/accepting answers.
 func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob, error) {
+	return b.submitNewChecked(ctx, reqs, nil)
+}
+
+func (b *VertexBatch) submitNewChecked(ctx context.Context, reqs []Request, beforeCreate func(context.Context) error) (*batchJob, error) {
 	if err := checkGate(b.admission); err != nil {
 		return nil, err
 	}
@@ -208,6 +216,9 @@ func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob,
 	boundaryErr := ctx.Err()
 	if boundaryErr == nil {
 		boundaryErr = checkGate(b.admission)
+	}
+	if boundaryErr == nil && beforeCreate != nil {
+		boundaryErr = beforeCreate(ctx)
 	}
 	if err := boundaryErr; err != nil {
 		if b.store != nil {

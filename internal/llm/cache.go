@@ -20,6 +20,12 @@ type CacheStore interface {
 	PutLLMCache(key, response string) error
 }
 
+// CacheInsertStore reserves a request manifest without replacing an artifact
+// another process has already saved. False leaves the existing value unchanged.
+type CacheInsertStore interface {
+	PutLLMCacheIfAbsent(key, response string) (inserted bool, err error)
+}
+
 // ValidatedResponse can reject syntactically valid but unusable model JSON.
 // Validation runs on fresh decoded data before it reaches callers or durable cache.
 type ValidatedResponse interface{ ValidateLLMResponse() error }

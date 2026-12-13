@@ -166,7 +166,7 @@ func (c *PrefetchClient) structuredAdmission(ctx context.Context) error {
 	}
 	return checkGate(c.admission)
 }
-func (c *PrefetchClient) structuredBatchEligible(req Request) bool {
+func (c *PrefetchClient) structuredBatchCapable(req Request) bool {
 	runner, ok := c.runner.(*VertexBatch)
 	if !ok || runner.store == nil || c.store == nil || c.model == "" || c.model != runner.model || req.Scope == "" || req.Schema == nil || !structuredBatchStage(req.Metadata.Stage) {
 		return false
@@ -177,10 +177,19 @@ func (c *PrefetchClient) structuredBatchEligible(req Request) bool {
 	return structuredBatchDepth(req) <= 15
 }
 
+func (c *PrefetchClient) structuredBatchEligible(req Request) bool {
+	if !c.structuredBatchCapable(req) {
+		return false
+	}
+	_, atomicCache := c.store.(CacheInsertStore)
+	_, atomicJobs := c.runner.(*VertexBatch).store.(BatchJobClaimer)
+	return atomicCache && atomicJobs
+}
+
 func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
 	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
 	req := Request{Prompt: prompt, System: system, JSON: true, Schema: schema, Structured: true, Scope: scope, Metadata: callMetadata(ctx)}
-	if !c.structuredBatchEligible(req) {
+	if !c.structuredBatchCapable(req) {
 		return false, nil
 	}
 	jobs := c.store.(BatchJobStore)
@@ -194,7 +203,8 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 			return true, reviewRequests([]Request{req}, ref, state)
 		}
 	}
-	if artifact, hit, err := c.readStructuredArtifact(ctx, req); err != nil {
+	artifact, hit, err := c.readStructuredArtifact(ctx, req)
+	if err != nil {
 		return true, pendingRequests([]Request{req}, err)
 	} else if hit {
 		return true, c.acceptStructuredArtifact(ctx, req, artifact, out)
@@ -207,11 +217,15 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 		// Closed admission cannot enqueue fresh work. Existing associations may still
 		// be harvested and accepted without another paid provider write.
 		c.runStructuredBatch(ctx, []Request{req}, false)
-	} else if session != nil {
+	} else if session != nil && c.structuredBatchEligible(req) {
 		session.add(c, req)
 		return true, pendingRequests([]Request{req}, nil)
 	} else if exists {
 		c.runStructuredBatch(ctx, []Request{req}, false)
+	} else if artifact.Request != nil {
+		// A retained unsent manifest cannot silently change transport when a
+		// fresh-creation capability is temporarily unavailable.
+		return true, pendingRequests([]Request{req}, nil)
 	} else {
 		return false, nil
 	}
@@ -255,7 +269,7 @@ func (a structuredBatchArtifact) valid() bool {
 }
 
 func (c *PrefetchClient) validStructuredManifest(a structuredBatchArtifact, key string) bool {
-	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.Model == c.model && a.SourceID == a.Request.Metadata.SourceID && a.Request.Structured && c.structuredBatchEligible(*a.Request) && persistentRequestKey(c.model, *a.Request) == key
+	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.Model == c.model && a.SourceID == a.Request.Metadata.SourceID && a.Request.Structured && c.structuredBatchCapable(*a.Request) && persistentRequestKey(c.model, *a.Request) == key
 }
 
 func (c *PrefetchClient) boundStructuredArtifact(a structuredBatchArtifact, key, sourceID string) bool {
@@ -296,7 +310,7 @@ func (c *PrefetchClient) readStructuredArtifact(ctx context.Context, req Request
 		return artifact, false, fmt.Errorf("invalid saved structured batch artifact")
 	}
 	key := persistentRequestKey(c.model, req)
-	if c.validStructuredManifest(artifact, key) {
+	if c.validStructuredManifest(artifact, key) && (req.Metadata.SourceID == "" || artifact.SourceID == req.Metadata.SourceID) {
 		return artifact, false, nil
 	}
 	if !c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID) {
@@ -326,7 +340,7 @@ func (c *PrefetchClient) acceptStructuredArtifact(ctx context.Context, req Reque
 }
 
 func (c *PrefetchClient) cachedStructuredRequest(ctx context.Context, req Request, out any) (bool, error) {
-	if !c.structuredBatchEligible(req) {
+	if !c.structuredBatchCapable(req) {
 		return false, nil
 	}
 	ref, exists, err := c.store.(BatchJobStore).GetBatchJob(persistentRequestKey(c.model, req))
@@ -398,11 +412,26 @@ func (c *PrefetchClient) runStructuredBatch(ctx context.Context, reqs []Request,
 		if group.reference != "" {
 			answers, err = runner.resume(callCtx, group.reference, group.requests)
 		} else if allowCreate && c.structuredAdmission(ctx) == nil {
-			answers, err = runner.runNew(callCtx, group.requests)
+			answers, err = runner.runNewChecked(callCtx, group.requests, func(checkCtx context.Context) error {
+				// A different client may finish and release the old association
+				// after we read it but before our atomic claim. The claim now
+				// excludes other creates; recheck the actual artifact store while
+				// owning it, before sending any paid provider request.
+				for _, req := range group.requests {
+					if _, hit, readErr := c.readStructuredArtifact(checkCtx, req); readErr != nil || hit {
+						return pendingRequests(group.requests, readErr)
+					}
+				}
+				return nil
+			})
 		} else {
 			continue
 		}
 		ready = c.persistStructuredAnswers(ctx, group.requests, answers, err) || ready
+		for _, req := range group.requests {
+			_, hit, _ := c.readStructuredArtifact(ctx, req)
+			ready = ready || hit
+		}
 	}
 	return ready
 }
@@ -461,17 +490,35 @@ func (c *PrefetchClient) retainStructuredManifest(ctx context.Context, req Reque
 		if json.Unmarshal([]byte(raw), &artifact) != nil {
 			return false, false
 		}
-		return c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID), c.validStructuredManifest(artifact, key)
+		return c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID), c.validStructuredManifest(artifact, key) && (req.Metadata.SourceID == "" || artifact.SourceID == req.Metadata.SourceID)
 	}
 	encoded, err := json.Marshal(structuredBatchArtifact{Version: 1, Request: &req, Model: c.model, SourceID: req.Metadata.SourceID})
 	if err != nil {
 		return false, false
 	}
-	if err := c.store.PutLLMCache(key, string(encoded)); err != nil {
+	store, atomic := c.store.(CacheInsertStore)
+	if !atomic {
+		return false, false
+	}
+	inserted, err := store.PutLLMCacheIfAbsent(key, string(encoded))
+	if err != nil {
 		cacheLog(ctx, c.logger, c.model, key, "write_error")
 		return false, false
 	}
-	return false, true
+	if inserted {
+		return false, true
+	}
+	// An independent client won the reservation and may already have completed
+	// and consumed its job. Never replace that winner with an older manifest.
+	raw, exists, err = c.store.GetLLMCache(key)
+	if err != nil || !exists {
+		return false, false
+	}
+	var artifact structuredBatchArtifact
+	if json.Unmarshal([]byte(raw), &artifact) != nil {
+		return false, false
+	}
+	return c.boundStructuredArtifact(artifact, key, req.Metadata.SourceID), c.validStructuredManifest(artifact, key) && (req.Metadata.SourceID == "" || artifact.SourceID == req.Metadata.SourceID)
 }
 
 // RecoverStructuredRequests reads exact manifests for already-associated paid

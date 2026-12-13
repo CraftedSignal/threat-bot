@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -196,4 +197,57 @@ func TestReadinessMissPreservesPaidAndAmbiguousClaims(t *testing.T) {
 type combinedMemoryStore struct {
 	memoryCacheStore
 	memoryJobs
+	mu sync.Mutex
+}
+
+func (s *combinedMemoryStore) GetLLMCache(key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryCacheStore.GetLLMCache(key)
+}
+func (s *combinedMemoryStore) PutLLMCache(key, response string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryCacheStore.PutLLMCache(key, response)
+}
+func (s *combinedMemoryStore) PutLLMCacheIfAbsent(key, response string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.putErr != nil {
+		return false, s.putErr
+	}
+	if _, exists := s.values[key]; exists {
+		return false, nil
+	}
+	return true, s.memoryCacheStore.PutLLMCache(key, response)
+}
+func (s *combinedMemoryStore) GetBatchJob(key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryJobs.GetBatchJob(key)
+}
+func (s *combinedMemoryStore) PutBatchJob(keys []string, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryJobs.PutBatchJob(keys, name)
+}
+func (s *combinedMemoryStore) DeleteBatchJob(keys []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryJobs.DeleteBatchJob(keys)
+}
+func (s *combinedMemoryStore) CompareAndSwapBatchJob(keys []string, expected, replacement string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.memoryJobs.CompareAndSwapBatchJob(keys, expected, replacement)
+}
+func (s *combinedMemoryStore) ClaimBatchJob(keys []string, intent string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range keys {
+		if _, exists := s.jobs[key]; exists {
+			return false, nil
+		}
+	}
+	return true, s.memoryJobs.PutBatchJob(keys, intent)
 }

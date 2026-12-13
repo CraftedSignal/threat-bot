@@ -188,7 +188,7 @@ func (c *PrefetchClient) prefetch(ctx context.Context, reqs []Request, recoverOn
 			ordinary = append(ordinary, req)
 			continue
 		}
-		if !c.structuredBatchEligible(req) {
+		if !c.structuredBatchCapable(req) || (!recoverOnly && !c.structuredBatchEligible(req)) {
 			continue
 		}
 		if recoverOnly {
@@ -379,7 +379,7 @@ func (c *PrefetchClient) CachedJSON(ctx context.Context, prompt, system string, 
 func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
 	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
 	req := Request{Prompt: prompt, System: system, JSON: true, Structured: true, Scope: scope, Schema: schema, Metadata: callMetadata(ctx)}
-	if c.structuredBatchEligible(req) {
+	if c.structuredBatchCapable(req) {
 		return c.cachedStructuredRequest(ctx, req, out)
 	}
 	reader, ok := c.live.(StructuredCacheReader)

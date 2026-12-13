@@ -743,6 +743,10 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 		previousSystems = append(previousSystems, system)
 		system += guidance
 	}
+	if guidance := assemblyFirstPassGuidance(item, extraction, primaryEvidence); guidance != "" {
+		previousSystems = append(previousSystems, system)
+		system += guidance
+	}
 	if len(previousSystems) > 0 {
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
 			// Prefer the current request, then exact previous requests newest first.

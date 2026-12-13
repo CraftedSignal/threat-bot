@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -85,4 +86,64 @@ func hasMultipleCVEs(evidence string) bool {
 		}
 	}
 	return false
+}
+
+const assemblyRuleSourceGuidance = `
+
+SIGMA RULE SOURCE: Describe what the rule detects. Its detection logic and ATT&CK tags do not establish an observed attack by themselves. Do not invent a campaign, persistence mechanism or attack chain beyond what the rule's source describes. Preserve source-supported detection behavior and mappings; do not expand them into incidents or stages absent from the source.`
+
+const assemblyExtractedMappingGuidance = `
+
+EXTRACTED ATT&CK CANDIDATES: Extracted tactics, techniques and summaries are intermediate model suggestions, not independent evidence; verify each mapping against the original source or verified primary evidence before including it or using it to infer an attack stage. Do not turn a tactic label into a factual claim about exploitation, persistence or increased privilege. Keep mappings supported by the described behavior even when the source does not name ATT&CK.`
+
+const assemblyReleaseRemediationGuidance = `
+
+RELEASE-SPECIFIC REMEDIATION: Preserve every supplied affected branch and its own fixed release, including complete SP/CU/SU qualifiers and branch-specific prerequisites. Do not collapse separate supported release lines into one fix or transfer a fix to another product/CVE. Where a branch has no source-supported fixed release, state that gap; do not invent a fixed version and keep any supplied workaround with its stated limits.`
+
+// These append-only instructions apply to fresh generations. Base prompts stay
+// unchanged so paid checkpoints and exact previous assembly requests remain usable.
+func assemblyFirstPassGuidance(item scraper.RawItem, extraction *ExtractionResult, primaryEvidence string) string {
+	var guidance strings.Builder
+	if item.SigmaRule != nil || item.Source == "sigma-hq" {
+		guidance.WriteString(assemblyRuleSourceGuidance)
+	}
+	if extraction != nil && (len(extraction.Tactics) > 0 || len(extraction.Techniques) > 0) {
+		guidance.WriteString(assemblyExtractedMappingGuidance)
+	}
+	if hasReleaseSpecificRemediation(item.Title + "\n" + item.Content + "\n" + primaryEvidence) {
+		guidance.WriteString(assemblyReleaseRemediationGuidance)
+	}
+	return guidance.String()
+}
+
+var (
+	assemblyRemedyPattern           = regexp.MustCompile(`(?i)\b(?:fix(?:es|ed)?|patch(?:es|ed)?|remediat(?:ion|e|ed)|security updates?|upgrad(?:e|ed))\b`)
+	assemblyQualifiedReleasePattern = regexp.MustCompile(`(?i)\b(?:(?:SP|CU|SU|HF)\s*\d+|(?:service pack|cumulative update|update rollup|hotfix)\s*\d+)\b`)
+	assemblyUnknownFixPattern       = regexp.MustCompile(`(?i)\b(?:(?:fixed|patched) (?:version|release)\s*(?:(?:is|are)\s+)?(?:not (?:yet )?(?:available|published|specified|known)|unknown|unavailable|pending|unspecified)|no (?:fix|patch) (?:is )?(?:yet )?available)\b`)
+	assemblyReleaseVersionPattern   = regexp.MustCompile(`(?i)\bv?\d+\.\d+(?:\.\d+)*\b`)
+	assemblyReleaseBranchPattern    = regexp.MustCompile(`(?i)\b(?:branches|branch|release lines?|release streams?)\b`)
+)
+
+// This only selects extra writing guidance; it does not infer a fix, parse an
+// affected range, or remove facts. A normal affected/fixed pair in one branch
+// keeps its exact existing prompt, as does unrelated prose containing numbers.
+func hasReleaseSpecificRemediation(evidence string) bool {
+	if !assemblyRemedyPattern.MatchString(evidence) {
+		return false
+	}
+	if assemblyQualifiedReleasePattern.MatchString(evidence) || assemblyUnknownFixPattern.MatchString(evidence) {
+		return true
+	}
+	versions, branches := map[string]bool{}, map[string]bool{}
+	for _, version := range assemblyReleaseVersionPattern.FindAllString(evidence, -1) {
+		version = strings.TrimLeft(version, "vV")
+		versions[version] = true
+		parts := strings.Split(version, ".")
+		branch := parts[0]
+		if len(parts) > 2 {
+			branch += "." + parts[1]
+		}
+		branches[branch] = true
+	}
+	return len(branches) > 1 || len(versions) > 1 && assemblyReleaseBranchPattern.MatchString(evidence)
 }

@@ -52,6 +52,9 @@ func (d *DB) CompleteDraftProcessing(result DraftProcessingResult) error {
 		if err := insertPublicationIntent(tx, result.Draft.ID, result.Draft.BriefYAML, result.ClaimKey, true); err != nil {
 			return err
 		}
+		if err := d.captureEditorialNotice(tx, result.Draft.ID, result.Draft.BriefYAML); err != nil {
+			return err
+		}
 	}
 	if err := completeSeenRevision(tx, result.SourceID, result.Draft.Source, result.SourceTitle, result.Revision, result.EvidenceKey); err != nil {
 		return err

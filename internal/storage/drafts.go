@@ -399,8 +399,8 @@ func (d *DB) RecordDraftUpdateWithSource(id, briefYAML string, event UpdateEvent
 }
 
 // RecordDraftUpdateWithPublication commits update and publication recovery together.
-func (d *DB) RecordDraftUpdateWithPublication(id, briefYAML string, event UpdateEvent, sourceID string, publish bool) error {
-	return d.recordDraftUpdate(id, nil, briefYAML, event, sourceID, publish)
+func (d *DB) RecordDraftUpdateWithPublication(id, briefYAML string, event UpdateEvent, sourceID string, publish bool, notices ...*NoticeUpdate) error {
+	return d.recordDraftUpdate(id, nil, briefYAML, event, sourceID, publish, notices...)
 }
 
 // ErrDraftChanged reports a conditional update whose draft no longer holds the
@@ -411,11 +411,11 @@ var ErrDraftChanged = errors.New("draft changed since it was read")
 // writer outside the processing loop: it applies only while the draft still
 // holds expectedYAML and returns ErrDraftChanged otherwise, so an operator
 // edit or concurrent merge is never overwritten.
-func (d *DB) RecordDraftUpdateIfUnchanged(id, expectedYAML, briefYAML string, event UpdateEvent, sourceID string, publish bool) error {
-	return d.recordDraftUpdate(id, &expectedYAML, briefYAML, event, sourceID, publish)
+func (d *DB) RecordDraftUpdateIfUnchanged(id, expectedYAML, briefYAML string, event UpdateEvent, sourceID string, publish bool, notices ...*NoticeUpdate) error {
+	return d.recordDraftUpdate(id, &expectedYAML, briefYAML, event, sourceID, publish, notices...)
 }
 
-func (d *DB) recordDraftUpdate(id string, expectedYAML *string, briefYAML string, event UpdateEvent, sourceID string, publish bool) error {
+func (d *DB) recordDraftUpdate(id string, expectedYAML *string, briefYAML string, event UpdateEvent, sourceID string, publish bool, notices ...*NoticeUpdate) error {
 	tx, err := d.db.Begin()
 	if err != nil {
 		return err
@@ -468,6 +468,15 @@ func (d *DB) recordDraftUpdate(id string, expectedYAML *string, briefYAML string
 	}
 	if publish {
 		if err := insertPublicationIntent(tx, id, briefYAML, "", false); err != nil {
+			return err
+		}
+		if err := d.captureEditorialNotice(tx, id, briefYAML); err != nil {
+			return err
+		}
+	}
+	if len(notices) > 0 && notices[0] != nil {
+		n := notices[0]
+		if err := d.insertNoticeIntent(tx, id, briefYAML, "l3", n.Summary, n.Source); err != nil {
 			return err
 		}
 	}

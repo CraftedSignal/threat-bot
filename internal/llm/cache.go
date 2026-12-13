@@ -20,6 +20,12 @@ type CacheStore interface {
 	PutLLMCache(key, response string) error
 }
 
+// CacheInsertStore reserves a request manifest without replacing an artifact
+// another process has already saved. False leaves the existing value unchanged.
+type CacheInsertStore interface {
+	PutLLMCacheIfAbsent(key, response string) (inserted bool, err error)
+}
+
 // ValidatedResponse can reject syntactically valid but unusable model JSON.
 // Validation runs on fresh decoded data before it reaches callers or durable cache.
 type ValidatedResponse interface{ ValidateLLMResponse() error }
@@ -202,6 +208,11 @@ func jsonResponseSchema(out any) *Schema {
 	return s
 }
 func persistentRequestKey(model string, req Request) string {
+	if req.Structured {
+		wire, _ := json.Marshal(req.vertexRequest())
+		digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00structured-batch-v1\x00" + model + "\x00" + req.Scope + "\x00" + string(wire)))
+		return hex.EncodeToString(digest[:])
+	}
 	digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00" + model + "\x00" + schemaKey(req.Schema) + "\x00" + req.System + "\x00" + req.Prompt))
 	return hex.EncodeToString(digest[:])
 }

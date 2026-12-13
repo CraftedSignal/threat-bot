@@ -61,6 +61,9 @@ func immutableSTIXPath(month string, data []byte) string {
 // publication grows the tree the site build checks out. Files that do not
 // follow the release naming contract are left for the site build to reject.
 func (p *Publisher) removeUnreferencedSTIXReleases(referenced map[string]bool) error {
+	if p.backend == "gcs" {
+		return nil
+	}
 	if p.publication == nil {
 		return fmt.Errorf("no active Git publication")
 	}
@@ -96,7 +99,7 @@ func (p *Publisher) publishSTIXBundle() error {
 		return fmt.Errorf("fetching manifest for STIX export: %w", err)
 	}
 
-	now := time.Now().UTC()
+	now := p.publicationTime()
 	generated := now.Format("2006-01-02T15:04:05.000Z")
 	monthEntries := make([]stixIndexEntry, 0, 4)
 	recent30, err := p.forEachSTIXMonth(manifest, now, func(month string, briefs []BundleBrief) error {
@@ -198,7 +201,7 @@ func (p *Publisher) publishImmutableSTIXArtifact(month string, briefs []BundleBr
 	}
 	if existing == nil {
 		message := fmt.Sprintf("chore: add immutable STIX artifact %s (%d briefs)", entry.Path, len(briefs))
-		if err := p.putMarkdownFile(repoPath, bundleJSON, "", message); err != nil {
+		if err := p.putSTIXPayload(repoPath, bundleJSON, "", message); err != nil {
 			concurrent, _, concurrentErr := p.fetchJSONFile(repoPath)
 			if concurrentErr != nil {
 				return stixIndexEntry{}, fmt.Errorf("checking immutable %s after upload race: %w", repoPath, concurrentErr)
@@ -223,12 +226,16 @@ func (p *Publisher) publishImmutableSTIXArtifact(month string, briefs []BundleBr
 
 func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEntry) error {
 	repoPath := "site/static" + entry.Path
-	data, blobSHA, err := p.fetchJSONFile(repoPath)
+	gitData, blobSHA, err := p.fetchGitJSONFile(repoPath)
 	if err != nil {
 		return fmt.Errorf("loading immutable STIX artifact %s for compatibility alias: %w", repoPath, err)
 	}
-	if data == nil {
+	if gitData == nil {
 		return fmt.Errorf("immutable STIX artifact %s is missing before compatibility alias publication", repoPath)
+	}
+	data, err := p.resolveObjectReference(gitData)
+	if err != nil {
+		return fmt.Errorf("resolving immutable STIX artifact %s: %w", repoPath, err)
 	}
 	sum := sha256.Sum256(data)
 	checksum := "sha256:" + hex.EncodeToString(sum[:])
@@ -243,11 +250,15 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 	if entry.Month != "" {
 		aliasRepoPath = "site/static/stix/" + entry.Month + ".json"
 	}
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(aliasRepoPath, data)
+		return err
+	}
 	if p.publication != nil {
 		// Both paths can name the exact same immutable Git blob. Preserve the
 		// alias metadata read/conflict tracking, then reference that validated
 		// identity instead of uploading and downloading the same bytes again.
-		if blobSHA != gitBlobSHA(data) {
+		if blobSHA != gitBlobSHA(gitData) {
 			return fmt.Errorf("immutable STIX artifact %s has an unexpected Git blob SHA", repoPath)
 		}
 		currentSHA, err := p.getFileSHA(aliasRepoPath)
@@ -255,7 +266,7 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 			return fmt.Errorf("checking STIX compatibility alias %s: %w", aliasRepoPath, err)
 		}
 		if currentSHA != blobSHA {
-			p.publication.staged[aliasRepoPath] = stagedGitFile{sha: blobSHA, size: int64(len(data))}
+			p.publication.staged[aliasRepoPath] = stagedGitFile{sha: blobSHA, size: int64(len(gitData))}
 		}
 		return nil
 	}
@@ -272,6 +283,20 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 // and retry with the branch's actual current SHA. Stale-SHA conflicts are also
 // retried after a fresh lookup; other client errors remain terminal.
 func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, data)
+		return err
+	}
+	if p.settings.ObjectBucket != "" {
+		ref, err := p.storeObject(data)
+		if err != nil {
+			return err
+		}
+		data, err = json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+	}
 	expectedSHA := gitBlobSHA(data)
 	var lastErr error
 	for attempt := 1; attempt <= putFileMaxAttempts; attempt++ {
@@ -288,7 +313,7 @@ func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, mess
 				return err
 			}
 		} else {
-			confirmed, confirmedSHA, confirmErr := p.fetchJSONFile(path)
+			confirmed, confirmedSHA, confirmErr := p.fetchGitJSONFile(path)
 			switch {
 			case confirmErr != nil:
 				lastErr = fmt.Errorf("confirming committed blob: %w", confirmErr)
@@ -307,27 +332,46 @@ func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, mess
 	return fmt.Errorf("committing alias after %d attempts: %w", putFileMaxAttempts, lastErr)
 }
 
+// STIX is public data; storing its immutable bytes alongside encrypted feed
+// payloads keeps every large publication projection out of Git history.
+func (p *Publisher) putSTIXPayload(path string, data []byte, sha, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, data)
+		return err
+	}
+	if p.settings.ObjectBucket == "" {
+		return p.putMarkdownFile(path, data, sha, message)
+	}
+	ref, err := p.storeObject(data)
+	if err != nil {
+		return err
+	}
+	return p.putJSONFile(path, ref, sha, message)
+}
+
 func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, visit func(string, []BundleBrief) error) ([]BundleBrief, error) {
 	cutoff90 := now.Add(-90 * 24 * time.Hour)
 	cutoff30 := now.Add(-30 * 24 * time.Hour)
 	firstMonth := SegmentKey(cutoff90)
 	segmentMonths := make([]string, 0, len(manifest.Segments))
 	seenSegments := make(map[string]struct{}, len(manifest.Segments))
-	entriesByMonth := make(map[string]SegmentEntry, len(manifest.Segments))
+	entriesByMonth := make(map[string][]SegmentEntry, len(manifest.Segments))
 	for _, segment := range manifest.Segments {
 		if !monthlySegmentPath.MatchString(segment.Path) {
 			continue
 		}
-		month := strings.TrimSuffix(strings.TrimPrefix(segment.Path, "briefs/"), ".json")
+		month := logicalSegmentMonth(strings.TrimSuffix(strings.TrimPrefix(segment.Path, "briefs/"), ".json"))
 		if month < firstMonth {
 			continue
 		}
-		if _, duplicate := seenSegments[month]; duplicate {
+		if _, duplicate := seenSegments[segment.Path]; duplicate {
 			return nil, fmt.Errorf("duplicate eligible STIX segment %q", segment.Path)
 		}
-		seenSegments[month] = struct{}{}
-		entriesByMonth[month] = segment
-		segmentMonths = append(segmentMonths, month)
+		seenSegments[segment.Path] = struct{}{}
+		if len(entriesByMonth[month]) == 0 {
+			segmentMonths = append(segmentMonths, month)
+		}
+		entriesByMonth[month] = append(entriesByMonth[month], segment)
 	}
 	files, err := p.listDir("output/briefs")
 	if err != nil {
@@ -338,9 +382,9 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 		if !monthlySegmentPath.MatchString(path) {
 			continue
 		}
-		month := strings.TrimSuffix(name, ".json")
+		month := logicalSegmentMonth(strings.TrimSuffix(name, ".json"))
 		if month >= firstMonth {
-			if _, listed := seenSegments[month]; !listed {
+			if _, listed := seenSegments[path]; !listed {
 				return nil, fmt.Errorf("eligible STIX source segment %q is not listed in the manifest", path)
 			}
 		}
@@ -351,9 +395,13 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 	seenBriefs := make(map[string]string)
 	for _, month := range segmentMonths {
 		path := "output/" + segmentPath(month)
-		content, _, err := p.fetchManifestSegment(entriesByMonth[month])
-		if err != nil {
-			return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", path, err)
+		content := &SegmentContent{}
+		for _, entry := range entriesByMonth[month] {
+			part, _, err := p.fetchManifestSegment(entry)
+			if err != nil {
+				return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", entry.Path, err)
+			}
+			content.Briefs = append(content.Briefs, part.Briefs...)
 		}
 		briefs := content.Briefs[:0]
 		for _, raw := range content.Briefs {

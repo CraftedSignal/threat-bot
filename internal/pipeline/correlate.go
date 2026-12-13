@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 
 	"gopkg.in/yaml.v3"
@@ -50,7 +52,10 @@ func (cn *clusterNamer) Name(ctx context.Context, techniqueIDs []string) string 
 		return tag
 	}
 
-	tag = cn.llmName(ctx, techniqueIDs)
+	tag, err = cn.llmName(ctx, techniqueIDs)
+	if errors.Is(err, paidadmission.ErrDeferred) {
+		return ""
+	}
 	if tag == "" {
 		tag = fallbackTTPTag(techniqueIDs)
 	}
@@ -60,9 +65,9 @@ func (cn *clusterNamer) Name(ctx context.Context, techniqueIDs []string) string 
 }
 
 // llmName asks the LLM for a 2-3 word cluster name.
-func (cn *clusterNamer) llmName(ctx context.Context, techniqueIDs []string) string {
+func (cn *clusterNamer) llmName(ctx context.Context, techniqueIDs []string) (string, error) {
 	if cn.llm == nil {
-		return ""
+		return "", nil
 	}
 
 	prompt := fmt.Sprintf(
@@ -74,15 +79,15 @@ func (cn *clusterNamer) llmName(ctx context.Context, techniqueIDs []string) stri
 
 	resp, err := cn.llm.Generate(ctx, prompt, "You are a concise threat intelligence tagger.")
 	if err != nil {
-		return ""
+		return "", err
 	}
 
 	tag := normalizeTag(strings.TrimSpace(resp))
 	// Sanity check: must be short and look like a tag.
 	if len(tag) > 40 || len(tag) < 3 || strings.Count(tag, " ") > 0 {
-		return ""
+		return "", nil
 	}
-	return tag
+	return tag, nil
 }
 
 // correlateBriefs finds shared attributes across briefs and returns new tags
@@ -389,6 +394,7 @@ func fallbackTTPTag(techniqueIDs []string) string {
 
 // Correlator integrates brief correlation into the pipeline.
 type Correlator struct {
+	admission           *paidadmission.Gate
 	db                  *storage.DB
 	namer               *clusterNamer
 	logger              *slog.Logger
@@ -501,6 +507,9 @@ func decodeCorrelationSummary(id, stored string) (correlationBrief, bool) {
 // are stored for the next run. Drafts that gain tags are loaded again in full.
 // Returns updated brief YAMLs (for re-publishing) and the count of drafts updated.
 func (c *Correlator) Run(ctx context.Context) ([]string, error) {
+	if c.admission != nil && c.admission.Closed() {
+		return nil, paidadmission.ErrDeferred
+	}
 	var briefs []correlationBrief
 	var unparsed []int
 	for s, err := range c.db.ApprovedDraftCorrelationsSince(time.Now().AddDate(0, 0, -90)) {
@@ -536,6 +545,9 @@ func (c *Correlator) Run(ctx context.Context) ([]string, error) {
 
 	// Correlate.
 	newTags := correlateBriefs(ctx, briefs, c.namer)
+	if c.admission != nil && c.admission.Closed() {
+		return nil, paidadmission.ErrDeferred
+	}
 
 	// Apply new tags to drafts and collect updated YAML for re-publishing.
 	var updatedYAMLs []string

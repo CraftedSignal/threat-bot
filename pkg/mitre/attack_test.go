@@ -78,3 +78,16 @@ func TestTechniqueCount(t *testing.T) {
 	}
 	t.Logf("Techniques map contains %d entries", len(Techniques))
 }
+
+func TestSoftwareExtensionIdentities(t *testing.T) {
+	for id, want := range map[string]string{
+		"T1176": "Software Extensions", "T1176.001": "Browser Extensions", "T1176.002": "IDE Extensions",
+	} {
+		if !ValidTechnique(id) || TechniqueName(id) != want {
+			t.Errorf("official identity %s = %q, valid=%v; want %q", id, TechniqueName(id), ValidTechnique(id), want)
+		}
+	}
+	if ValidTechnique("T1176.999") || !ValidTechnique("T1059.003") {
+		t.Fatal("identity correction changed unknown or historical identifier handling")
+	}
+}

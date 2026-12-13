@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sync"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 // Request is one model call as a caller makes it: what Generate is given, or
@@ -23,9 +25,17 @@ type Request struct {
 	// GenerateJSON keeps its existing wire format; schema-constrained generation uses GenerateStructured.
 	Schema   *Schema
 	Metadata CallMetadata
+	// Structured preserves the constrained wire request. Schema alone continues
+	// to describe only the expected cache type of legacy JSON requests.
+	Structured bool
+	// Scope is a durable pipeline stage/attempt identity, separate from prompt text.
+	Scope string
 }
 
 func (r Request) vertexRequest() vertexRequest {
+	if r.Structured {
+		return newStructuredVertexRequest(r.Prompt, r.System, r.Schema)
+	}
 	mime := ""
 	if r.JSON {
 		mime = jsonMIMEType
@@ -109,9 +119,11 @@ type PrefetchClient struct {
 	logger     *slog.Logger
 	model      string
 	store      CacheStore
+	admission  *paidadmission.Gate
 	pending    map[string]error
 
 	mu           sync.Mutex
+	reviewHolds  map[string]struct{} // review references already reported as an error
 	answers      map[string]prefetchedAnswer
 	batchResults map[uint64]struct{}
 	served       map[uint64]struct{}
@@ -149,6 +161,7 @@ func newPrefetchClient(live Client, runner batchRunner, maxPrompts int, logger *
 		maxPrompts:   maxPrompts,
 		logger:       loggerOrDefault(logger),
 		pending:      make(map[string]error),
+		reviewHolds:  make(map[string]struct{}),
 		answers:      make(map[string]prefetchedAnswer),
 		batchResults: make(map[uint64]struct{}),
 		served:       make(map[uint64]struct{}),
@@ -162,6 +175,34 @@ func (c *PrefetchClient) WithCache(model string, store CacheStore) *PrefetchClie
 }
 
 func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
+	c.prefetch(ctx, reqs, false)
+}
+
+func (c *PrefetchClient) prefetch(ctx context.Context, reqs []Request, recoverOnly bool) {
+	recoverOnly = recoverOnly || checkGate(c.admission) != nil
+	// Structured artifacts have an envelope and scoped identity; they must never
+	// pass through the legacy JSON cache/answer decoding path.
+	var ordinary, structured []Request
+	for _, req := range reqs {
+		if !req.Structured {
+			ordinary = append(ordinary, req)
+			continue
+		}
+		if !c.structuredBatchCapable(req) || (!recoverOnly && !c.structuredBatchEligible(req)) {
+			continue
+		}
+		if recoverOnly {
+			_, exists, err := c.store.(BatchJobStore).GetBatchJob(persistentRequestKey(c.model, req))
+			if err != nil || !exists {
+				continue
+			}
+		}
+		structured = append(structured, req)
+	}
+	for start := 0; start < len(structured) && ctx.Err() == nil; start += MaxBatchRequests {
+		c.runStructuredBatch(ctx, structured[start:min(start+MaxBatchRequests, len(structured))], !recoverOnly)
+	}
+	reqs = ordinary
 	if len(reqs) == 0 {
 		return
 	}
@@ -195,15 +236,17 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	if len(missing) == 0 {
 		return
 	}
-	if c.maxPrompts > 0 && len(missing) > c.maxPrompts {
+	if !recoverOnly && c.maxPrompts > 0 && len(missing) > c.maxPrompts {
 		c.logger.Warn("batch prefetch over max_prompts; the rest run live", "requests", len(missing), "max_prompts", c.maxPrompts)
 		missing = missing[:c.maxPrompts]
 	}
 	start := time.Now()
 	var answers map[string]string
 	var err error
-	if len(missing) < c.minPrompts {
-		c.logger.Info("batch prefetch skipped; too few prompts to batch, running live", "requests", len(missing), "min_prompts", c.minPrompts)
+	if recoverOnly || len(missing) < c.minPrompts {
+		if !recoverOnly {
+			c.logger.Info("batch prefetch skipped; too few prompts to batch, running live", "requests", len(missing), "min_prompts", c.minPrompts)
+		}
 		if recoverer, ok := c.runner.(interface {
 			recover(context.Context, []Request) (map[string]string, error)
 		}); ok {
@@ -231,11 +274,18 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 	c.mu.Unlock()
 	if err != nil {
 		if pending != nil {
-			var review *BatchReviewError
-			if errors.As(err, &review) {
-				c.logger.Error("batch requests require review; inference blocked", "reference", review.Reference, "reason", review.Reason, "requests", len(pending.Keys), "answered", len(answers))
-			} else {
-				c.logger.Info("batch requests remain pending; live duplication deferred", "requests", len(pending.Keys), "answered", len(answers))
+			reviews := batchReviews(err)
+			held := 0
+			for _, review := range reviews {
+				requests := 0
+				if review.Pending != nil {
+					requests = len(review.Pending.Keys)
+				}
+				held += requests
+				c.reportReviewHold(review, requests, len(answers))
+			}
+			if waiting := len(pending.Keys) - held; waiting > 0 || len(reviews) == 0 {
+				c.logger.Info("batch requests remain pending; live duplication deferred", "requests", max(waiting, 0), "answered", len(answers))
 			}
 			return
 		}
@@ -247,6 +297,26 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 		return
 	}
 	c.logger.Info("batch prefetch finished", "requests", len(missing), "answered", len(answers), "duration", time.Since(start).Round(time.Second))
+}
+
+// reportReviewHold logs the requests blocked by one review hold. The hold is
+// durable and the service revisits its item every few minutes, so the error is
+// logged once per hold and process: repeated on every visit it kept an alert
+// open that no operator action could close. Work an operator abandoned is
+// their recorded decision, not an error.
+func (c *PrefetchClient) reportReviewHold(review *BatchReviewError, requests, answered int) {
+	level, msg := slog.LevelError, "batch requests require review; inference blocked"
+	c.mu.Lock()
+	_, reported := c.reviewHolds[review.Reference]
+	c.reviewHolds[review.Reference] = struct{}{}
+	c.mu.Unlock()
+	switch {
+	case BatchJobReferenceState(review.Reference) == "abandoned":
+		level, msg = slog.LevelInfo, "batch requests were abandoned by an operator; inference blocked"
+	case reported:
+		level, msg = slog.LevelInfo, "batch requests remain held for review; inference blocked"
+	}
+	c.logger.Log(context.Background(), level, msg, "reference", review.Reference, "reason", review.Reason, "requests", requests, "answered", answered)
 }
 
 // answer returns a prefetched or persistently cached text for req.
@@ -270,6 +340,10 @@ func (c *PrefetchClient) markServed(answer prefetchedAnswer) {
 }
 
 func (c *PrefetchClient) Cached(req Request, out any) bool {
+	if req.Structured {
+		hit, err := c.cachedStructuredRequest(context.Background(), req, out)
+		return hit && err == nil
+	}
 	answer, ok := c.answer(req)
 	if !ok && req.JSON {
 		text, ok := readPersistent(WithCallMetadata(context.Background(), req.Metadata), c.store, c.logger, c.model, persistentRequestKey(c.model, req))
@@ -282,6 +356,12 @@ func (c *PrefetchClient) Cached(req Request, out any) bool {
 		return false
 	}
 	if !ok || decodeInto(answer.text, out) != nil {
+		if ok && answer.batchID != 0 {
+			// An explicitly approved replacement has a one-attempt budget.
+			// Preserve its visible review even when readiness rejects it before
+			// GenerateJSON is reached. Ordinary batch fallback is unchanged.
+			_ = c.pendingError(req, true)
+		}
 		return false
 	}
 	c.markServed(answer)
@@ -321,7 +401,7 @@ func (c *PrefetchClient) LookupCachedJSON(ctx context.Context, prompt, system st
 		target.Elem().Set(fresh.Elem())
 		return true, nil
 	}
-	err := c.pendingError(req)
+	err := c.pendingError(req, false)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -335,8 +415,13 @@ func (c *PrefetchClient) LookupCachedJSON(ctx context.Context, prompt, system st
 	return reader.LookupCachedJSON(ctx, prompt, system, out)
 }
 
-// CachedStructured passes a cache-only assembly lookup through the wrapper.
+// CachedStructured reads a scoped batch artifact or delegates an assembly lookup.
 func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
+	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
+	req := Request{Prompt: prompt, System: system, JSON: true, Structured: true, Scope: scope, Schema: schema, Metadata: callMetadata(ctx)}
+	if c.structuredBatchCapable(req) {
+		return c.cachedStructuredRequest(ctx, req, out)
+	}
 	reader, ok := c.live.(StructuredCacheReader)
 	if !ok {
 		if c.store == nil {
@@ -351,14 +436,17 @@ func (c *PrefetchClient) Generate(ctx context.Context, prompt, system string) (s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := c.pendingError(Request{Prompt: prompt, System: system}); err != nil {
+	if err := c.pendingError(Request{Prompt: prompt, System: system}, false); err != nil {
 		return "", err
 	}
 	if answer, ok := c.answer(Request{Prompt: prompt, System: system}); ok {
 		c.markServed(answer)
 		return answer.text, nil
 	}
-	return c.live.Generate(ctx, prompt, system)
+	if err := checkGate(c.admission); err != nil {
+		return "", err
+	}
+	return c.live.Generate(withPaidAdmission(ctx, c.admission), prompt, system)
 }
 
 func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string, out any) error {
@@ -374,33 +462,52 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 			c.persistDecoded(ctx, req, out)
 			return nil
 		}
-		// A malformed batch answer must not cost the item; ask the live model.
-		c.logger.Warn("prefetched answer unusable; asking the live model", "error_kind", "decode")
+		c.logger.Warn("prefetched answer unusable", "error_kind", "decode")
 		c.mu.Lock()
 		delete(c.answers, requestKey(req.vertexRequest()))
 		c.mu.Unlock()
 		// Retain the completed association until a valid replacement is durable.
 		// Deleting it now would let another pod buy a new batch while this retry runs.
-		unusableCompletedAnswer = true
+		// An invalid persisted artifact does not prove that the associated paid
+		// job completed. Only an answer returned by this batch run does.
+		unusableCompletedAnswer = answer.batchID != 0
 	}
-	if !unusableCompletedAnswer {
-		if err := c.pendingError(req); err != nil {
-			return err
+	if err := c.pendingError(req, unusableCompletedAnswer); err != nil {
+		return err
+	}
+	if err := checkGate(c.admission); err != nil {
+		if c.CachedJSON(ctx, prompt, system, out) {
+			return nil
 		}
+		return err
 	}
-	if err := fillFresh(out, func(fresh any) error { return c.live.GenerateJSON(ctx, prompt, system, fresh) }); err != nil {
+	if err := fillFresh(out, func(fresh any) error {
+		return c.live.GenerateJSON(withPaidAdmission(ctx, c.admission), prompt, system, fresh)
+	}); err != nil {
 		return err
 	}
 	c.persistDecoded(ctx, req, out)
 	return nil
 }
 
-// GenerateStructured is always live: structured answers are not batched.
+// GenerateStructured suspends eligible scoped calls for a collection session;
+// other structured calls retain their existing online/cache behavior.
 func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.live.GenerateStructured(ctx, prompt, system, schema, out)
+	if handled, err := c.generateStructuredBatch(ctx, prompt, system, schema, out); handled {
+		return err
+	}
+	if err := checkGate(c.admission); err != nil {
+		if hit, cacheErr := c.CachedStructured(ctx, prompt, system, schema, out); cacheErr != nil {
+			return cacheErr
+		} else if hit {
+			return nil
+		}
+		return err
+	}
+	return c.live.GenerateStructured(withPaidAdmission(ctx, c.admission), prompt, system, schema, out)
 }
 
 // Release drops the cache and reports batch results consumed during this round.
@@ -448,27 +555,51 @@ func fillFresh(out any, fill func(any) error) error {
 	v.Elem().Set(fresh.Elem())
 	return nil
 }
-func (c *PrefetchClient) pendingError(req Request) error {
+func (c *PrefetchClient) pendingError(req Request, completedAnswer bool) error {
 	c.mu.Lock()
 	pending := c.pending[requestKey(req.vertexRequest())]
 	c.mu.Unlock()
-	if pending != nil {
-		return pending
-	}
 	// Cover requests omitted by max_prompts or callers that did not prefetch.
 	if jobs, ok := c.store.(BatchJobStore); ok {
 		ref, exists, err := jobs.GetBatchJob(persistentRequestKey(c.model, req))
+		if err != nil {
+			c.logger.Error("batch state lookup failed; inference blocked", "error_kind", errorKind(err))
+			return pendingRequests([]Request{req}, errors.Join(err, pending))
+		}
 		if exists {
 			state := BatchJobReferenceState(ref)
 			if state == "review_required" || state == "abandoned" {
 				return reviewRequests([]Request{req}, ref, state)
 			}
+			// Completed malformed batch output may fall back live only after a
+			// successful lookup excludes any review or unknown-creation hold.
+			if completedAnswer && pending == nil && state == "remote" && ValidateBatchJobResourceName(ref) == nil {
+				if audited, ok := c.store.(interface{ BatchRetryApproved(string) (bool, error) }); ok {
+					approved, err := audited.BatchRetryApproved(persistentRequestKey(c.model, req))
+					if err != nil {
+						return pendingRequests([]Request{req}, err)
+					}
+					if approved {
+						hold := "review:approved_retry_invalid_output:" + ref
+						if err := swapBatchReference(jobs, []string{persistentRequestKey(c.model, req)}, ref, hold); err != nil {
+							return pendingRequests([]Request{req}, err)
+						}
+						return reviewRequests([]Request{req}, hold, "approved_retry_invalid_output")
+					}
+				}
+				return nil
+			}
 		}
-		if exists || err != nil {
-			return pendingRequests([]Request{req}, err)
+		// A durable review can supersede an earlier in-memory pending result.
+		// Otherwise preserve that result's original cause.
+		if pending != nil {
+			return pending
+		}
+		if exists {
+			return pendingRequests([]Request{req}, nil)
 		}
 	}
-	return nil
+	return pending
 }
 func (c *PrefetchClient) persistDecoded(ctx context.Context, req Request, out any) {
 	ctx = WithCallMetadata(ctx, req.Metadata)

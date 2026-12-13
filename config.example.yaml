@@ -30,9 +30,24 @@ monitoring:
 # Optional GitHub publishing: see examples/config.github.yaml and docs/configuration.md.
 # publish:
 #   cache_dir: "" # Optional dedicated writable directory for the bounded raw Git blob cache.
+#   object_bucket: "" # Private GCS bucket; ADC requires objectCreator + objectViewer.
+#   object_prefix: objects/sha256 # Immutable encrypted payloads; Git stores small references.
 #   repo_slug: owner/feed-repository
 #   feed_public_key: <64 hexadecimal characters; public compatibility key>
 #   site_url: https://feed.example.org
 #   branch: main
 #   author_name: threat-bot
 #   author_email: threat-bot@users.noreply.github.com
+
+# Notification authority is independent of publication selection.
+# Git defaults to legacy-git; GCS defaults to capture-only and sends nothing.
+# notifier:
+#   authority: capture-only # disabled, legacy-git (Git only), or reviewed gcs-durable
+#   url: ""
+#   cooldown: 6h
+#   receiver_contract: "" # gcs-durable requires durable-event-v1
+#   epoch: "" # explicit reviewed transfer identity
+#   manifest_digest: "" # exact reviewed complete baseline/backlog manifest
+#   authority_fingerprint: "" # exact Publisher.NotificationFingerprint value
+# Store dispatch_token outside source, or use NOTIFIER_DISPATCH_TOKEN.
+# See docs/durable-notifications.md before changing authority.

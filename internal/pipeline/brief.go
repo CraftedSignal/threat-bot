@@ -725,20 +725,45 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	legacySystem := assemblySystemPrompt(item)
 	system := legacySystem
 	cacheHit := false
+	var previousSystems []string
+	if item.Source == "bsi" {
+		// Before BSI used the compact profile, identical assembly requests used
+		// the full prompt. Reuse those paid answers before generating a new one.
+		previousSystems = append(previousSystems, briefSystemPrompt)
+	}
 	if item.Source == "nvd" {
+		previousSystems = append(previousSystems, system)
 		system += nvdAssemblyPrivilegeGuidance
+		previousSystems = append(previousSystems, system)
+		system += nvdAssemblyVersionConflictGuidance
+		previousSystems = append(previousSystems, system)
+		system += nvdPackageScopeGuidance
+	}
+	if guidance := assemblyScopeGuidance(item, primaryEvidence); guidance != "" {
+		previousSystems = append(previousSystems, system)
+		system += guidance
+	}
+	if guidance := assemblyFirstPassGuidance(item, extraction, primaryEvidence); guidance != "" {
+		previousSystems = append(previousSystems, system)
+		system += guidance
+	}
+	if len(previousSystems) > 0 {
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
-			// Prefer the current response, then recover an exact legacy request.
-			// Both lookups are cache-only and retain all later quality checks.
-			var err error
-			cacheHit, err = reader.CachedStructured(ctx, prompt, system, briefResponseSchema, &generated)
-			if err != nil {
-				return "", fmt.Errorf("checking current assembly cache: %w", err)
-			}
-			if !cacheHit {
-				cacheHit, err = reader.CachedStructured(ctx, prompt, legacySystem, briefResponseSchema, &generated)
+			// Prefer the current request, then exact previous requests newest first.
+			// Fail closed on any read error: a miss must not turn a cache outage
+			// into duplicate paid assembly. All later grounding still runs.
+			for i := len(previousSystems); i >= 0; i-- {
+				candidate := system
+				if i < len(previousSystems) {
+					candidate = previousSystems[i]
+				}
+				var err error
+				cacheHit, err = reader.CachedStructured(ctx, prompt, candidate, briefResponseSchema, &generated)
 				if err != nil {
-					return "", fmt.Errorf("checking legacy assembly cache: %w", err)
+					return "", fmt.Errorf("checking assembly cache: %w", err)
+				}
+				if cacheHit {
+					break
 				}
 			}
 		}

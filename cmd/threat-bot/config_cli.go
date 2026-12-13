@@ -89,7 +89,7 @@ func draftsNeedPublisher(args []string) (bool, error) {
 	case "retire-duplicates":
 		opts, err := parseDraftRetirementOptions(args[1:])
 		return opts.apply, err
-	case "list", "find", "show", "reject", "notify-update":
+	case "list", "find", "show", "reject", "notify-update", "notifications":
 		return false, nil
 	default:
 		return false, fmt.Errorf("unknown drafts command: %s", args[0])

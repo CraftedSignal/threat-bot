@@ -30,9 +30,24 @@ scope cannot be reintroduced by later deterministic/CPE enrichment. Severity
 records whether its basis is a source rating, an operational policy, or model
 judgment; a source that omits a rating does not trigger an endless repair loop.
 Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
-rating, or the agreed CVSS band of an exploit tracker's primary CVE records) the
-pipeline sets it after every assembly and repair, so the model cannot override
-it. Affected products a primary CVE record lists are added with their ranges
+rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
+CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234
+(CVSS score: 9.3)") the pipeline sets it after every assembly and repair, so the
+model cannot override it. The grounding checker judges a brief without the
+labels the pipeline derives, except the CERT-Bund rating: it reads that rating
+in the advisory title and reported a brief without it as omitting the source's
+rating. A material omission on `severity` whose cited passage states the title's
+rating is dropped when the brief carries it; such a finding is identified by its
+field and cited evidence, never by the wording of its reason. Only known
+news, research and social sources take a
+score from their text, and only for a CVE their title or feed metadata names:
+authoritative advisories, KEV entries, detection rules and sources the authority
+table does not list keep their own handling. The score of a CVE the source only
+cross-references is not used, and
+the label stays with the model when subjects' stated scores fall in different
+bands or a parenthesis cannot be read as one score (a list of scores, two
+scores, or only a CVSS version such as "CVSS 4.0"). The pure denial-of-service
+cap matches "crash", "hang" and "freeze" as whole words only. Affected products a primary CVE record lists are added with their ranges
 before grounding, up to 25 entries; the remainder is named in a source gap.
 
 The grounding checker's contract is enforced in code: a material omission that
@@ -102,6 +117,22 @@ precede long article text. Missing, truncated or unavailable evidence remains an
 explicit uncertainty; an ordinary supplemental outage preserves a verified NVD
 identity. An explicit rejected/reserved primary identity requires review.
 
+## Sigma predicate grouping
+
+Generated and repaired rules preserve the conjunction between separate field
+predicates. Values within one predicate remain alternatives. Repeating the same
+field and modifier therefore creates separate selectors joined with `and`; it
+must not merge their values into an OR list. The original condition is parsed
+before helper selectors are added, preserving negation and wildcard selection
+sets. Ambiguous threshold or aggregation conditions require explicit Boolean
+groups through the bounded rule-repair path and fail closed until corrected.
+This follows the [Sigma list/map and condition semantics](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-rules-specification.md#lists).
+
+For example, the [pinned Splunk IsInRole source](https://github.com/splunk/security_content/blob/619baa86/detections/endpoint/powershell_execution_using_isinrole_method.yml)
+requires event 4104, the role-check predicate, and one assembly-loading predicate.
+Neither the role check nor an assembly-loading operation alone is equivalent.
+Normal source grounding and publication checks still apply after conversion.
+
 ## Durable processing
 
 Stable source IDs and evidence revisions are separate. Synthetic publication
@@ -135,6 +166,15 @@ rather than on every intake cycle.
 Grounding attempts, including provider errors, consume a persistent bounded
 budget. The default is five passes with 15 minutes between failed passes. Retry
 resumes the candidate and known failed verdict rather than repeating assembly.
+The candidate records the findings every repair was asked to fix. A retained
+finding among them has survived its repair and is quarantined when the retry
+comes due, without another model call. A finding the re-check raised for the
+first time gets one repair and one re-check on the retained brief, and no second
+rule repair. A retained candidate keeps the earlier outcome, quarantine when the
+retry comes due, if its checkpoint has no such record, if it waits for a fresh
+check after an evidence correction, or if its repair left a CVE brief without an
+affected product. A check interrupted by a restart runs again and can repair a
+finding a second time.
 Successful processing clears the live counter while retaining 90 days of history.
 A revision of a source that already backs a canonical brief never replaces its
 narrative automatically. A revision that keeps the title and text the brief
@@ -193,6 +233,16 @@ to duplicate live inference. An ambiguous creation becomes explicit review after
 one hour; it does not authorize resubmission. Verified reconciliation checks the
 remote display name and uses compare-and-swap. Abandonment keeps a tombstone.
 
+A terminal job with a missing or unusable output directory, missing output
+objects, or no usable matching answer retains the unanswered request keys as
+`review:terminal_output_unavailable:<original-job>`. Returned answers remain
+available; only unanswered keys enter review. The hold survives restart and
+stops automatic provider lookups for those keys. It never authorizes another
+paid inference. An invalid persisted JSON artifact does not prove that the
+associated job completed. Live retry of a malformed returned answer requires
+completion in the current batch result and a successful durable-state check
+that excludes review, abandonment, and unknown creation.
+
 Read-only reporting:
 
 ```sh
@@ -215,7 +265,18 @@ threat-bot -config /path/config.yaml efficiency --keys KEY1,KEY2 --expected-ref 
 ```
 
 Both actions reject stale references. Abandonment does not allow another inference
-for unknown paid work. Editorial publication failures are retained in
+for unknown paid work: it gives the item up. On its next visit the item is
+recorded in `pipeline_quarantine` and consumed, so it is no longer revisited.
+Use it when the retained output is gone for good, for example a terminal-output
+hold on a job older than the batch bucket's object retention. Only the item
+whose own request was abandoned is given up; items that wait for a running job
+in the same round stay deferred. A hold is logged as an error when it is created
+and once per process on the first blocked visit; later visits log at info, and
+abandoned work never logs as an error.
+Reconciliation of a terminal-output hold can only attach
+the original GET-verified job; it does not restore deleted output or establish
+that the output is usable. Inspect the retained output before reconciling, or
+the next recovery will record the same hold again. Editorial publication failures are retained in
 `pipeline_quarantine` and pending draft review; canonical published corrections
 continue through the existing `drafts amend` preview/compare-and-swap workflow.
 

@@ -1,6 +1,8 @@
 package publisher
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,7 +13,17 @@ import (
 // FlushSegmented publishes all encrypted segments, indexes, public Markdown,
 // and STIX artifacts through one branch ref update. Pending state is retained
 // unless that ref update succeeds.
-func (p *Publisher) FlushSegmented() error {
+func (p *Publisher) FlushSegmented() (err error) {
+	done, err := p.beginPaidPublication()
+	if err != nil {
+		return err
+	}
+	defer done(&err)
+	if p.backend == "gcs" {
+		if err := p.RecoverPublication(); err != nil {
+			return err
+		}
+	}
 	p.rejectedIDs = nil
 	if err := p.retryDraftCompletions(); err != nil {
 		return err
@@ -27,7 +39,9 @@ func (p *Publisher) FlushSegmented() error {
 	message := fmt.Sprintf("chore: publish threat feed release (%d briefs)", count)
 	publicationRetries := 0
 	for {
+		p.captureOutbox = true
 		err := p.withAtomicPublication(message, p.flushSegmentedRelease)
+		p.captureOutbox = false
 		if errors.Is(err, errRestartFlush) {
 			continue
 		}
@@ -91,6 +105,11 @@ func (p *Publisher) RejectedBriefIDs() []string {
 }
 
 func (p *Publisher) flushSegmentedRelease() error {
+	if p.backend == "gcs" {
+		if err := p.stagePendingStorageDigests(); err != nil {
+			return err
+		}
+	}
 	count := len(p.pending)
 	p.logger.Info("flushing segmented", "new_briefs", count, "new_digests", len(p.pendingDigests))
 
@@ -123,9 +142,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 			for _, digest := range legacy.Digests {
 				ts, parseErr := time.Parse(time.RFC3339, digest.PublishedAt)
 				if parseErr != nil {
-					ts = time.Now().UTC()
+					ts = p.publicationTime()
 				}
-				key := SegmentKey(ts)
+				key := manifest.monthWriteKey(SegmentKey(ts))
 				modifiedSegments[key] = true
 				digestsBySegment[key] = append(digestsBySegment[key], digest)
 				manifest.EnsureSegment(key)
@@ -151,9 +170,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 	for _, digest := range p.pendingDigests {
 		ts, parseErr := time.Parse(time.RFC3339, digest.PublishedAt)
 		if parseErr != nil {
-			ts = time.Now().UTC()
+			ts = p.publicationTime()
 		}
-		key := SegmentKey(ts)
+		key := manifest.monthWriteKey(SegmentKey(ts))
 		modifiedSegments[key] = true
 		digestsBySegment[key] = append(digestsBySegment[key], digest)
 		manifest.EnsureSegment(key)
@@ -232,7 +251,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 				if parseErr != nil {
 					return fmt.Errorf("brief %q has invalid published_at: %w", brief.ID, parseErr)
 				}
-				key = SegmentKey(published)
+				key = manifest.monthWriteKey(SegmentKey(published))
 				if owner, exists := identity.byEvent[brief.EventID]; exists && owner != brief.ID {
 					// A candidate's own identity clash must not block the flush
 					// (or every later one, once restored from the outbox).
@@ -291,11 +310,12 @@ func (p *Publisher) flushSegmentedRelease() error {
 	}
 
 	// 4. For each modified segment, fetch existing, merge, encrypt, upload.
-	runTime := time.Now().UTC()
+	runTime := p.publicationTime()
 	now := runTime.Format(time.RFC3339)
 	mergedByID := make(map[string]BundleBrief, len(p.pending))
 	type mergedSegment struct {
 		existing SegmentContent
+		original SegmentContent
 		sha      string
 		briefs   []BundleBrief
 	}
@@ -308,6 +328,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		if fetchErr != nil {
 			return fmt.Errorf("fetching segment %s: %w", key, fetchErr)
 		}
+		original := *existingSeg
 
 		// Get all briefs for this segment from the manifest.
 		existingSeg.Briefs = excludeRetiredBriefs(existingSeg.Briefs, p.pendingRetirements)
@@ -339,7 +360,7 @@ func (p *Publisher) flushSegmentedRelease() error {
 		for _, brief := range merged {
 			mergedByID[brief.ID] = brief
 		}
-		mergedSegments[key] = mergedSegment{existing: *existingSeg, sha: segSHA, briefs: merged}
+		mergedSegments[key] = mergedSegment{existing: *existingSeg, original: original, sha: segSHA, briefs: merged}
 	}
 
 	// Every rejection is known now. With nothing left to publish, skip the
@@ -352,33 +373,27 @@ func (p *Publisher) flushSegmentedRelease() error {
 		p.publication.message = fmt.Sprintf("chore: publish threat feed release (%d briefs)", len(p.pending))
 	}
 	for key := range modifiedSegments {
-		segPath := "output/briefs/" + key + ".json"
 		existingSeg, segSHA, merged := mergedSegments[key].existing, mergedSegments[key].sha, mergedSegments[key].briefs
 
 		segContent := &SegmentContent{
 			Briefs:  merged,
 			Digests: mergeDigests(existingSeg.Digests, digestsBySegment[key]),
 		}
-
-		encrypted, encErr := EncryptSegment(segContent, bundleVersion(), now, p.publicKey)
-		if encErr != nil {
-			return fmt.Errorf("encrypting segment %s: %w", key, encErr)
-		}
-
-		commitMsg := fmt.Sprintf("chore: update segment %s (%d briefs)", key, len(merged))
-		checksum, err := p.putFile(segPath, encrypted, segSHA, commitMsg)
+		before, err := json.Marshal(mergedSegments[key].original)
 		if err != nil {
-			return fmt.Errorf("pushing segment %s: %w", key, err)
+			return fmt.Errorf("comparing existing segment %s: %w", key, err)
+		}
+		after, err := json.Marshal(segContent)
+		if err != nil {
+			return fmt.Errorf("comparing pending segment %s: %w", key, err)
+		}
+		if segSHA != "" && bytes.Equal(before, after) {
+			p.logger.Info("segment unchanged; retaining encrypted payload", "key", key)
+			continue
 		}
 
-		// Update manifest segment entry with checksum and modification time.
-		for i := range manifest.Segments {
-			if manifest.Segments[i].Path == segmentPath(key) {
-				manifest.Segments[i].Checksum = checksum
-				manifest.Segments[i].BriefCount = len(merged)
-				manifest.Segments[i].LastModified = now
-				break
-			}
+		if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
+			return fmt.Errorf("writing segment %s: %w", key, err)
 		}
 
 		p.logger.Info("segment staged", "key", key, "briefs", len(merged))
@@ -390,13 +405,18 @@ func (p *Publisher) flushSegmentedRelease() error {
 		return fmt.Errorf("pushing changelog: %w", err)
 	}
 	if len(changelog.Entries) > 0 {
-		manifest.ChangelogRef = &ChangelogEntry{
+		var changelogExtensions map[string]json.RawMessage
+		if manifest.ChangelogRef != nil {
+			changelogExtensions = manifest.ChangelogRef.extra
+		}
+		manifest.ChangelogRef = &ChangelogEntry{extra: changelogExtensions,
 			Path:  changelogPath,
 			Since: changelog.Entries[0].Timestamp,
 		}
 	}
 
 	// 6. Upload manifest (plain JSON, not encrypted).
+	manifest.Version = "v" + now
 	if err := p.putJSONFile(manifestPath, manifest, manifestSHA, "chore: update segment manifest"); err != nil {
 		return fmt.Errorf("pushing manifest: %w", err)
 	}
@@ -413,6 +433,9 @@ func (p *Publisher) flushSegmentedRelease() error {
 			brief = merged
 		}
 		if err := p.publishBriefMarkdown(brief); err != nil {
+			if p.backend == "gcs" {
+				return fmt.Errorf("required public Markdown %s: %w", brief.ID, err)
+			}
 			p.logger.Error("public markdown emission failed", "brief", brief.ID, "err", err)
 			mdFail++
 			continue
@@ -533,7 +556,7 @@ func (p *Publisher) loadCanonicalIdentity(manifest *SegmentManifest, modified ma
 		if err != nil {
 			return fmt.Errorf("brief %q in segment %s has invalid published_at: %w", brief.ID, key, err)
 		}
-		if SegmentKey(published) != key {
+		if SegmentKey(published) != logicalSegmentMonth(key) {
 			return fmt.Errorf("brief %q published in %s is stored in segment %s", brief.ID, SegmentKey(published), key)
 		}
 		if previous, exists := identity.byID[brief.ID]; exists {

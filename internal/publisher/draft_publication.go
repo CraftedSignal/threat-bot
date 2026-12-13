@@ -43,6 +43,7 @@ func (p *Publisher) PublishDraft(briefYAML, draftID, claimKey string) error {
 const draftOutboxPrefix = "# ti-bot-draft-publication-v1 "
 
 type draftOutboxPayload struct {
+	Purpose   string             `json:"purpose,omitempty"`
 	BriefYAML string             `json:"-"`
 	Drafts    []DraftPublication `json:"drafts"`
 	Committed bool               `json:"committed,omitempty"`
@@ -73,7 +74,7 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 		return payload, err
 	}
 	payload.BriefYAML = body
-	if (!payload.Committed && body == "") || len(payload.Drafts) == 0 {
+	if (!payload.Committed && body == "") || (len(payload.Drafts) == 0 && payload.Purpose != "editorial" && payload.Purpose != "maintenance") {
 		return payload, fmt.Errorf("draft outbox payload lacks brief or completion metadata")
 	}
 	for _, draft := range payload.Drafts {
@@ -85,6 +86,13 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 }
 
 func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublication) error {
+	purpose := ""
+	if p.IsGCS() {
+		purpose = "editorial"
+	}
+	return p.queueDraftPublicationPurpose(briefYAML, draft, purpose)
+}
+func (p *Publisher) queueDraftPublicationPurpose(briefYAML string, draft DraftPublication, purpose string) error {
 	if err := p.retryDraftCompletions(); err != nil {
 		return err
 	}
@@ -94,6 +102,7 @@ func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublicati
 	}
 	payload := p.pendingDrafts[brief.ID]
 	payload.BriefYAML = briefYAML
+	payload.Purpose = purpose
 	if draft.DraftID != "" {
 		found := false
 		for _, existing := range payload.Drafts {
@@ -107,7 +116,7 @@ func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublicati
 		}
 	}
 	stored := briefYAML
-	if len(payload.Drafts) > 0 {
+	if len(payload.Drafts) > 0 || payload.Purpose != "" {
 		stored, err = encodeDraftOutboxPayload(payload)
 		if err != nil {
 			return err
@@ -161,16 +170,21 @@ func (p *Publisher) checkDraftPublications() error {
 	return nil
 }
 
-// finishDraftPublications runs after a known successful Git update. Mark each
-// receipt completion-only before callbacks, then let the caller clear pending
-// content even if local bookkeeping fails. Git and SQLite cannot share one
-// transaction: a crash after Git succeeds but before the receipt is durable can
-// still restore the original queued input. Failures are surfaced, not hidden.
+// finishDraftPublications finishes legacy Git publications after the known
+// update. GCS receipts and exact completions are handled by the durable attempt
+// before returning from its transaction. Legacy Git cannot make its remote
+// update atomic with SQLite; failures here are surfaced for operator recovery.
 func (p *Publisher) finishDraftPublications(flushed map[string]int64) error {
 	for _, brief := range p.pending {
 		payload, ok := p.pendingDrafts[brief.ID]
 		if !ok {
 			continue
+		}
+		if row, ok := p.outboxRows[brief.ID]; ok {
+			if p.completionRows == nil {
+				p.completionRows = map[string]storage.OutboxRow{}
+			}
+			p.completionRows[brief.ID] = row
 		}
 		payload.Committed, payload.BriefYAML = true, ""
 		p.pendingDrafts[brief.ID] = payload
@@ -187,7 +201,7 @@ func (p *Publisher) retryDraftCompletions() error {
 		}
 		stored, err := encodeDraftOutboxPayload(payload)
 		if err == nil {
-			err = p.persistOutbox(id, storage.OutboxKindBrief, stored)
+			err = p.persistCompletionReceipt(id, stored)
 		}
 		if err != nil {
 			failures = append(failures, fmt.Errorf("persisting committed draft receipt: %w", err))
@@ -207,7 +221,7 @@ func (p *Publisher) retryDraftCompletions() error {
 			}
 		}
 		if len(remaining) == 0 {
-			p.dropOutboxRow(id)
+			p.deleteCompletionReceipt(id)
 			delete(p.pendingDrafts, id)
 			continue
 		}
@@ -215,11 +229,45 @@ func (p *Publisher) retryDraftCompletions() error {
 		p.pendingDrafts[id] = payload
 		stored, err = encodeDraftOutboxPayload(payload)
 		if err == nil {
-			err = p.persistOutbox(id, storage.OutboxKindBrief, stored)
+			err = p.persistCompletionReceipt(id, stored)
 		}
 		if err != nil {
 			failures = append(failures, fmt.Errorf("persisting remaining draft completions: %w", err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// Completion conversion is conditional on the frozen bytes as well as seq.
+// A newer enqueue, including after seq reuse, must survive old bookkeeping.
+func (p *Publisher) persistCompletionReceipt(id, payload string) error {
+	if row, ok := p.completionRows[id]; ok {
+		if store, ok := p.outbox.(interface {
+			ReplacePublishOutboxExact(storage.OutboxRow, string) (bool, error)
+		}); ok {
+			_, err := store.ReplacePublishOutboxExact(row, payload)
+			if err != nil {
+				return err
+			}
+			row.Payload = payload
+			p.completionRows[id] = row
+			return nil
+		}
+	}
+	return p.persistOutbox(id, storage.OutboxKindBrief, payload)
+}
+func (p *Publisher) deleteCompletionReceipt(id string) {
+	if row, ok := p.completionRows[id]; ok {
+		if store, ok := p.outbox.(interface{ DeletePublishOutboxExact(storage.OutboxRow) error }); ok {
+			if err := store.DeletePublishOutboxExact(row); err != nil {
+				p.logger.Warn("removing completed receipt failed", "id", id, "error", err)
+				return
+			}
+			delete(p.completionRows, id)
+			delete(p.outboxSeq, id)
+			delete(p.outboxRows, id)
+			return
+		}
+	}
+	p.dropOutboxRow(id)
 }

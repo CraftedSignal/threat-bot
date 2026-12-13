@@ -280,7 +280,14 @@ func (r *Runner) PollAll(ctx context.Context) ([]RawItem, error) {
 				}
 				freshness := itemFreshness(item)
 				item.Revision = item.ContentRevision()
-				if !freshness.IsZero() && freshness.Before(cutoff) {
+				itemCutoff := cutoff
+				if s.Name() == "cisa-kev" && item.Source == "cisa-kev" {
+					// KEV dates have day precision; preserve the entire cutoff
+					// day even when a configured lookback is shorter than 24h.
+					utc := cutoff.UTC()
+					itemCutoff = time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+				}
+				if !freshness.IsZero() && freshness.Before(itemCutoff) {
 					// Paid work may outlive the feed lookback. Its durable queue
 					// payload must survive until actual processing completes.
 					retained, err := r.db.HasIngestionCandidate(item.SourceID, item.Revision)

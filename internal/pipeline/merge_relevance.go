@@ -130,8 +130,16 @@ func (p *Pipeline) assessDraftMergeRelevance(ctx context.Context, fm map[string]
 	callCtx := llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "merge_relevance"})
 	_, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe)
 	if probing {
-		reader, ok := p.llmClient.(llm.JSONCacheReader)
-		if !ok || !reader.CachedJSON(callCtx, prompt, mergeRelevanceSystemPrompt, &resp) {
+		var hit bool
+		if reader, ok := p.llmClient.(llm.JSONCacheLookup); ok {
+			hit, err = reader.LookupCachedJSON(callCtx, prompt, mergeRelevanceSystemPrompt, &resp)
+			if err != nil {
+				return nil, mergeRelevanceDecision{}, fmt.Errorf("%w for source %q: cache lookup: %w", errMergeRelevanceUnavailable, item.SourceID, err)
+			}
+		} else if reader, ok := p.llmClient.(llm.JSONCacheReader); ok {
+			hit = reader.CachedJSON(callCtx, prompt, mergeRelevanceSystemPrompt, &resp)
+		}
+		if !hit {
 			if err := ctx.Err(); err != nil {
 				return nil, mergeRelevanceDecision{}, err
 			}

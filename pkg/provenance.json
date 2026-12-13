@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/CraftedSignal/threat-feed",
   "revision": "8805c49b470aec2f2e214d3d5add49f0828dcb28",
-  "transformation": "Initial import: move the real brief-validator implementation and tests to a public package, updating the module import; omit unused feed-site-specific STIX/sitemap validation and helpers. Original import hashes retain that boundary. Later first-party readiness adaptations have separate adapted hashes and an explicit local-file origin inventory; IOC validation and MITRE tables remain unchanged.",
+  "transformation": "Initial import: move the real brief-validator implementation and tests to a public package, updating the module import; omit unused feed-site-specific STIX/sitemap validation and helpers. Original import hashes retain that boundary. Later first-party readiness adaptations have separate adapted hashes and an explicit local-file origin inventory; IOC validation remains unchanged. The MITRE Software Extensions identity correction is documented separately with adapted hashes; original upstream and imported hashes are preserved.",
   "files": [
     {
       "source": "pkg/ioc/verify.go",
@@ -19,13 +19,17 @@
       "source": "pkg/mitre/attack.go",
       "destination": "pkg/mitre/attack.go",
       "upstream_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11",
-      "imported_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11"
+      "imported_sha256": "6122ab21ae8b3c6e61b5d5bd45060733bf402e547122fd0a0ff2b66e4e269d11",
+      "adapted_sha256": "0044982775753954300d5e44fe6f18c01dcba1d7677f2dd5aa543a07f8dc6d48",
+      "adaptation": "Correct only T1176 Software Extensions, T1176.001 Browser Extensions and T1176.002 IDE Extensions against their official attack.mitre.org technique pages, verified 2026-12-12. Preserve other historical identifiers; identity does not establish source behavior."
     },
     {
       "source": "pkg/mitre/attack_test.go",
       "destination": "pkg/mitre/attack_test.go",
       "upstream_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de",
-      "imported_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de"
+      "imported_sha256": "add5a4445e685548621f3bd25e06557d47cebf72c3c9ee394ae3fa047fffd2de",
+      "adapted_sha256": "2223e814815e05d549e2b521cb0884c1b5d34da4bfa0db6bd5df51c6f20daf5f",
+      "adaptation": "Add regression coverage for the verified Software Extensions identities, rejection of unknown subtechniques and retention of historical identifiers."
     },
     {
       "source": "internal/publicfeed/check.go",
@@ -76,6 +80,59 @@
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
       "transformation": "Copy first-party readiness tests, replacing real product-label and filename references with fictional Widget/fixture names; no captured production brief is included."
+    },
+    {
+      "path": "pkg/mitre/generate_tactic_data.py",
+      "sha256": "e65374cfb5f6b38549e033818d87b46416f7a8df8c25ea918251107ec4b5f23e",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-12"
+      },
+      "transformation": "First-party offline relationship generator, copy-returning lookup helper or authored regression tests; not an imported upstream implementation or captured production fixture."
+    },
+    {
+      "path": "pkg/mitre/technique_tactics.go",
+      "sha256": "9f41349bb15a68351c9993a3f0b03f832dd3f1efccf01ca3cd95eaa251701e7f",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-12"
+      },
+      "transformation": "First-party offline relationship generator, copy-returning lookup helper or authored regression tests; not an imported upstream implementation or captured production fixture."
+    },
+    {
+      "path": "pkg/mitre/technique_tactics_data.go",
+      "sha256": "9c8daa7a81860e11ef08bd48350a7fee3d21a598f83aa8d6da86a46238461d04",
+      "origin": {
+        "repository": "https://github.com/mitre-attack/attack-stix-data",
+        "revision": "b4eb2b84c02b84bb4cceb71c97ae05cb2f33ab38",
+        "path": "enterprise-attack/enterprise-attack-18.1.json",
+        "sha256": "f857d8f78f2f0c0b7db321a711a39fba98546c1e3076a657684850c83d0962fb",
+        "bytes": 50713170,
+        "verified_at": "2026-12-12",
+        "terms": "https://attack.mitre.org/resources/terms-of-use/"
+      },
+      "transformation": "Extract only attack-pattern kill_chain_phases for mitre-attack and resolve phase names through x-mitre-tactic objects in the pinned STIX bundle. Retain exactly the 658 identifiers already in pkg/mitre/attack.go, including historical IDs; sort IDs and tactic IDs. Do not copy behavior descriptions or change the existing ID/name catalog."
+    },
+    {
+      "path": "pkg/mitre/technique_tactics_test.go",
+      "sha256": "99d4bda591128b67f0907b63e4beaa0b15750457e277264e860f52e109337d07",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-12"
+      },
+      "transformation": "First-party offline relationship generator, copy-returning lookup helper or authored regression tests; not an imported upstream implementation or captured production fixture."
     }
-  ]
+  ],
+  "mitre_relationship_source": {
+    "repository": "https://github.com/mitre-attack/attack-stix-data",
+    "revision": "b4eb2b84c02b84bb4cceb71c97ae05cb2f33ab38",
+    "path": "enterprise-attack/enterprise-attack-18.1.json",
+    "sha256": "f857d8f78f2f0c0b7db321a711a39fba98546c1e3076a657684850c83d0962fb",
+    "bytes": 50713170,
+    "verified_at": "2026-12-12",
+    "terms": "https://attack.mitre.org/resources/terms-of-use/"
+  }
 }

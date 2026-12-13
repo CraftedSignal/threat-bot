@@ -85,7 +85,7 @@ func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected
 			return nil, errReservedAdmissionControl
 		}
 	}
-	if id == "" || namespace != "feed" || fingerprint == "" {
+	if id == "" || (namespace != "feed" && namespace != "web") || namespace == "web" && len(expected) != 0 || fingerprint == "" {
 		return nil, fmt.Errorf("invalid publication attempt identity")
 	}
 	tx, err := d.db.Begin()
@@ -121,11 +121,25 @@ func (d *DB) BeginPublicationAttempt(namespace, id, fingerprint string, expected
 	}
 	return a, tx.Commit()
 }
+
+// BeginWebPublicationAttempt freezes a web identity without feed outbox rows.
+func (d *DB) BeginWebPublicationAttempt(id, fingerprint string) (*PublicationAttempt, error) {
+	return d.BeginPublicationAttempt("web", id, fingerprint, nil)
+}
+
+// LoadPublicationAttempt includes terminal records and always scopes by namespace.
+func (d *DB) LoadPublicationAttempt(namespace, id string) (*PublicationAttempt, error) {
+	return d.loadPublicationAttempt(`WHERE namespace=? AND id=?`, namespace, id)
+}
+
 func (d *DB) UnresolvedPublicationAttempt(namespace string) (*PublicationAttempt, error) {
+	return d.loadPublicationAttempt(`WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace)
+}
+func (d *DB) loadPublicationAttempt(where string, args ...any) (*PublicationAttempt, error) {
 	a := &PublicationAttempt{}
 	var raw []byte
 	var rendered string
-	err := d.db.QueryRow(`SELECT id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest,receipt FROM publication_attempts WHERE namespace=? AND state NOT IN ('complete','aborted')`, namespace).Scan(&a.ID, &a.Namespace, &a.Fingerprint, &rendered, &a.State, &raw, &a.Plan, &a.Digest, &a.Receipt)
+	err := d.db.QueryRow(`SELECT id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest,receipt FROM publication_attempts `+where, args...).Scan(&a.ID, &a.Namespace, &a.Fingerprint, &rendered, &a.State, &raw, &a.Plan, &a.Digest, &a.Receipt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -253,4 +267,39 @@ func (d *DB) PublicationJournalPath() (string, error) {
 		return "", fmt.Errorf("publication requires a file-backed durable journal")
 	}
 	return filename, nil
+}
+
+// RestoreWebPublicationAttempt reconstructs only a compact sealed web attempt
+// from verified immutable remote control evidence. It never refreshes its clock
+// or overwrites an existing attempt, including terminal records.
+func (d *DB) RestoreWebPublicationAttempt(id, fingerprint string, rendered time.Time, plan []byte, digest string) (*PublicationAttempt, error) {
+	if id == "" || fingerprint == "" || rendered.IsZero() || len(plan) == 0 || len(plan) > 1024 || digest == "" {
+		return nil, fmt.Errorf("invalid restored web attempt")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`INSERT INTO publication_attempts(id,namespace,fingerprint,render_time,state,frozen_rows,plan,digest) VALUES(?,'web',?,?,'sealed','null',?,?) ON CONFLICT(id) DO NOTHING`, id, fingerprint, rendered.UTC().Format(time.RFC3339Nano), plan, digest)
+	if err != nil {
+		return nil, err
+	}
+	// A verified remote seal may have preceded a lost local Seal response.
+	// Repair only the original empty preparing identity; never mutate a plan.
+	_, err = tx.Exec(`UPDATE publication_attempts SET state='sealed',plan=?,digest=? WHERE id=? AND namespace='web' AND state='preparing' AND fingerprint=? AND render_time=? AND plan IS NULL AND digest='' AND CAST(frozen_rows AS TEXT)='null'`, plan, digest, id, fingerprint, rendered.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	a, err := d.LoadPublicationAttempt("web", id)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil || a.Fingerprint != fingerprint || !a.RenderTime.Equal(rendered) || !bytes.Equal(a.Plan, plan) || a.Digest != digest || len(a.Rows) != 0 {
+		return nil, fmt.Errorf("restored web attempt mismatch")
+	}
+	return a, nil
 }

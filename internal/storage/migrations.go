@@ -302,5 +302,8 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 
-	return migratePublicationJournal(db)
+	if err := migratePublicationJournal(db); err != nil {
+		return err
+	}
+	return migrateNoticeLedger(db)
 }

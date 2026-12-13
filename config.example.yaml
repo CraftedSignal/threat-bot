@@ -38,3 +38,16 @@ monitoring:
 #   branch: main
 #   author_name: threat-bot
 #   author_email: threat-bot@users.noreply.github.com
+
+# Notification authority is independent of publication selection.
+# Git defaults to legacy-git; GCS defaults to capture-only and sends nothing.
+# notifier:
+#   authority: capture-only # disabled, legacy-git (Git only), or reviewed gcs-durable
+#   url: ""
+#   cooldown: 6h
+#   receiver_contract: "" # gcs-durable requires durable-event-v1
+#   epoch: "" # explicit reviewed transfer identity
+#   manifest_digest: "" # exact reviewed complete baseline/backlog manifest
+#   authority_fingerprint: "" # exact Publisher.NotificationFingerprint value
+# Store dispatch_token outside source, or use NOTIFIER_DISPATCH_TOKEN.
+# See docs/durable-notifications.md before changing authority.

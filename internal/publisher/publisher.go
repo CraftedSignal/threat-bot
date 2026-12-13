@@ -170,6 +170,9 @@ func New(repoSlug, publicKey string, tokenFn func() string, logger *slog.Logger,
 // IOC confidence decay, and buffers it for the next Flush. No GitHub calls are
 // made.
 func (p *Publisher) Publish(briefYAML string) error {
+	if p.IsGCS() {
+		return p.queueDraftPublicationPurpose(briefYAML, DraftPublication{}, "maintenance")
+	}
 	return p.queueDraftPublication(briefYAML, DraftPublication{})
 }
 
@@ -673,3 +676,12 @@ const githubErrorBodyBytes = 4 << 10
 // rather than hammer the remaining budget. 200 leaves headroom for
 // other concurrent threat-bot writes (scraper + backfill can run together).
 const rateLimitFloor = 200
+
+// PublishEditorial is the live source-handoff path in GCS. Raw Publish carries
+// an explicit maintenance purpose and records history without manufacturing mail.
+func (p *Publisher) PublishEditorial(briefYAML string) error {
+	if p.IsGCS() {
+		return p.queueDraftPublicationPurpose(briefYAML, DraftPublication{}, "editorial")
+	}
+	return p.Publish(briefYAML)
+}

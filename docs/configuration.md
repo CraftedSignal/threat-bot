@@ -44,7 +44,7 @@ The example enables only `sources.cisa_kev`. Other source entries are opt-in. Mo
 
 New `llm.batch` submissions are opt-in and require Vertex AI plus `bucket`. Timing defaults are `poll_interval: 30s` and `max_wait: 15m`; they also apply to explicit recovery when new submissions are disabled. `min_prompts` defaults to `5` when batching is enabled. Bucket retention and access controls are external responsibilities.
 
-`epss.refresh_interval` defaults to `24h`, and `epss.min_score_delta` to `0.01`. `monitoring.public_feed_url` is empty/disabled by default; when configured, freshness defaults are a `45m` publication grace and `15m` check interval. `notifier.url` and a dispatch token enable optional notification, with default `6h` cooldown. Optional `watchlist.platform_sync` requires an operator-controlled endpoint and credentials.
+`epss.refresh_interval` defaults to `24h`, and `epss.min_score_delta` to `0.01`. `monitoring.public_feed_url` is empty/disabled by default; when configured, freshness defaults are a `45m` publication grace and `15m` check interval. Git notification defaults to `notifier.authority: legacy-git`; URL/token configure its optional L3 path, with default `6h` cooldown. GCS defaults to `capture-only` and requires an explicit reviewed `gcs-durable` transfer for delivery; see [durable notifications](durable-notifications.md). Optional `watchlist.platform_sync` requires an operator-controlled endpoint and credentials.
 
 ## Secret inputs
 

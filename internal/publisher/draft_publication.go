@@ -43,6 +43,7 @@ func (p *Publisher) PublishDraft(briefYAML, draftID, claimKey string) error {
 const draftOutboxPrefix = "# ti-bot-draft-publication-v1 "
 
 type draftOutboxPayload struct {
+	Purpose   string             `json:"purpose,omitempty"`
 	BriefYAML string             `json:"-"`
 	Drafts    []DraftPublication `json:"drafts"`
 	Committed bool               `json:"committed,omitempty"`
@@ -73,7 +74,7 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 		return payload, err
 	}
 	payload.BriefYAML = body
-	if (!payload.Committed && body == "") || len(payload.Drafts) == 0 {
+	if (!payload.Committed && body == "") || (len(payload.Drafts) == 0 && payload.Purpose != "editorial" && payload.Purpose != "maintenance") {
 		return payload, fmt.Errorf("draft outbox payload lacks brief or completion metadata")
 	}
 	for _, draft := range payload.Drafts {
@@ -85,6 +86,13 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 }
 
 func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublication) error {
+	purpose := ""
+	if p.IsGCS() {
+		purpose = "editorial"
+	}
+	return p.queueDraftPublicationPurpose(briefYAML, draft, purpose)
+}
+func (p *Publisher) queueDraftPublicationPurpose(briefYAML string, draft DraftPublication, purpose string) error {
 	if err := p.retryDraftCompletions(); err != nil {
 		return err
 	}
@@ -94,6 +102,7 @@ func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublicati
 	}
 	payload := p.pendingDrafts[brief.ID]
 	payload.BriefYAML = briefYAML
+	payload.Purpose = purpose
 	if draft.DraftID != "" {
 		found := false
 		for _, existing := range payload.Drafts {
@@ -107,7 +116,7 @@ func (p *Publisher) queueDraftPublication(briefYAML string, draft DraftPublicati
 		}
 	}
 	stored := briefYAML
-	if len(payload.Drafts) > 0 {
+	if len(payload.Drafts) > 0 || payload.Purpose != "" {
 		stored, err = encodeDraftOutboxPayload(payload)
 		if err != nil {
 			return err

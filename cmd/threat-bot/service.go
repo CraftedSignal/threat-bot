@@ -151,25 +151,11 @@ func runScraper() {
 		logger.Info("watchlist configured", "vendors", len(watchlist.Vendors), "products", len(watchlist.Products), "keywords", len(watchlist.Keywords))
 	}
 
-	// Publisher (for auto-publish)
-	var pub *publisher.Publisher
-	if cfg.Pipeline.AutoPublish && publicationConfigured(cfg) && (cfg.Publish.Backend == "gcs" || publishTokenFn != nil) {
-		pub = newServicePublisher(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
-		pub.UseSegmented = true
-		logger.Info("auto-publish enabled", "repo", cfg.Publish.RepoSlug)
-	}
+	pub, noticeVerifier := newServicePublishers(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
 
 	if err := initializeServiceAdmission(ctx, pub, db, admission, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing publication admission: %v\n", err)
 		os.Exit(1)
-	}
-	if err := smoke.Check(ctx); err != nil {
-		if errors.Is(err, paidadmission.ErrDeferred) {
-			logger.Info("publication backpressure; startup smoke deferred, polling and collection continue")
-		} else {
-			fmt.Fprintf(os.Stderr, "error checking LLM models: %v\n", err)
-			os.Exit(1)
-		}
 	}
 
 	// Pipeline
@@ -206,6 +192,7 @@ func runScraper() {
 		SourceConfidence:       cfg.Pipeline.SourceConfidence,
 		SourceSignalThresholds: cfg.Pipeline.SourceSignalThresholds,
 		Publisher:              briefPublisherOrNil(pub),
+		NoticeVerifier:         noticeVerifier,
 		AutoPublish:            cfg.Pipeline.AutoPublish,
 		RoundupConsolidation:   cfg.Pipeline.RoundupConsolidation,
 		CampaignConsolidation:  cfg.Pipeline.CampaignConsolidation,
@@ -216,10 +203,21 @@ func runScraper() {
 		NotifierURL:            cfg.Notifier.URL,
 		NotifierToken:          cfg.Notifier.DispatchToken,
 		NotifierCooldown:       cfg.Notifier.Cooldown,
-		SiteURL:                cfg.Publish.SiteURL,
-		SocialProvider:         socialProvider,
-		SocialThreadDepth:      cfg.Sources.SocialContext.ThreadDepth,
+		NotifierMode:           cfg.Notifier.Authority, NotifierBackend: cfg.Publish.Backend, NotifierAuthority: cfg.Notifier.AuthorityFingerprint, NotifierManifest: cfg.Notifier.ManifestDigest,
+		SiteURL:           cfg.Publish.SiteURL,
+		SocialProvider:    socialProvider,
+		SocialThreadDepth: cfg.Sources.SocialContext.ThreadDepth,
 	})
+
+	drainServiceNotifications(ctx, pipe.DrainNotifications, logger)
+	if err := smoke.Check(ctx); err != nil {
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			logger.Info("publication backpressure; startup smoke deferred, polling and collection continue")
+		} else {
+			fmt.Fprintf(os.Stderr, "error checking LLM models: %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	// Main loop and probe server share the shutdown lifetime.
 
@@ -279,6 +277,7 @@ func runScraper() {
 
 	lastArtifactPrune := time.Now()
 	for {
+		drainServiceNotifications(ctx, pipe.DrainNotifications, logger)
 		if time.Since(lastArtifactPrune) >= 24*time.Hour {
 			if err := db.PruneProcessingArtifacts(time.Now().UTC()); err != nil {
 				logger.Warn("pruning completed processing artifacts", "error", err)
@@ -417,6 +416,7 @@ func runScraper() {
 			}
 		}
 
+		drainServiceNotifications(ctx, pipe.DrainNotifications, logger)
 		logSourceHealthTransitions(logger, runner.HealthSummary(), prevHealthy)
 
 		select {
@@ -615,5 +615,11 @@ func checkBriefStarvation(decisions func(window time.Duration) pipeline.Decision
 	}
 	if due(&throttle.lastQuiet) {
 		logger.Info("quiet period", attrs...)
+	}
+}
+
+func drainServiceNotifications(ctx context.Context, drain func(context.Context) error, logger *slog.Logger) {
+	if err := drain(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Warn("durable notification drain deferred", "error", err)
 	}
 }

@@ -25,9 +25,17 @@ type Request struct {
 	// GenerateJSON keeps its existing wire format; schema-constrained generation uses GenerateStructured.
 	Schema   *Schema
 	Metadata CallMetadata
+	// Structured preserves the constrained wire request. Schema alone continues
+	// to describe only the expected cache type of legacy JSON requests.
+	Structured bool
+	// Scope is a durable pipeline stage/attempt identity, separate from prompt text.
+	Scope string
 }
 
 func (r Request) vertexRequest() vertexRequest {
+	if r.Structured {
+		return newStructuredVertexRequest(r.Prompt, r.System, r.Schema)
+	}
 	mime := ""
 	if r.JSON {
 		mime = jsonMIMEType
@@ -172,6 +180,29 @@ func (c *PrefetchClient) Prefetch(ctx context.Context, reqs []Request) {
 
 func (c *PrefetchClient) prefetch(ctx context.Context, reqs []Request, recoverOnly bool) {
 	recoverOnly = recoverOnly || checkGate(c.admission) != nil
+	// Structured artifacts have an envelope and scoped identity; they must never
+	// pass through the legacy JSON cache/answer decoding path.
+	var ordinary, structured []Request
+	for _, req := range reqs {
+		if !req.Structured {
+			ordinary = append(ordinary, req)
+			continue
+		}
+		if !c.structuredBatchEligible(req) {
+			continue
+		}
+		if recoverOnly {
+			_, exists, err := c.store.(BatchJobStore).GetBatchJob(persistentRequestKey(c.model, req))
+			if err != nil || !exists {
+				continue
+			}
+		}
+		structured = append(structured, req)
+	}
+	for start := 0; start < len(structured) && ctx.Err() == nil; start += MaxBatchRequests {
+		c.runStructuredBatch(ctx, structured[start:min(start+MaxBatchRequests, len(structured))], !recoverOnly)
+	}
+	reqs = ordinary
 	if len(reqs) == 0 {
 		return
 	}
@@ -309,6 +340,10 @@ func (c *PrefetchClient) markServed(answer prefetchedAnswer) {
 }
 
 func (c *PrefetchClient) Cached(req Request, out any) bool {
+	if req.Structured {
+		hit, err := c.cachedStructuredRequest(context.Background(), req, out)
+		return hit && err == nil
+	}
 	answer, ok := c.answer(req)
 	if !ok && req.JSON {
 		text, ok := readPersistent(WithCallMetadata(context.Background(), req.Metadata), c.store, c.logger, c.model, persistentRequestKey(c.model, req))
@@ -340,8 +375,13 @@ func (c *PrefetchClient) CachedJSON(ctx context.Context, prompt, system string, 
 	return ok && reader.CachedJSON(ctx, prompt, system, out)
 }
 
-// CachedStructured passes a cache-only assembly lookup through the wrapper.
+// CachedStructured reads a scoped batch artifact or delegates an assembly lookup.
 func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
+	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
+	req := Request{Prompt: prompt, System: system, JSON: true, Structured: true, Scope: scope, Schema: schema, Metadata: callMetadata(ctx)}
+	if c.structuredBatchEligible(req) {
+		return c.cachedStructuredRequest(ctx, req, out)
+	}
 	reader, ok := c.live.(StructuredCacheReader)
 	if !ok {
 		if c.store == nil {
@@ -410,9 +450,13 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	return nil
 }
 
-// GenerateStructured is always live: structured answers are not batched.
+// GenerateStructured suspends eligible scoped calls for a collection session;
+// other structured calls retain their existing online/cache behavior.
 func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if handled, err := c.generateStructuredBatch(ctx, prompt, system, schema, out); handled {
 		return err
 	}
 	if err := checkGate(c.admission); err != nil {

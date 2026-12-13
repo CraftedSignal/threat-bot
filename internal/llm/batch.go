@@ -30,6 +30,11 @@ const (
 	// instead of buffered.
 	maxBatchLine   = 1 << 20
 	maxBatchAnswer = 64 << 10
+	// Structured generations retain the online 65,536-token request cap. Their
+	// responses can exceed the legacy JSON answer limit; bound the wire line and
+	// retain a typed failure rather than silently losing an oversized answer.
+	maxStructuredBatchLine   = 8 << 20
+	maxStructuredBatchAnswer = 1 << 20
 	// maxBatchObjects bounds how many output files one job is read from.
 	maxBatchObjects = 1000
 	// maxBatchResponse bounds the JSON bodies read from the job and listing APIs.
@@ -436,7 +441,11 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 		if err = checkPaidAdmission(ctx); err != nil {
 			return err
 		}
-		resp, err = b.httpClient.Do(req)
+		// A 307/308 redirect would replay a POST even without retryDo. Creation
+		// has an unknown-paid-work boundary, so retain the original response.
+		client := *b.httpClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err = client.Do(req)
 	}
 	if err != nil {
 		return &RequestError{Err: err}
@@ -612,7 +621,8 @@ func (l batchOutputLine) failed() bool {
 // answer to every request in want under its key. The key is recomputed from the
 // echoed request, never from raw bytes, because the echo does not keep the key
 // order of the input. Lines with an error status or no answer text are not
-// stored, so their requests run live.
+// stored. The durable runner retains missing paid requests in review holds;
+// constrained responses retain their terminal outcome in a scoped artifact.
 func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[string]string, observers ...func(string, vertexResponse)) (batchTally, error) {
 	var tally batchTally
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -625,7 +635,12 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 			tally.malformed++
 			return
 		}
-		if out.failed() {
+		structured := out.Request.GenerationConfig != nil && out.Request.GenerationConfig.ResponseSchema != nil
+		if !structured && len(raw) > maxBatchLine {
+			tally.malformed++
+			return
+		}
+		if !structured && out.failed() {
 			tally.failed++
 			return
 		}
@@ -640,6 +655,20 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 		}
 		for _, observe := range observers {
 			observe(key, out.Response)
+		}
+		if structured {
+			artifact := structuredBatchArtifact{Version: 1, Response: &out.Response}
+			if out.failed() {
+				artifact.Response = nil
+				artifact.Failure = &structuredBatchFailure{Kind: "record", Message: "batch request failed: " + string(out.Status)}
+			} else if text, _ := candidateText(out.Response); len(text) > maxStructuredBatchAnswer {
+				artifact.Response = nil
+				artifact.Failure = &structuredBatchFailure{Kind: "output", Message: "structured batch answer exceeds bounded response size"}
+			}
+			encoded, _ := json.Marshal(artifact)
+			answers[key] = string(encoded)
+			tally.answered++
+			return
 		}
 		text, err := structuredText(out.Response)
 		if err != nil || len(text) > maxBatchAnswer {
@@ -659,7 +688,7 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 			return tally, err
 		}
 		if !oversize {
-			if len(line)+len(chunk) > maxBatchLine {
+			if len(line)+len(chunk) > maxStructuredBatchLine {
 				oversize = true
 				line = line[:0]
 			} else {

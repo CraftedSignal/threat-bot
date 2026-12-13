@@ -75,6 +75,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
 	resumeGroundingRound := state.GroundingDeferredReservation != ""
+	resumeGroundingRecheck := resumeGroundingRound && state.GroundingDeferredStage == "grounding_recheck"
+	if state.GroundingDeferredStage != "" && state.GroundingDeferredStage != "grounding" && state.GroundingDeferredStage != "grounding_recheck" {
+		return durableGroundingHoldError{err: fmt.Errorf("unrecognized deferred grounding stage; candidate retained for review")}
+	}
 	if resumeGroundingRound {
 		token, err := p.db.GroundingAttemptToken(state.Item.SourceID, state.GroundingAttemptCount)
 		if err != nil {
@@ -160,6 +164,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	item, extraction := state.Item, state.Extraction
 	briefYAML := state.BriefYAML
 	var err error
+	if !secondRound && !resumeGroundingRecheck && state.RuleRepairReservation == "" {
+		state.RuleRepairReservation = uuid.NewString()
+	}
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 		return err
 	}
@@ -175,12 +182,18 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// in its second repair round went through this before its first check, so
 	// that round pays for its repair and re-check only.
 	var repairNotes []string
-	if !secondRound {
+	if !secondRound && !resumeGroundingRecheck {
 		var repairErr error
-		briefYAML, repairNotes, repairErr = p.assembler.RepairRules(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
+		ruleCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), "rule:"+state.RuleRepairReservation)
+		briefYAML, repairNotes, repairErr = p.assembler.RepairRules(ruleCtx, briefYAML)
 		if repairErr != nil {
+			var pending *llm.PendingBatchError
+			if errors.As(repairErr, &pending) {
+				return errors.Join(repairErr, p.saveCandidate(key, state, time.Time{}))
+			}
 			return repairErr
 		}
+		state.RuleRepairReservation = ""
 	}
 
 	if p.paidAdmissionClosed() {
@@ -303,7 +316,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	state.GroundingAttemptCount = attempts
 	reservationToken := ""
 	groundingRoundComplete := false
-	if p.admission != nil || resumeGroundingRound {
+	groundingDispatchStage := ""
+	if p.admission != nil || resumeGroundingRound || llm.StructuredBatchActive(ctx) {
 		reservationToken, err = p.db.GroundingAttemptToken(item.SourceID, attempts)
 		if err != nil {
 			return err
@@ -313,10 +327,12 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		state.GroundingDeferredReservation = ""
 		defer func() {
-			if !errors.Is(resultErr, paidadmission.ErrDeferred) || state.GroundingAcceptedDigest != "" || groundingRoundComplete {
+			var pending *llm.PendingBatchError
+			if (!errors.Is(resultErr, paidadmission.ErrDeferred) && !errors.As(resultErr, &pending)) || state.GroundingAcceptedDigest != "" || groundingRoundComplete {
 				return
 			}
 			state.GroundingDeferredReservation = reservationToken
+			state.GroundingDeferredStage = groundingDispatchStage
 			resultErr = errors.Join(resultErr, p.saveCandidate(key, state, time.Time{}))
 		}()
 	}
@@ -346,16 +362,22 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 
 	var groundingResult *GroundingResult
 	var groundingErr error
+	needsRecheck := resumeGroundingRecheck
 	hadPriorIssues := len(state.Issues) > 0
-	if hadPriorIssues {
+	// A saved pending recheck bypasses the initial check and repair. Its
+	// report is consumed below under the original rejection/budget handling.
+	if !resumeGroundingRecheck && hadPriorIssues {
 		groundingResult = &GroundingResult{Issues: state.Issues, Findings: p.currentGroundingFindings(state)}
-	} else {
-		groundingResult, groundingErr = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+	} else if !resumeGroundingRecheck {
+		groundingDispatchStage = "grounding"
+		checkCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: groundingDispatchStage}), "grounding:"+reservationToken+":"+p.acceptedGroundingDigest(state)+"/initial")
+		groundingResult, groundingErr = p.grounding.Check(checkCtx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if groundingErr == nil && groundingResult != nil {
 			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
 		}
 	}
-	if errors.Is(groundingErr, paidadmission.ErrDeferred) {
+	var pending *llm.PendingBatchError
+	if errors.Is(groundingErr, paidadmission.ErrDeferred) || errors.As(groundingErr, &pending) {
 		return groundingErr
 	}
 	if groundingErr != nil {
@@ -365,7 +387,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingUnavailable = true
 		return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding check: %w", groundingErr))
 	}
-	if !groundingResult.Grounded {
+	if !resumeGroundingRecheck && !groundingResult.Grounded {
 		for _, issue := range groundingResult.Issues {
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
@@ -382,7 +404,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
 		if err != nil {
-			if errors.Is(err, paidadmission.ErrDeferred) {
+			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
@@ -433,12 +455,17 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
+		needsRecheck = true
+	}
+	if needsRecheck {
+		groundingDispatchStage = "grounding_recheck"
 		if err := p.checkPaidAdmission(); err != nil {
 			return err
 		}
-		groundingResult, err = p.grounding.Check(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_recheck"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+		checkCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: groundingDispatchStage}), "grounding:"+reservationToken+":"+p.acceptedGroundingDigest(state)+"/recheck")
+		groundingResult, err = p.grounding.Check(checkCtx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
 		if err != nil {
-			if errors.Is(err, paidadmission.ErrDeferred) {
+			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {

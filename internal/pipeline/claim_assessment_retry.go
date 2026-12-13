@@ -37,6 +37,7 @@ type processingClaimAssessment struct {
 	Outcome        string
 	Attempts       int
 	AcceptedDigest string `yaml:",omitempty"`
+	BatchPending   bool   `yaml:",omitempty"`
 }
 
 // IsClaimAssessmentCheckpoint lets scheduling route pre-assembly checkpoints
@@ -192,7 +193,7 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		}
 		// After a failed burst, RetryAt schedules a recovery probe, not a
 		// permanent factual hold. Start a new bounded burst only when due.
-		if state.ClaimAssessment.Attempts >= p.maxGroundingAttempts {
+		if state.ClaimAssessment.Attempts >= p.maxGroundingAttempts && !state.ClaimAssessment.BatchPending {
 			state.ClaimAssessment.Attempts = 0
 		}
 	}
@@ -282,24 +283,37 @@ func (p *Pipeline) assessDiscoveryClaim(ctx context.Context, key string, state *
 	if state.ClaimAssessment == nil || state.ClaimAssessment.RequestDigest != digest {
 		state.ClaimAssessment = &processingClaimAssessment{RequestDigest: digest}
 	}
+	resumeBatch := state.ClaimAssessment.BatchPending && state.ClaimAssessment.Outcome == "pending" &&
+		state.ClaimAssessment.Attempts > 0 && p.currentCandidateEvidence(*state)
 	state.Stage = discoveryClaimStage
 	state.ClaimAssessment.Outcome = "pending"
 	state.ClaimAssessment.AcceptedDigest = ""
-	state.ClaimAssessment.Attempts++
+	if !resumeBatch {
+		state.ClaimAssessment.Attempts++
+	}
+	state.ClaimAssessment.BatchPending = llm.StructuredBatchActive(ctx) || resumeBatch
 	retryAt := time.Now().Add(p.discoveryClaimRetryDelay(state.ClaimAssessment.Attempts))
 	// Reserve before the live checker: process death or persistence failure
 	// cannot silently grant another immediate paid attempt on redelivery.
 	if err := p.saveCandidate(key, *state, retryAt); err != nil {
 		return false, fmt.Errorf("reserving discovery claim assessment: %w", err)
 	}
-	delta, callErr := p.grounding.CheckMergeDelta(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "claim_evidence_grounding"}), state.Item, state.Extraction)
+	claimCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "claim_evidence_grounding"}), fmt.Sprintf("claim:%s:%d", digest, state.ClaimAssessment.Attempts))
+	delta, callErr := p.grounding.CheckMergeDelta(claimCtx, state.Item, state.Extraction)
 	if callErr != nil {
+		var pending *llm.PendingBatchError
+		if errors.As(callErr, &pending) {
+			state.ClaimAssessment.BatchPending = true
+			return false, errors.Join(callErr, p.saveCandidate(key, *state, time.Time{}))
+		}
+		state.ClaimAssessment.BatchPending = false
 		state.ClaimAssessment.Outcome = "transient"
 		if saveErr := p.saveCandidate(key, *state, retryAt); saveErr != nil {
 			return false, fmt.Errorf("saving discovery claim retry: %w", errors.Join(callErr, saveErr))
 		}
 		return false, fmt.Errorf("claim evidence grounding deferred: %w", callErr)
 	}
+	state.ClaimAssessment.BatchPending = false
 	if !delta.Grounded {
 		state.ClaimAssessment.Outcome = "unsupported"
 		state.Issues = append([]string(nil), delta.Issues...)

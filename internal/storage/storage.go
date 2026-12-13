@@ -240,7 +240,7 @@ func (d *DB) GoldenExamples() ([]GoldenExample, error) {
 	return out, rows.Err()
 }
 
-// GetLLMCache returns a previously decoded structured LLM response.
+// GetLLMCache returns a retained model result or exact scoped batch manifest.
 func (d *DB) GetLLMCache(key string) (string, bool, error) {
 	var response string
 	err := d.db.QueryRow(`SELECT response_json FROM llm_cache WHERE cache_key = ?`, key).Scan(&response)
@@ -253,7 +253,8 @@ func (d *DB) GetLLMCache(key string) (string, bool, error) {
 	return response, true, nil
 }
 
-// PutLLMCache records a successfully decoded structured LLM response.
+// PutLLMCache records a model artifact. Initial batch manifests use the atomic
+// absent-only operation so they cannot overwrite a completed paid result.
 func (d *DB) PutLLMCache(key, response string) error {
 	_, err := d.db.Exec(`
 		INSERT INTO llm_cache (cache_key, response_json, created_at)
@@ -266,6 +267,19 @@ func (d *DB) PutLLMCache(key, response string) error {
 		return fmt.Errorf("writing LLM cache: %w", err)
 	}
 	return nil
+}
+
+func (d *DB) PutLLMCacheIfAbsent(key, response string) (bool, error) {
+	result, err := d.db.Exec(`INSERT INTO llm_cache(cache_key,response_json,created_at)
+VALUES(?,?,?) ON CONFLICT(cache_key) DO NOTHING`, key, response, time.Now().UTC())
+	if err != nil {
+		return false, fmt.Errorf("reserving LLM artifact: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("reading LLM artifact reservation: %w", err)
+	}
+	return rows == 1, nil
 }
 
 // QuarantinePipelineItem durably records a terminal malformed brief. The

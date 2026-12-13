@@ -38,11 +38,14 @@ func (p *Pipeline) retainAdmissionItems(items []scraper.RawItem) ([]scraper.RawI
 	return items, nil
 }
 
-// collectPaidBatchResults plans only the existing bounded quality/extraction
-// requests. Recover cannot buy new work. Cached performs typed validation and
-// durable cache acceptance before the batch association may be released.
+// collectPaidBatchResults recovers exact retained structured requests, then
+// plans existing bounded quality/extraction requests. It never enters item
+// processing or creates new work. Typed consumption owns final acceptance.
 func (p *Pipeline) collectPaidBatchResults(ctx context.Context, items []scraper.RawItem) error {
 	defer p.releasePrefetch()
+	if err := p.collectPaidStructuredResults(ctx); err != nil {
+		return err
+	}
 	for start := 0; start < len(items); start += prefetchChunkSize {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -91,6 +94,41 @@ func (p *Pipeline) collectPaidBatchResults(ctx context.Context, items []scraper.
 		}
 		if err := collect(plan.extraction, plan.extractionRequests, false); err != nil {
 			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (p *Pipeline) collectPaidStructuredResults(ctx context.Context) error {
+	refs, err := p.db.ListBatchJobReferences()
+	if err != nil {
+		return err
+	}
+	// Production shares one prefetch client across stages. Keep the optional
+	// clients distinct without assuming arbitrary Client values are comparable.
+	clients := map[*llm.PrefetchClient]bool{}
+	add := func(client llm.Client) {
+		if client, ok := client.(*llm.PrefetchClient); ok {
+			clients[client] = true
+		}
+	}
+	add(p.llmClient)
+	if p.grounding != nil {
+		add(p.grounding.llm)
+	}
+	if p.assembler != nil {
+		add(p.assembler.client)
+	}
+	for start := 0; start < len(refs); start += llm.MaxBatchRequests {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var keys []string
+		for _, ref := range refs[start:min(start+llm.MaxBatchRequests, len(refs))] {
+			keys = append(keys, ref.RequestKey)
+		}
+		for client := range clients {
+			client.RecoverStructuredRequests(ctx, keys)
 		}
 	}
 	return ctx.Err()

@@ -439,6 +439,10 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 		return err
 	}
 	chunkCtx := context.WithValue(ctx, sourceRefreshMemoKey{}, sourceRefreshMemo{})
+	var structured *llm.StructuredBatch
+	if p.hasPrefetcher() {
+		chunkCtx, structured = llm.WithStructuredBatch(chunkCtx)
+	}
 	var ready []scraper.RawItem
 	if p.hasPrefetcher() {
 		if err := ctx.Err(); err != nil {
@@ -469,6 +473,7 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 		close(done)
 	}
 	defer func() { cancel(); <-done }()
+	structuredWork := newStructuredBatchWork(p, published)
 	for phase, work := range [][]scraper.RawItem{ready, chunk} {
 		if phase == 1 {
 			<-done
@@ -476,35 +481,18 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 			// waiting. Article bodies already remain enriched in chunk.
 			clear(chunkCtx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo))
 		}
-		for _, item := range work {
-			if err := p.checkPaidAdmission(); err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := p.processItem(chunkCtx, item); err != nil {
-				if errors.Is(err, paidadmission.ErrDeferred) {
-					return err
-				}
-				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-					return ctxErr
-				}
-				p.recordItemProcessingError(item, err)
-			}
-			if p.autoPublish && p.publisher != nil {
-				*published++
-				if *published%flushBatchSize == 0 {
-					if err := p.publisher.Flush(); err != nil {
-						p.logPublicationFailure("bundle flush failed", err)
-					}
-				}
-			}
+		if err := structuredWork.process(chunkCtx, work); err != nil {
+			return err
 		}
 		if phase == 0 && len(ready) > 0 && len(chunk) > 0 && p.autoPublish && p.publisher != nil {
 			if err := p.publisher.Flush(); err != nil {
 				p.logPublicationFailure("ready bundle flush failed", err)
 			}
+		}
+	}
+	if structured != nil {
+		if err := structuredWork.resume(chunkCtx, structured.Flush); err != nil {
+			return err
 		}
 	}
 	if err := p.checkPaidAdmission(); err != nil {

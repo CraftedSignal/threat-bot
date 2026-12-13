@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -46,7 +47,7 @@ func (a *BriefAssembler) RepairRules(ctx context.Context, briefYAML string) (str
 	rules, _ := brief["rules"].([]any)
 	var notes []string
 	repaired := false
-	for _, item := range rules {
+	for ordinal, item := range rules {
 		rule, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -63,7 +64,10 @@ func (a *BriefAssembler) RepairRules(ctx context.Context, briefYAML string) (str
 			continue
 		}
 		title, _ := rule["title"].(string)
-		fixed, attempts, fixedProblems, fixedWarnings, err := a.repairDetection(ctx, rule, append(problems, warnings...))
+		// The parent candidate owns a durable reservation. The exact initial
+		// brief and ordinal distinguish equal-looking rules within that attempt.
+		repairCtx := llm.WithBatchScope(ctx, fmt.Sprintf("rules:%x:%d", sha256.Sum256([]byte(briefYAML)), ordinal))
+		fixed, attempts, fixedProblems, fixedWarnings, err := a.repairDetection(repairCtx, rule, append(problems, warnings...))
 		if err != nil {
 			return briefYAML, notes, err
 		}
@@ -114,10 +118,15 @@ func (a *BriefAssembler) repairDetection(ctx context.Context, rule map[string]an
 			return nil, attempts, []string{fmt.Sprintf("encoding rule for repair: %v", err)}, nil, nil
 		}
 		var reply generatedDetection
-		err = a.client.GenerateStructured(ctx, fmt.Sprintf(ruleRepairPrompt, ruleYAML, "- "+strings.Join(findings, "\n- ")), ruleRepairSystemPrompt, detectionResponseSchema, &reply)
+		attemptCtx := llm.WithBatchScope(ctx, fmt.Sprintf("attempt:%d", attempts))
+		err = a.client.GenerateStructured(attemptCtx, fmt.Sprintf(ruleRepairPrompt, ruleYAML, "- "+strings.Join(findings, "\n- ")), ruleRepairSystemPrompt, detectionResponseSchema, &reply)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return detection, attempts, problems, warnings, ctxErr
+			}
+			var pending *llm.PendingBatchError
+			if errors.As(err, &pending) {
+				return detection, attempts, problems, warnings, err
 			}
 			var finish *llm.FinishReasonError
 			var output *llm.OutputError
@@ -127,7 +136,11 @@ func (a *BriefAssembler) repairDetection(ctx context.Context, rule map[string]an
 			}
 			return detection, attempts, append(problems, fmt.Sprintf("repair call failed: %v", err)), warnings, nil
 		}
-		next := reply.rebuild()
+		next, rebuildErr := reply.rebuild()
+		if rebuildErr != nil {
+			findings = []string{fmt.Sprintf("the previous reply was not a usable detection block: %v", rebuildErr)}
+			continue
+		}
 		if len(next) == 0 {
 			findings = []string{"the previous reply was not a usable detection block: it had no selections or condition"}
 			continue

@@ -6,7 +6,7 @@ Support is best effort. There is no response-time or hosted-service commitment.
 
 | Surface | Current scope |
 | --- | --- |
-| Source builds | Go 1.27.4; default tests are credential-free |
+| Source builds | Go 1.27.5; default tests are credential-free |
 | Local draft workflow | Ollama adapter and example configuration; model/hardware quality is operator-evaluated |
 | Hosted inference | Optional Vertex AI adapter; caller supplies account, permissions, and budget |
 | Publication | Optional GitHub.com feed repository |

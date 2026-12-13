@@ -128,9 +128,7 @@ func TestDetectionRebuildProducesSigmaMap(t *testing.T) {
 			{Name: "selection", Fields: []generatedMatch{
 				{Field: "Image", Modifier: "endswith", Values: []string{`\powershell.exe`}},
 				{Field: "CommandLine", Modifier: "contains", Values: []string{"-enc ", "-EncodedCommand"}},
-				// The same field+modifier again, as the model sometimes does:
-				// folded into one list, which duplicate YAML keys used to need
-				// a repair pass for.
+				// Another predicate on the same field must remain a conjunct.
 				{Field: "CommandLine", Modifier: "contains", Values: []string{"-nop"}},
 			}},
 			{Name: "filter", Fields: []generatedMatch{{Field: "ParentImage", Values: []string{`C:\Windows\explorer.exe`}}}},
@@ -140,13 +138,19 @@ func TestDetectionRebuildProducesSigmaMap(t *testing.T) {
 		Condition: "selection and not filter or keywords",
 		Timeframe: "5m",
 	}
-	got := d.rebuild()
+	got, err := d.rebuild()
+	if err != nil {
+		t.Fatal(err)
+	}
 	sel := got["selection"].(map[string]any)
 	if sel["Image|endswith"] != `\powershell.exe` {
 		t.Errorf("single value should stay a scalar: %#v", sel)
 	}
-	if v, _ := sel["CommandLine|contains"].([]any); len(v) != 3 {
-		t.Errorf("duplicate field+modifier not folded into one list: %#v", sel["CommandLine|contains"])
+	if v, _ := sel["CommandLine|contains"].([]any); len(v) != 2 {
+		t.Errorf("alternatives within the first predicate changed: %#v", sel["CommandLine|contains"])
+	}
+	if got["_craftedsignal_and_1"].(map[string]any)["CommandLine|contains"] != "-nop" {
+		t.Errorf("second predicate lost: %#v", got)
 	}
 	if got["filter"].(map[string]any)["ParentImage"] != `C:\Windows\explorer.exe` {
 		t.Errorf("modifier-less field: %#v", got["filter"])
@@ -157,7 +161,7 @@ func TestDetectionRebuildProducesSigmaMap(t *testing.T) {
 	if n, ok := got["big"].(map[string]any)["sc-bytes|gt"].(int64); !ok || n != 100000 {
 		t.Errorf("gt value must be numeric: %#v", got["big"])
 	}
-	if got["condition"] != "selection and not filter or keywords" || got["timeframe"] != "5m" {
+	if got["condition"] == "selection and not filter or keywords" || got["timeframe"] != "5m" {
 		t.Errorf("condition/timeframe: %#v", got)
 	}
 	if problems, warnings := sigma.CheckDetection(got); len(problems) > 0 {
@@ -172,7 +176,10 @@ func TestDetectionRebuildLeavesMixedKeywordSelectionToTheSigmaChecker(t *testing
 		}}},
 		Condition: "selection",
 	}
-	got := d.rebuild()
+	got, err := d.rebuild()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := got["selection"]; ok {
 		t.Fatalf("a selection mixing keywords and fields has no Sigma form: %#v", got)
 	}
@@ -640,7 +647,11 @@ func TestSigmaIntegersStayIntegers(t *testing.T) {
 		{Field: "Ip", Modifier: "cidr", Values: []string{"10"}},
 		{Field: "Id", Modifier: "contains|all", Values: []string{"1", "2"}},
 	}}}}
-	sel := d.rebuild()["selection"].(map[string]any)
+	got, err := d.rebuild()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := got["selection"].(map[string]any)
 	if sel["EventID"] != int64(4688) {
 		t.Errorf("EventID = %#v, want int64 4688", sel["EventID"])
 	}

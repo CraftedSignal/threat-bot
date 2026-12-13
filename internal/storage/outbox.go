@@ -28,21 +28,26 @@ type OutboxRow struct {
 // UpsertPublishOutbox stores payload as the latest snapshot for id and returns
 // its new sequence number, which is greater than every sequence in the table.
 func (d *DB) UpsertPublishOutbox(id, kind, payload string) (int64, error) {
+	if isAdmissionControl(id, kind) {
+		return 0, errReservedAdmissionControl
+	}
 	var seq int64
 	err := d.db.QueryRow(
 		`INSERT INTO publish_outbox (brief_id, kind, brief_yaml, seq, enqueued_at)
 		 VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publish_outbox), ?)
 		 ON CONFLICT(brief_id) DO UPDATE SET kind = excluded.kind, brief_yaml = excluded.brief_yaml,
 		   seq = excluded.seq, enqueued_at = excluded.enqueued_at
+           WHERE publish_outbox.kind <> ?
 		 RETURNING seq`,
-		id, kind, payload, time.Now().UTC().Format(time.RFC3339Nano),
+		id, kind, payload, time.Now().UTC().Format(time.RFC3339Nano), paidAdmissionKind,
 	).Scan(&seq)
 	return seq, err
 }
 
-// ListPublishOutbox returns every outbox row, oldest first.
+// ListPublishOutbox returns publication data only, oldest first. Reserved
+// control identities stay invisible even when malformed; initialization owns them.
 func (d *DB) ListPublishOutbox() ([]OutboxRow, error) {
-	rows, err := d.db.Query(`SELECT brief_id, kind, seq, enqueued_at, brief_yaml FROM publish_outbox ORDER BY seq`)
+	rows, err := d.db.Query(`SELECT brief_id, kind, seq, enqueued_at, brief_yaml FROM publish_outbox WHERE brief_id<>? AND kind<>? ORDER BY seq`, paidAdmissionID, paidAdmissionKind)
 	if err != nil {
 		return nil, err
 	}
@@ -63,6 +68,23 @@ func (d *DB) ListPublishOutbox() ([]OutboxRow, error) {
 // DeletePublishOutboxIfSeq removes the row for id only while it still carries
 // seq. A newer snapshot buffered meanwhile has a higher seq and is kept.
 func (d *DB) DeletePublishOutboxIfSeq(id string, seq int64) error {
-	_, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id = ? AND seq = ?`, id, seq)
-	return err
+	if id == paidAdmissionID {
+		return errReservedAdmissionControl
+	}
+	result, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id = ? AND seq = ? AND kind<>?`, id, seq, paidAdmissionKind)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n != 0 {
+		return err
+	}
+	var reserved bool
+	if err = d.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM publish_outbox WHERE brief_id=? AND kind=?)`, id, paidAdmissionKind).Scan(&reserved); err != nil {
+		return err
+	}
+	if reserved {
+		return errReservedAdmissionControl
+	}
+	return nil
 }

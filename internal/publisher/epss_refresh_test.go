@@ -2,7 +2,9 @@ package publisher
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
@@ -93,5 +95,22 @@ func TestRefreshSegmentEPSSReadsKEVCatalog(t *testing.T) {
 	}
 	if !slices.Contains(got.PrioritySignals, "kev") {
 		t.Errorf("priority signals %v lack kev", got.PrioritySignals)
+	}
+}
+
+func TestRefreshSegmentEPSSMaintenanceTimestampRemainsMonotonic(t *testing.T) {
+	cache := epssCacheServing(t, "#model_version:v2025.03.14\ncve,epss,percentile\nCVE-2026-1234,0.9,0.99\n")
+	if err := cache.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	previous := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	content := &SegmentContent{Briefs: []BundleBrief{{ID: "monotonic", PublishedAt: "2026-01-01T00:00:00Z", Revision: 2, RevisionHistory: []BundleRevision{{Revision: 2, At: previous.Format(time.RFC3339), Checksum: "sha256:" + strings.Repeat("a", 64), Summary: "Previous", ChangedFields: []string{"summary"}, Maintenance: true}}, CVEs: []BundleCVE{{ID: "CVE-2026-1234", EPSS: 0.1}}}}}
+	if !refreshSegmentEPSS(content, cache, scraper.NewKEVCatalog(), 0.01, NewChangelog()) {
+		t.Fatal("no refresh")
+	}
+	latest := content.Briefs[0].RevisionHistory[1]
+	got, err := time.Parse(time.RFC3339, latest.At)
+	if err != nil || !got.After(previous) {
+		t.Fatalf("maintenance timestamp regressed: previous=%s got=%s err=%v", previous, latest.At, err)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/config"
 	"github.com/craftedsignal/threat-bot/internal/github"
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 func runCheckLLM() {
@@ -129,6 +131,9 @@ func smokeCheckLLMs(parent context.Context, checks []llmCheck, logger *slog.Logg
 		err := llm.SmokeCheck(ctx, check.Client)
 		cancel()
 		if err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return err
+			}
 			if logger != nil {
 				logger.Error("llm smoke check failed", "role", check.Role, "model", check.Model, "duration", time.Since(start).Round(time.Millisecond), "error", err)
 			}
@@ -162,10 +167,11 @@ func newLLMClient(cfg config.LLMConfig, model string) (llm.Client, error) {
 	}
 }
 
-func withBatchPrefetch(cfg config.LLMConfig, model string, live llm.Client, logger *slog.Logger) (llm.Client, error) {
+func withBatchPrefetch(cfg config.LLMConfig, model string, live llm.Client, logger *slog.Logger, gate *paidadmission.Gate) (llm.Client, error) {
 	runner, err := llm.NewVertexBatch(cfg.Project, cfg.Location, model, cfg.Batch.Bucket, cfg.Batch.PollInterval, cfg.Batch.MaxWait, logger)
 	if err != nil {
 		return nil, err
 	}
-	return llm.NewPrefetchClient(live, runner, llm.MaxBatchRequests, logger).WithMinPrompts(cfg.Batch.MinPrompts), nil
+	runner.WithPaidAdmission(gate)
+	return llm.NewPrefetchClient(live, runner, llm.MaxBatchRequests, logger).WithMinPrompts(cfg.Batch.MinPrompts).WithPaidAdmission(gate), nil
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"gopkg.in/yaml.v3"
@@ -145,8 +146,22 @@ func (p *Pipeline) mergeSameIncidentAssembledProductBrief(ctx context.Context, b
 			item.Source,
 			item.URL,
 		)
+		if reserve, ok := ctx.Value(finalizationReservationKey{}).(func() error); ok {
+			if err := reserve(); err != nil {
+				return false, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := p.checkPaidAdmission(); err != nil {
+			return false, err
+		}
 		var decision sameIncidentLLMResponse
-		if err := p.llmClient.GenerateJSON(ctx, prompt, sameIncidentSystemPrompt, &decision); err != nil {
+		if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "same_incident_decision"}), prompt, sameIncidentSystemPrompt, &decision); err != nil {
+			if errors.Is(err, paidadmission.ErrDeferred) {
+				return false, err
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return false, ctxErr
 			}

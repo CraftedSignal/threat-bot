@@ -387,7 +387,11 @@ func (b generatedBrief) rulesDocument() ([]any, error) {
 			return nil, err
 		}
 		pruneEmpty(m)
-		m["detection"] = rule.Detection.rebuild()
+		detection, err := rule.Detection.rebuild()
+		if err != nil {
+			return nil, fmt.Errorf("rule %q detection: %w", rule.Title, err)
+		}
+		m["detection"] = detection
 		tests := map[string]any{}
 		stringOnly := rule.Detection.stringOnlyFields()
 		if cases := rebuildTestCases(rule.Tests.Positive, stringOnly); len(cases) > 0 {
@@ -441,15 +445,22 @@ func isEmptyValue(v any) bool {
 
 // rebuild turns the explicit-key form back into a Sigma detection map:
 // selection name -> {field|modifier: value(s)}, plus condition and timeframe.
-// Repeated selection names and repeated field+modifier keys are folded into
-// one entry whose values are combined, which is what the old duplicate-key
-// repair did for hand-written YAML. A selection mixing keyword matches and
+// Values WITHIN one field predicate are alternatives. Repeated field+modifier
+// predicates are conjuncts: give each another selection and bind the original
+// name to their conjunction, rather than flattening groups into a broader OR.
+// A selection mixing keyword matches and
 // field matches has no Sigma form; it is left out so the condition's reference
 // to it is reported by the Sigma checker, which sends the rule to repair.
-func (d generatedDetection) rebuild() map[string]any {
+func (d generatedDetection) rebuild() (map[string]any, error) {
 	out := map[string]any{}
 	selections := map[string]map[string][]any{}
 	keywords := map[string][]any{}
+	bindings := map[string][]string{}
+	usedNames := map[string]bool{}
+	for _, sel := range d.Selections {
+		usedNames[strings.TrimSpace(sel.Name)] = true
+	}
+	helpers := 0
 	var order []string
 	for _, sel := range d.Selections {
 		name := strings.TrimSpace(sel.Name)
@@ -458,6 +469,7 @@ func (d generatedDetection) rebuild() map[string]any {
 		}
 		if _, seen := selections[name]; !seen {
 			selections[name] = map[string][]any{}
+			bindings[name] = []string{name}
 			order = append(order, name)
 		}
 		for _, match := range sel.Fields {
@@ -472,7 +484,22 @@ func (d generatedDetection) rebuild() map[string]any {
 			if modifier := strings.Trim(strings.TrimSpace(match.Modifier), "|"); modifier != "" {
 				key += "|" + modifier
 			}
-			selections[name][key] = append(selections[name][key], sigmaValues(key, match.Values)...)
+			if _, repeated := selections[name][key]; repeated {
+				var helper string
+				for {
+					helpers++
+					helper = fmt.Sprintf("_craftedsignal_and_%d", helpers)
+					if !usedNames[helper] {
+						break
+					}
+				}
+				usedNames[helper] = true
+				selections[helper] = map[string][]any{key: sigmaValues(key, match.Values)}
+				bindings[name] = append(bindings[name], helper)
+				order = append(order, helper)
+			} else {
+				selections[name][key] = sigmaValues(key, match.Values)
+			}
 		}
 	}
 	for _, name := range order {
@@ -499,13 +526,24 @@ func (d generatedDetection) rebuild() map[string]any {
 			}
 		}
 	}
-	if condition := strings.TrimSpace(d.Condition); condition != "" {
+	condition := strings.TrimSpace(d.Condition)
+	if helpers > 0 && condition == "" {
+		return nil, fmt.Errorf("repeated Sigma fields require an explicit condition")
+	}
+	if condition != "" {
+		if helpers > 0 {
+			var err error
+			condition, err = rebindSigmaCondition(condition, bindings)
+			if err != nil {
+				return nil, err
+			}
+		}
 		out["condition"] = condition
 	}
 	if timeframe := strings.TrimSpace(d.Timeframe); timeframe != "" {
 		out["timeframe"] = timeframe
 	}
-	return out
+	return out, nil
 }
 
 // stringOnlyModifiers are the Sigma modifiers that match text. A value under

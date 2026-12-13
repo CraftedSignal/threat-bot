@@ -79,8 +79,8 @@ func TestVertexBatchRecoveryBelowMinimumStillBlocksDuplicateLiveCall(t *testing.
 	}
 }
 
-// A completed but unusable result must permit a fresh live call, rather than hold forever.
-func TestVertexBatchPartialResultReleasesOnlyTerminalMissingRequests(t *testing.T) {
+// Missing paid answers require review; returned answers remain available.
+func TestVertexBatchPartialResultHoldsOnlyTerminalMissingRequests(t *testing.T) {
 	api := &fakeBatchAPI{states: []string{jobPartiallySucceeded}}
 	batch, stop := newTestBatch(api, time.Millisecond, time.Second)
 	defer stop()
@@ -89,14 +89,15 @@ func TestVertexBatchPartialResultReleasesOnlyTerminalMissingRequests(t *testing.
 	good := Request{Prompt: "good", JSON: true}
 	bad := Request{Prompt: "FAIL", JSON: true}
 	answers, err := batch.run(context.Background(), []Request{good, bad})
-	if err != nil || len(answers) != 1 {
+	var review *BatchReviewError
+	if !errors.As(err, &review) || review.Reason != "terminal_output_unavailable" || len(answers) != 1 {
 		t.Fatalf("partial results=%v err=%v", answers, err)
 	}
 	if _, ok, _ := store.GetBatchJob(persistentRequestKey("gemini-test", good)); !ok {
 		t.Fatal("unconsumed good result lost durable association")
 	}
-	if _, ok, _ := store.GetBatchJob(persistentRequestKey("gemini-test", bad)); ok {
-		t.Fatal("terminal missing result blocks live fallback")
+	if ref, ok, _ := store.GetBatchJob(persistentRequestKey("gemini-test", bad)); !ok || ref != "review:terminal_output_unavailable:"+fakeJobName {
+		t.Fatal("terminal missing result lost its paid-job guard")
 	}
 }
 

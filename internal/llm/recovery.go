@@ -46,6 +46,9 @@ func (b *VertexBatch) recover(ctx context.Context, reqs []Request) (map[string]s
 	return b.runRecoverable(ctx, reqs, false)
 }
 func (b *VertexBatch) runRecoverable(ctx context.Context, reqs []Request, allowCreate bool) (map[string]string, error) {
+	if checkGate(b.admission) != nil {
+		allowCreate = false
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -162,26 +165,25 @@ func (b *VertexBatch) awaitStored(ctx context.Context, name string, reqs []Reque
 		}
 		switch job.State {
 		case jobSucceeded, jobPartiallySucceeded, jobFailed, jobCancelled, jobExpired:
-			answers := map[string]string{}
-			if job.OutputInfo.GCSOutputDirectory != "" {
-				var err error
-				answers, err = b.collect(ctx, &job, wantedRequests(reqs))
-				if err != nil {
-					return answers, pendingRequests(reqs, err)
-				}
+			answers, err := b.collect(ctx, &job, wantedRequests(reqs))
+			var unavailable *batchOutputUnavailableError
+			if err != nil && !errors.As(err, &unavailable) {
+				return answers, pendingRequests(reqs, err)
 			}
 			// Successful associations remain until a typed, validated result is cached.
-			// Terminal requests without output can safely fall back to the live model.
-			var missing []string
+			// Unanswered paid requests retain their exact job in a durable review hold.
+			var missing []Request
 			for _, r := range reqs {
 				if _, ok := answers[requestKey(r.vertexRequest())]; !ok {
-					missing = append(missing, persistentRequestKey(b.model, r))
+					missing = append(missing, r)
 				}
 			}
 			if len(missing) > 0 {
-				if err := updateOwnedBatchReference(b.store, missing, name, ""); err != nil {
-					return answers, pendingRequests(reqs, err)
+				if unavailable == nil {
+					unavailable = &batchOutputUnavailableError{}
 				}
+				_, holdErr := b.requireTerminalOutputReview(ctx, name, &job, missing, unavailable)
+				return answers, holdErr
 			}
 			return answers, nil
 		}

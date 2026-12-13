@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "name": "CraftedSignal standard Hugo source derivative",
+  "upstream": {
+    "repository": "https://github.com/gohugoio/hugo",
+    "tag": "v0.171.2",
+    "commit": "42c26b4d674fb08f10b3d1758cf17bbc9af6a4ef",
+    "archive_url": "https://codeload.github.com/gohugoio/hugo/tar.gz/42c26b4d674fb08f10b3d1758cf17bbc9af6a4ef",
+    "archive_sha256": "da3f2d83e68b7ca1b7b85a2413a326c3f06954c82bdc997681c50c74a27729db",
+    "archive_bytes": 12356621,
+    "module_sum": "h1:iMw6vYNCTHwfOdaBv+H1rLDywRVJIHLZeBoYC+saMl8=",
+    "module_go_mod_sum": "h1:AcESIWkYaI35HFJb85UFatgpPce8Z6ROQbY5sfyTB/I="
+  },
+  "build": {
+    "go_version": "go1.27.5",
+    "cgo_enabled": "0",
+    "tags": [],
+    "target": "linux/amd64",
+    "goamd64": "v1",
+    "trimpath": true,
+    "buildvcs": false,
+    "vendor_info": "craftedsignal-secure-source-42c26b4d674f",
+    "release_ldflags": "-s -w -X github.com/gohugoio/hugo/common/hugo.vendorInfo=craftedsignal-secure-source-42c26b4d674f",
+    "command_surface": "standard rendering-only; withdeploy omitted; external Sass tool not bundled; pinned site uses separately pinned PostCSS"
+  },
+  "modules": {
+    "golang.org/x/net": "v0.64.0",
+    "golang.org/x/crypto": "v0.60.0",
+    "github.com/spf13/afero": "v1.16.1",
+    "go.opentelemetry.io/otel": "v1.47.0",
+    "go.opentelemetry.io/otel/log": "v1.47.0",
+    "go.opentelemetry.io/otel/metric": "v1.47.0",
+    "go.opentelemetry.io/otel/trace": "v1.47.0",
+    "go.opentelemetry.io/otel/sdk": "v1.47.0",
+    "go.opentelemetry.io/otel/sdk/metric": "v1.47.0"
+  },
+  "checksums": {
+    "upstream_go_mod_sha256": "fdb7eac0c1d8e335ff9cfa3252602fdf6c2c05da8c7069b14b68328641424ef6",
+    "upstream_go_sum_sha256": "09aa4e4854ab3e0c43eca29703112137213d0033c9f51e8147a54eef5a580560",
+    "derived_go_mod_sha256": "2a1687c4a1eb19381535f264579c5bcf54166b3f4b3f949facff2ab50c7f7d43",
+    "derived_go_sum_sha256": "84d38126d10c0c8a98a600b472ba208564746d1c2a929351b62e3c6f36f15d25",
+    "dependency_patch_sha256": "bfe1e7c0af7a6d03914e9827be6c9d9ff59d5b9bd06072e391d13daffa09fb64",
+    "derived_source_tree_sha256": "3a7e83c0935066416d7d6723f206e0b7f02161b46c1121b7edda16ecb5804b7f"
+  },
+  "verification": {
+    "same_host_reference_linux_sha256": "1cbcfba2f5946d46ba56d75fa8197e8d7e4bca5e60060b71875a8612e9a55f1d",
+    "same_host_reference_audit_sha256": "a83a464937389998d0af9401b1430f08ba00779e98a5e8f379806d554aedb29b",
+    "reference_limit": "Darwin/arm64 Go1.27.5 cross compilation and clean-directory replay; not a cross-host binary hash requirement. Root must separately pin and verify its Linux Go compiler artifact/base digest.",
+    "govulncheck": "v1.11.0",
+    "database_last_modified": "2026-12-11T21:51:05Z",
+    "audit_release_source_finding_records": 0,
+    "source_advisory_fix_ancestors": [
+      "d303c2dc352f0e7485c7c732baa142b28abfb6f4",
+      "2b02436fc186c6bde16145c5c025a3ea08fe9872",
+      "00cb622b94971a98a1311277bfa40e09944d7e2c",
+      "bfcb61116c199aa29f4e0010c92078e0262bfa44"
+    ],
+    "source_advisories": "All29 published upstream Hugo advisories reviewed; patched_versions are <=v0.171.2. Linux-relevant new source fixes are ancestor-verified. Windows directory-junction advisory is outside Linux/Darwin platform."
+  }
+}

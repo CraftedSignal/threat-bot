@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"github.com/craftedsignal/threat-bot/pkg/mitre"
 	feedcontract "github.com/craftedsignal/threat-bot/pkg/publicfeed"
 	"gopkg.in/yaml.v3"
@@ -612,6 +613,10 @@ func preserveExistingPublicIdentity(incoming BundleBrief, existing []byte) (Bund
 
 // putMarkdownFile uploads raw bytes to the GitHub Contents API.
 func (p *Publisher) putMarkdownFile(path string, content []byte, sha, message string) error {
+	if p.backend == "gcs" {
+		_, err := p.stageStorageFile(path, content)
+		return err
+	}
 	if p.publication != nil {
 		_, err := p.stageGitFile(path, content)
 		return err
@@ -684,6 +689,9 @@ func (s *backfillSelection) missing() []string {
 // A directory-listed segment is required input for a complete maintenance
 // pass. Treat a concurrent deletion just like a read/decryption failure.
 func (p *Publisher) readMaintenanceSegment(path string) (*SegmentContent, error) {
+	if _, err := feedsegment.Parse(strings.TrimPrefix(path, "output/")); err != nil {
+		return nil, err
+	}
 	raw, _, err := p.fetchJSONFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -702,6 +710,9 @@ func (p *Publisher) readMaintenanceSegment(path string) (*SegmentContent, error)
 // BackfillMarkdown, limited to the requested slugs or immutable brief IDs.
 // An empty selection keeps the original full-corpus behavior.
 func (p *Publisher) BackfillMarkdownSlugs(slugs []string) error {
+	if p.backend == "gcs" {
+		return p.backfillStorageMarkdown(slugs)
+	}
 	selection := newBackfillSelection(slugs)
 	entries, err := p.listDir("output/briefs")
 	if err != nil {
@@ -869,11 +880,17 @@ func (p *Publisher) publishBriefMarkdown(b BundleBrief) error {
 		// be a no-op commit. Skip it. Saves the API call, the commit,
 		// and (for backfill runs) one Site Deploy trigger.
 		if sha != "" && sha == gitBlobSHA(md) {
-			return nil
+			return p.captureNoticeProjection(b.ID, path, md)
 		}
 		err := p.putMarkdownFile(path, md, sha, msg)
 		if err == nil {
-			p.afterPublicationCommit(func() { p.notePublicBriefPushed(rendered, time.Now()) })
+			if err := p.captureNoticeProjection(b.ID, path, md); err != nil {
+				return err
+			}
+			// Publication metadata needs only identity/date; retaining rendered here
+			// would keep every paid body alive until the operation commits.
+			publicIdentity := BundleBrief{ID: rendered.ID, PublishedAt: rendered.PublishedAt}
+			p.afterPublicationCommit(func() { p.notePublicBriefPushed(publicIdentity, time.Now()) })
 			return nil
 		}
 		lastErr = err

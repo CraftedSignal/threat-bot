@@ -149,3 +149,33 @@ func TestBriefPublisherOrNilKeepsNilPublishersNil(t *testing.T) {
 		t.Fatalf("typed nil publisher leaked into the interface: %#v", got)
 	}
 }
+
+func TestGCSManualNotifySendAndForceFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(file, []byte("db:\n  path: "+filepath.Join(dir, "state.db")+"\npublish:\n  backend: gcs\n  site_url: https://feed.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := flagConfig
+	flagConfig = file
+	defer func() { flagConfig = previous }()
+	db, err := storage.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateDraft(&storage.Draft{ID: "d", Status: storage.StatusApproved, BriefYAML: notifyDraftYAML, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runDraftsNotifyUpdate(context.Background(), db, []string{"--id", "d", "--summary", "exploited", "--send", "--force"}, &out); err == nil || !strings.Contains(err.Error(), "GCS manual") {
+		t.Fatalf("GCS force bypassed durable path: %v", err)
+	}
+	draft, _ := db.GetDraft("d")
+	if draft.LastL3Dispatch != nil {
+		t.Fatal("failed closed send stamped acceptance")
+	}
+	if err := runDraftsNotifyUpdate(context.Background(), db, []string{"--id", "d", "--summary", "exploited"}, &out); err != nil || !strings.Contains(out.String(), "Preview only") {
+		t.Fatalf("local preview broke: %v", err)
+	}
+}

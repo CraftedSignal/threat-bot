@@ -220,3 +220,36 @@ func TestPublishingCredentialSetupFailsBeforeDatabaseCreation(t *testing.T) {
 		})
 	}
 }
+
+func TestGCSRealCLIConfigPreflightIgnoresObsoleteApp(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	for _, github := range []string{"", "github: {app_id: 123}\n", "github: {installation_id: 456}\n"} {
+		t.Run(strings.TrimSpace(github), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			dbPath := filepath.Join(dir, "must-not-exist.db")
+			body := fmt.Sprintf("db: {path: %q}\nllm: {provider: ollama, model: fixture}\npipeline: {auto_publish: true}\n%spublish: {backend: gcs, object_bucket: test-feed, site_url: 'https://example.org', feed_public_key: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}\n", dbPath, github)
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			previous := flagConfig
+			flagConfig = path
+			defer func() { flagConfig = previous }()
+			for _, command := range []struct {
+				name string
+				args []string
+			}{{"run", nil}, {"bundle", []string{"publish-stix"}}, {"drafts", []string{"approve", "--publish", "fixture"}}, {"digests", []string{"generate", "--publish"}}} {
+				if err := validateCommandConfig(command.name, command.args); err != nil {
+					t.Errorf("%s actual preflight: %v", command.name, err)
+				}
+			}
+			output, err := fixtureCLI(path, "config", "validate", "--command", "bundle")
+			if err != nil || !strings.Contains(string(output), "Configuration valid") {
+				t.Errorf("real CLI failed GCS preflight: %v %s", err, output)
+			}
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("offline preflight created database: %v", err)
+			}
+		})
+	}
+}

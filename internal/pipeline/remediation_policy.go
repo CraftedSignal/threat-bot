@@ -67,7 +67,10 @@ func releaseBoundRemediationGuidance(primary primaryRecordFacts) string {
 			if !endpointEntryUnambiguous(fact.CVEID, primary) {
 				continue
 			}
-			branchScoped = true
+			// An open semver range has no narrower branch; Python ranges do.
+			if len(entry.Versions) == 0 || !strings.EqualFold(strings.TrimSpace(entry.Versions[0].VersionType), "semver") {
+				branchScoped = true
+			}
 		}
 		product := strings.TrimSpace(fact.Product)
 		if product == "" {

@@ -15,6 +15,12 @@ func migrateProcessingState(db *sql.DB) error {
  CREATE TABLE IF NOT EXISTS seen_evidence (source_id TEXT PRIMARY KEY, evidence_key TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS seen_revisions (source_id TEXT PRIMARY KEY, revision TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS publication_intents (draft_id TEXT PRIMARY KEY REFERENCES drafts(id), brief_yaml TEXT NOT NULL, claim_key TEXT NOT NULL DEFAULT '', complete_draft INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS batch_recovery_audit (
+ request_key TEXT PRIMARY KEY, source_id TEXT NOT NULL, original_reference TEXT NOT NULL,
+ intent TEXT NOT NULL, plan_sha256 TEXT NOT NULL, plan_json TEXT NOT NULL,
+ approval_json TEXT NOT NULL, created_at TEXT NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS batch_recovery_audit_no_update BEFORE UPDATE ON batch_recovery_audit BEGIN SELECT RAISE(ABORT, 'batch recovery audit is append-only'); END;
+ CREATE TRIGGER IF NOT EXISTS batch_recovery_audit_no_delete BEFORE DELETE ON batch_recovery_audit BEGIN SELECT RAISE(ABORT, 'batch recovery audit is append-only'); END;
  `)
 	return err
 }
@@ -202,6 +208,9 @@ func (d *DB) CreateDraftWithPublication(draft *Draft, claim string) error {
 	if err = insertPublicationIntent(tx, draft.ID, draft.BriefYAML, claim, true); err != nil {
 		return err
 	}
+	if err = d.captureEditorialNotice(tx, draft.ID, draft.BriefYAML); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -238,10 +247,16 @@ func (d *DB) PruneProcessingArtifacts(now time.Time) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ?", now.Add(-30*24*time.Hour)); err != nil {
+	// A typed parent report can be consumed before its dependent correction
+	// finishes. Preserve those scoped artifacts while the source checkpoint
+	// remains unresolved, even after the parent's remote association clears.
+	const prunableCache = "cache_key NOT IN (SELECT request_key FROM llm_batch_jobs) AND COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json,'$.source_id') END,'') NOT IN (SELECT source_id FROM processing_checkpoints WHERE source_id<>'')"
+	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ? AND "+prunableCache, now.Add(-30*24*time.Hour)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE cache_key IN (SELECT cache_key FROM llm_cache ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)"); err != nil {
+	// An unresolved paid key can contain its exact input manifest or a result
+	// awaiting typed acceptance. Neither may expire and reopen paid work.
+	if _, err := tx.Exec("DELETE FROM llm_cache WHERE cache_key IN (SELECT cache_key FROM llm_cache WHERE " + prunableCache + " ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM processing_history WHERE created_at < ?", now.Add(-90*24*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {

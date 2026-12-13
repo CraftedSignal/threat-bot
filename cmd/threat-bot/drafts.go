@@ -20,7 +20,7 @@ import (
 
 func handleDrafts(db *storage.DB, pub *publisher.Publisher, args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: threat-bot drafts <list|find|show|approve|reject|amend|republish|retire-duplicates|notify-update>")
+		fmt.Fprintln(os.Stderr, "Usage: threat-bot drafts <list|find|show|approve|reject|amend|republish|retire-duplicates|notify-update|notifications>")
 		os.Exit(1)
 	}
 
@@ -569,9 +569,27 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 		os.Exit(1)
 	}
 
+	approve := func(draft *storage.Draft) error {
+		if *publish && pub.IsGCS() {
+			if err := pub.ValidatePublication(draft.BriefYAML); err != nil {
+				return err
+			}
+			return db.ApproveDraftWithPublication(draft.ID, draft.BriefYAML)
+		}
+		return db.UpdateDraftStatus(draft.ID, storage.StatusApproved, "")
+	}
 	var published int
 	bufferForPublish := func(id, briefYAML string) {
-		if err := pub.Publish(briefYAML); err != nil {
+		var err error
+		if pub.IsGCS() {
+			err = pub.PublishDraft(briefYAML, id, "")
+			if err == nil {
+				err = db.DeletePublicationIntent(id, briefYAML)
+			}
+		} else {
+			err = pub.Publish(briefYAML)
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "error buffering %s for publish: %v\n", id, err)
 			return
 		}
@@ -599,7 +617,7 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 				fmt.Fprintf(os.Stderr, "error fetching draft %s: %v\n", id, err)
 				continue
 			}
-			if err := db.UpdateDraftStatus(d.ID, storage.StatusApproved, ""); err != nil {
+			if err := approve(d); err != nil {
 				fmt.Fprintf(os.Stderr, "error approving %s: %v\n", d.ID, err)
 				continue
 			}
@@ -621,17 +639,17 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 		}
 
 		for _, id := range remaining {
-			if err := db.UpdateDraftStatus(id, storage.StatusApproved, ""); err != nil {
-				fmt.Fprintf(os.Stderr, "error approving %s: %v\n", id, err)
-				continue
-			}
-			fmt.Printf("Approved: %s\n", id)
-
 			draft, err := db.GetDraft(id)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error fetching draft %s: %v\n", id, err)
 				continue
 			}
+			if err := approve(draft); err != nil {
+				fmt.Fprintf(os.Stderr, "error approving %s: %v\n", id, err)
+				continue
+			}
+			fmt.Printf("Approved: %s\n", id)
+
 			harvestGoldenExamples(db, draft.BriefYAML, draft.Source)
 
 			if *publish {

@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
 // MaxBatchRequests bounds the requests and cached responses held per pipeline chunk.
@@ -28,6 +30,11 @@ const (
 	// instead of buffered.
 	maxBatchLine   = 1 << 20
 	maxBatchAnswer = 64 << 10
+	// Structured generations retain the online 65,536-token request cap. Their
+	// responses can exceed the legacy JSON answer limit; bound the wire line and
+	// retain a typed failure rather than silently losing an oversized answer.
+	maxStructuredBatchLine   = 8 << 20
+	maxStructuredBatchAnswer = 1 << 20
 	// maxBatchObjects bounds how many output files one job is read from.
 	maxBatchObjects = 1000
 	// maxBatchResponse bounds the JSON bodies read from the job and listing APIs.
@@ -58,6 +65,7 @@ type VertexBatch struct {
 	httpClient   *http.Client
 	logger       *slog.Logger
 	store        BatchJobStore
+	admission    *paidadmission.Gate
 }
 
 var _ batchRunner = (*VertexBatch)(nil)
@@ -86,6 +94,7 @@ func NewVertexBatch(project, location, model, bucket string, pollInterval, maxWa
 
 type batchJob struct {
 	Name        string    `json:"name"`
+	Model       string    `json:"model"`
 	DisplayName string    `json:"displayName"`
 	CreateTime  time.Time `json:"createTime"`
 	State       string    `json:"state"`
@@ -95,6 +104,20 @@ type batchJob struct {
 	OutputInfo struct {
 		GCSOutputDirectory string `json:"gcsOutputDirectory"`
 	} `json:"outputInfo"`
+}
+
+// Only a confirmed missing output is terminal for automatic recovery. Other
+// read failures retain their underlying error and remain retryable.
+type batchOutputUnavailableError struct {
+	statusCode           int
+	directoryUnavailable bool
+}
+
+func (e *batchOutputUnavailableError) Error() string {
+	if e.directoryUnavailable {
+		return "terminal batch job has no usable output directory"
+	}
+	return "terminal batch job has no output available"
 }
 
 type batchJobRequest struct {
@@ -121,9 +144,37 @@ type batchOutputConfig struct {
 // run answers reqs in one batch job and returns the answer text by request
 // key. Requests that fail inside the job are left out of the result.
 func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]string, error) {
+	return b.runNewChecked(ctx, reqs, nil)
+}
+
+func (b *VertexBatch) runNewChecked(ctx context.Context, reqs []Request, beforeCreate func(context.Context) error) (map[string]string, error) {
 	ctx = withBatchCallMetadata(ctx, reqs)
 	ctx, stop := context.WithTimeout(ctx, b.maxWait)
 	defer stop()
+	job, err := b.submitNewChecked(ctx, reqs, beforeCreate)
+	if err != nil {
+		return nil, err
+	}
+	if b.store != nil {
+		return b.awaitStored(ctx, job.Name, reqs)
+	}
+	job, err = b.wait(ctx, job.Name)
+	if err != nil {
+		return nil, err
+	}
+	return b.collect(ctx, job, wantedRequests(reqs))
+}
+
+// submitNew reserves creation before the non-retried provider POST, then saves
+// its association. Submission is separate from collecting/accepting answers.
+func (b *VertexBatch) submitNew(ctx context.Context, reqs []Request) (*batchJob, error) {
+	return b.submitNewChecked(ctx, reqs, nil)
+}
+
+func (b *VertexBatch) submitNewChecked(ctx context.Context, reqs []Request, beforeCreate func(context.Context) error) (*batchJob, error) {
+	if err := checkGate(b.admission); err != nil {
+		return nil, err
+	}
 	inputs := make([]vertexRequest, 0, len(reqs))
 	want := make(map[string]struct{}, len(reqs))
 	for _, r := range reqs {
@@ -146,6 +197,9 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 	if err := b.upload(ctx, inputObject, inputs); err != nil {
 		return nil, fmt.Errorf("uploading batch input: %w", err)
 	}
+	if err := checkGate(b.admission); err != nil {
+		return nil, err
+	}
 	if b.store != nil {
 		if claimer, ok := b.store.(BatchJobClaimer); ok {
 			claimed, err := claimer.ClaimBatchJob(b.requestKeys(reqs), creationIntentPrefix+id)
@@ -159,7 +213,14 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 	// No create request has been attempted yet. A cancellation observed at this
 	// boundary is demonstrably unsent, so release only our exact owned intent.
 	// After entering create, transport cancellation is ambiguous and stays held.
-	if err := ctx.Err(); err != nil {
+	boundaryErr := ctx.Err()
+	if boundaryErr == nil {
+		boundaryErr = checkGate(b.admission)
+	}
+	if boundaryErr == nil && beforeCreate != nil {
+		boundaryErr = beforeCreate(ctx)
+	}
+	if err := boundaryErr; err != nil {
 		if b.store != nil {
 			if cleanup := swapBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, ""); cleanup != nil {
 				return nil, pendingRequests(reqs, errors.Join(err, cleanup))
@@ -169,6 +230,16 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 	}
 	job, err := b.create(ctx, id, "gs://"+b.bucket+"/"+inputObject, "gs://"+b.bucket+"/"+outputPrefix)
 	if err != nil {
+		// The guarded HTTP boundary refused before sending a create. This is
+		// known unsent, unlike a transport failure after entering the request.
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			if b.store != nil {
+				if cleanup := swapBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, ""); cleanup != nil {
+					return nil, pendingRequests(reqs, errors.Join(err, cleanup))
+				}
+			}
+			return nil, err
+		}
 		if b.store != nil {
 			var he *HTTPError
 			if errors.As(err, &he) && he.StatusCode >= 400 && he.StatusCode < 500 {
@@ -187,13 +258,8 @@ func (b *VertexBatch) runNew(ctx context.Context, reqs []Request) (map[string]st
 		if err := updateOwnedBatchReference(b.store, b.requestKeys(reqs), creationIntentPrefix+id, job.Name); err != nil {
 			return nil, pendingRequests(reqs, err)
 		}
-		return b.awaitStored(ctx, job.Name, reqs)
 	}
-	job, err = b.wait(ctx, job.Name)
-	if err != nil {
-		return nil, err
-	}
-	return b.collect(ctx, job, want)
+	return job, nil
 }
 
 func newJobID() (string, error) {
@@ -229,6 +295,9 @@ func (w *countWriter) Write(p []byte) (int, error) {
 // size is counted in a first pass so the upload carries a Content-Length
 // instead of relying on chunked encoding.
 func (b *VertexBatch) upload(ctx context.Context, object string, inputs []vertexRequest) error {
+	if err := checkGate(b.admission); err != nil {
+		return err
+	}
 	var size countWriter
 	if err := writeBatchInput(&size, inputs); err != nil {
 		return err
@@ -248,6 +317,9 @@ func (b *VertexBatch) upload(ctx context.Context, object string, inputs []vertex
 	req.Header.Set("Content-Type", "application/jsonl")
 
 	// Not retried: the streamed body cannot be replayed.
+	if err := checkGate(b.admission); err != nil {
+		return err
+	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return &RequestError{Err: err}
@@ -279,7 +351,7 @@ func (b *VertexBatch) create(ctx context.Context, id, inputURI, outputPrefix str
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/locations/%s/batchPredictionJobs", b.host(), b.project, b.location)
 	var job batchJob
 	// Not retried: a create that failed in flight may still have started a job.
-	if err := b.call(ctx, http.MethodPost, endpoint, payload, false, &job); err != nil {
+	if err := b.call(withPaidAdmission(ctx, b.admission), http.MethodPost, endpoint, payload, false, &job); err != nil {
 		return nil, err
 	}
 	if job.Name == "" {
@@ -377,7 +449,14 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 	if retry {
 		resp, err = retryDo(b.httpClient, req)
 	} else {
-		resp, err = b.httpClient.Do(req)
+		if err = checkPaidAdmission(ctx); err != nil {
+			return err
+		}
+		// A 307/308 redirect would replay a POST even without retryDo. Creation
+		// has an unknown-paid-work boundary, so retain the original response.
+		client := *b.httpClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err = client.Do(req)
 	}
 	if err != nil {
 		return &RequestError{Err: err}
@@ -390,10 +469,21 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 	if out == nil {
 		return nil
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBatchResponse)).Decode(out); err != nil {
+	if err := readBatchMetadata(resp.Body, out); err != nil {
 		return fmt.Errorf("decoding provider metadata: %w", &RequestError{Err: err})
 	}
 	return nil
+}
+
+func readBatchMetadata(r io.Reader, out any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBatchResponse+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxBatchResponse {
+		return fmt.Errorf("provider metadata exceeds %d bytes", maxBatchResponse)
+	}
+	return json.Unmarshal(raw, out)
 }
 
 // collect reads every .jsonl file the job wrote and keeps the answers to the
@@ -403,28 +493,42 @@ func (b *VertexBatch) collect(ctx context.Context, job *batchJob, want map[strin
 	dir := job.OutputInfo.GCSOutputDirectory
 	bucket, prefix, ok := parseGCSURI(dir)
 	if !ok {
-		return nil, fmt.Errorf("batch job has no usable output directory")
+		return nil, &batchOutputUnavailableError{directoryUnavailable: true}
 	}
 	objects, err := b.list(ctx, bucket, prefix+"/")
 	if err != nil {
+		if status, ok := HTTPStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+			return nil, &batchOutputUnavailableError{statusCode: status}
+		}
 		return nil, fmt.Errorf("listing batch output: %w", err)
 	}
 	if len(objects) == 0 {
-		return nil, fmt.Errorf("batch job %s wrote no output under %s", job.Name, dir)
+		return nil, &batchOutputUnavailableError{}
 	}
 
 	answers := make(map[string]string, len(want))
 	var tally batchTally
+	var unavailable *batchOutputUnavailableError
 	for _, object := range objects {
 		t, err := b.download(ctx, bucket, object, want, answers)
 		if err != nil {
+			if status, ok := HTTPStatus(err); ok && (status == http.StatusNotFound || status == http.StatusGone) {
+				unavailable = &batchOutputUnavailableError{statusCode: status}
+				continue
+			}
 			return nil, fmt.Errorf("reading batch output %s: %w", object, err)
 		}
 		tally.add(t)
 	}
+	if unavailable != nil {
+		b.logger.Warn("batch output object unavailable", "job", job.Name, "http_status", unavailable.statusCode)
+	}
 	if tally.failed > 0 || tally.unmatched > 0 || tally.malformed > 0 || len(answers) < len(want) {
-		b.logger.Warn("batch job output incomplete or unmatched; unanswered requests run live", "job", job.Name,
+		b.logger.Warn("batch job output incomplete or unmatched", "job", job.Name,
 			"requested", len(want), "answered", len(answers), "failed", tally.failed, "unmatched", tally.unmatched, "malformed", tally.malformed)
+	}
+	if unavailable != nil {
+		return answers, unavailable
 	}
 	return answers, nil
 }
@@ -528,7 +632,8 @@ func (l batchOutputLine) failed() bool {
 // answer to every request in want under its key. The key is recomputed from the
 // echoed request, never from raw bytes, because the echo does not keep the key
 // order of the input. Lines with an error status or no answer text are not
-// stored, so their requests run live.
+// stored. The durable runner retains missing paid requests in review holds;
+// constrained responses retain their terminal outcome in a scoped artifact.
 func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[string]string, observers ...func(string, vertexResponse)) (batchTally, error) {
 	var tally batchTally
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -541,7 +646,12 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 			tally.malformed++
 			return
 		}
-		if out.failed() {
+		structured := out.Request.GenerationConfig != nil && out.Request.GenerationConfig.ResponseSchema != nil
+		if !structured && len(raw) > maxBatchLine {
+			tally.malformed++
+			return
+		}
+		if !structured && out.failed() {
 			tally.failed++
 			return
 		}
@@ -556,6 +666,20 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 		}
 		for _, observe := range observers {
 			observe(key, out.Response)
+		}
+		if structured {
+			artifact := structuredBatchArtifact{Version: 1, Response: &out.Response}
+			if out.failed() {
+				artifact.Response = nil
+				artifact.Failure = &structuredBatchFailure{Kind: "record", Message: "batch request failed: " + string(out.Status)}
+			} else if text, _ := candidateText(out.Response); len(text) > maxStructuredBatchAnswer {
+				artifact.Response = nil
+				artifact.Failure = &structuredBatchFailure{Kind: "output", Message: "structured batch answer exceeds bounded response size"}
+			}
+			encoded, _ := json.Marshal(artifact)
+			answers[key] = string(encoded)
+			tally.answered++
+			return
 		}
 		text, err := structuredText(out.Response)
 		if err != nil || len(text) > maxBatchAnswer {
@@ -575,7 +699,7 @@ func collectBatchOutput(r io.Reader, want map[string]struct{}, answers map[strin
 			return tally, err
 		}
 		if !oversize {
-			if len(line)+len(chunk) > maxBatchLine {
+			if len(line)+len(chunk) > maxStructuredBatchLine {
 				oversize = true
 				line = line[:0]
 			} else {

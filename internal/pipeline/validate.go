@@ -294,9 +294,6 @@ var dosSignals = []string{
 	" dos.",
 	" dos,",
 	"(dos)",
-	"crash",
-	"hang",
-	"freeze",
 	"resource exhaustion",
 	"memory exhaustion",
 	"cpu exhaustion",
@@ -306,6 +303,13 @@ var dosSignals = []string{
 	"infinite loop",
 	"reachable assertion",
 }
+
+// dosWordSignals are the single-word DoS signals. They match whole words:
+// as substrings "hang" was found in "Exchange" and "change", so a critical
+// brief about Microsoft Exchange without an escalation phrase was capped to
+// medium as a pure denial of service. The forms are the ones the substrings
+// "crash", "hang" and "freeze" matched as words, so the cap only got narrower.
+var dosWordSignals = regexp.MustCompile(`\b(?:crash(?:es|ed|ing)?|hang(?:s|ed|ing)?|freezes?)\b`)
 
 // escalationSignals are phrases that indicate the vulnerability is more than
 // plain DoS — presence of any disables the downgrade.
@@ -362,7 +366,7 @@ func isPureDoS(title, summary, content string, tags []string) bool {
 		haystack += " " + strings.ToLower(t)
 	}
 
-	hasDoS := false
+	hasDoS := dosWordSignals.MatchString(haystack)
 	for _, s := range dosSignals {
 		if strings.Contains(haystack, s) {
 			hasDoS = true
@@ -650,6 +654,16 @@ var validLogSourceCategories = map[string]bool{
 // Validate parses the raw YAML brief, validates and cleans it, and returns
 // the cleaned YAML string, a list of validation notes, and any error.
 func (v *BriefValidator) Validate(rawYAML string) (string, []string, error) {
+	return v.validate(rawYAML, nil)
+}
+
+func (v *BriefValidator) validateWithDoSCap(rawYAML string) (string, []string, bool, error) {
+	var capped bool
+	cleaned, notes, err := v.validate(rawYAML, &capped)
+	return cleaned, notes, capped, err
+}
+
+func (v *BriefValidator) validate(rawYAML string, dosCap *bool) (string, []string, error) {
 	var brief briefYAML
 	if err := yaml.Unmarshal([]byte(rawYAML), &brief); err != nil {
 		return "", nil, fmt.Errorf("parsing brief YAML: %w", err)
@@ -835,6 +849,9 @@ func (v *BriefValidator) Validate(rawYAML string) (string, []string, error) {
 		if isPureDoS(brief.Title, brief.Summary, brief.Content, brief.Tags) {
 			notes = append(notes, fmt.Sprintf("downgraded %s→medium: pure DoS vulnerability without RCE/auth-bypass/privesc signals", sev))
 			brief.Severity = "medium"
+			if dosCap != nil {
+				*dosCap = true
+			}
 		}
 	}
 	if brief.PublishedAt == "" {

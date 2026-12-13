@@ -301,9 +301,20 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 
 	roundupVendor := roundupVendorFromFrontmatter(fm)
 	campaignFamily := campaignFamilyFromFrontmatter(fm)
-	if _, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); probing && (roundupVendor != "" || campaignFamily != "") {
-		// Probe against this exact read before roundup normalization can write.
+	if _, probing := ctx.Value(heldMergeProbeKey{}).(heldMergeProbe); probing &&
+		(campaignFamily != "" || (roundupVendor != "" && !isVendorAuthoritativeSource(item.Source, item.URL, roundupVendor))) {
+		// Recheck this exact read: a concurrent writer can change the umbrella.
+		// Non-authoritative roundup normalization can write before grounding.
 		return errMergeHeldDeltaChanged
+	}
+	if p.autoPublish && p.publisher != nil && roundupVendor != "" && isVendorAuthoritativeSource(item.Source, item.URL, roundupVendor) {
+		// A structured union never changes the title, removes listed CVEs or
+		// removes the roundup tag. If that identity is already invalid, every
+		// eventual publication would be held, even after paid grounding.
+		// Non-authoritative sources retain their separate-story route below.
+		if issues := publicationRoundupIdentityIssues(fm, publicationString(fm["title"])); len(issues) > 0 {
+			return &mergeTargetPublicationError{issues: issues}
+		}
 	}
 	// Roundups and campaign umbrellas collect many CVEs by design; any other
 	// brief covers one vulnerability or one chain (cve_identity.go).
@@ -471,8 +482,11 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 		// All adds turned out to be reference-only or otherwise non-signal.
 		if p.autoPublish && p.publisher != nil {
 			held, err := p.holdMergedBriefForReview(draftID, item, merged)
-			if err != nil || held {
+			if err != nil {
 				return err
+			}
+			if held {
+				return errMergeReviewRequired
 			}
 		}
 		return p.db.UpdateDraftYAML(draftID, merged)
@@ -500,11 +514,18 @@ func (p *Pipeline) unionIntoDraft(ctx context.Context, draftID string, extractio
 	}
 	if p.autoPublish && p.publisher != nil {
 		held, err := p.holdMergedBriefForReview(draftID, item, merged)
-		if err != nil || held {
+		if err != nil {
 			return err
 		}
+		if held {
+			return errMergeReviewRequired
+		}
 	}
-	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil); err != nil {
+	var notice *storage.NoticeUpdate
+	if level == "L3" && !p.onlyStaleKEVNews(pre, post) {
+		notice = p.prepareL3Notice(draft, merged, summary, item.Source)
+	}
+	if err := p.db.RecordDraftUpdateWithPublication(draftID, merged, event, item.SourceID, p.autoPublish && p.publisher != nil, notice); err != nil {
 		return err
 	}
 	if p.autoPublish && p.publisher != nil {

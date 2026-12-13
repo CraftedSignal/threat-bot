@@ -1,0 +1,21 @@
+{{- /* NDJSON keeps records individually bounded and avoids JSON minification. */ -}}
+{{- range site.Pages -}}
+  {{- $outputs := slice -}}
+  {{- range .OutputFormats -}}
+    {{- if ne .Name "rendererdiscovery" -}}
+      {{- $outputs = $outputs | append (dict "name" .Name "url" .RelPermalink) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $count := 0 -}}
+  {{- $membersHash := "" -}}
+  {{- if eq .Kind "term" -}}
+    {{- $members := slice -}}
+    {{- range .Pages -}}{{- $members = $members | append .Path -}}{{- end -}}
+    {{- $count = len $members -}}
+    {{- $membersHash = crypto.SHA256 (jsonify (sort $members)) -}}
+  {{- end -}}
+  {{- dict "path" .Path "kind" .Kind "term" (.Data.Term | default "") "plural" (.Data.Plural | default "") "members_sha256" $membersHash "count" $count "outputs" $outputs | jsonify -}}
+  {{- "\n" -}}
+{{- end -}}
+{{- dict "path" "" "kind" "complete" "term" "" "plural" "" "members_sha256" "" "count" (len site.Pages) "outputs" slice | jsonify -}}
+{{- "\n" -}}

@@ -91,12 +91,16 @@ func (c *CISAKEV) fetch(ctx context.Context) (*kevCatalog, error) {
 // kevItems turns the catalog entries added since into raw items.
 func kevItems(catalog *kevCatalog, since time.Time) []RawItem {
 	var items []RawItem
+	// CISA supplies calendar dates, not times. Re-read the complete UTC day of
+	// the cursor so an entry first observed later that day is not skipped.
+	utc := since.UTC()
+	startDay := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
 	for _, vuln := range catalog.Vulnerabilities {
 		added, err := time.Parse("2006-01-02", vuln.DateAdded)
 		if err != nil {
 			continue
 		}
-		if added.Before(since) {
+		if added.Before(startDay) {
 			continue
 		}
 

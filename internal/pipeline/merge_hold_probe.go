@@ -102,8 +102,10 @@ func (p *Pipeline) preserveHeldMerge(ctx context.Context, item scraper.RawItem, 
 	if err = yaml.Unmarshal([]byte(draft.BriefYAML), &fm); err != nil {
 		return false, err
 	}
-	// Roundup paths can write normalization before grounding; never probe them.
-	if roundupVendorFromFrontmatter(fm) != "" || campaignFamilyFromFrontmatter(fm) != "" {
+	// An authoritative roundup merge normalizes only its local YAML map before
+	// the digest check. Other umbrella paths may write or require new relevance.
+	vendor := roundupVendorFromFrontmatter(fm)
+	if campaignFamilyFromFrontmatter(fm) != "" || (vendor != "" && !isVendorAuthoritativeSource(item.Source, item.URL, vendor)) {
 		return false, nil
 	}
 	probeCtx := context.WithValue(ctx, heldMergeProbeKey{}, heldMergeProbe{digest: state.MergeRejectedDigest})

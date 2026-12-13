@@ -26,3 +26,6 @@ func TacticName(id string) string { return mitre.TacticName(id) }
 // TechniqueName returns the canonical name for the given technique or
 // subtechnique ID, or an empty string if the ID is not recognized.
 func TechniqueName(id string) string { return mitre.TechniqueName(id) }
+
+// TechniqueTacticIDs returns copied canonical tactic IDs, not source evidence.
+func TechniqueTacticIDs(id string) []string { return mitre.TechniqueTacticIDs(id) }

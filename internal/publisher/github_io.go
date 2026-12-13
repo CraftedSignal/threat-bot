@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"io"
 	"net"
 	"net/http"
@@ -52,6 +53,28 @@ func (p *Publisher) fetchBundle() (*BundleContent, string, error) {
 // only after the last attempt. Other 4xx responses (e.g. 409 stale SHA, 422
 // validation failure) are returned immediately.
 func (p *Publisher) putFile(path string, manifest *BundleManifest, sha, message string) (string, error) {
+	if p.backend == "gcs" {
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			return "", err
+		}
+		_, err = p.stageStorageFile(path, raw)
+		return ComputeChecksum(raw), err
+	}
+	if p.settings.ObjectBucket != "" {
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			return "", err
+		}
+		ref, err := p.storeObject(raw)
+		if err != nil {
+			return "", err
+		}
+		if err := p.putJSONFile(path, ref, sha, message); err != nil {
+			return "", err
+		}
+		return ref.SHA256, nil
+	}
 	// Marshal the small fields once; the content goes between them. Content
 	// is base64, which JSON never escapes, so the streamed bytes equal
 	// json.Marshal(manifest).
@@ -206,6 +229,9 @@ func (p *Publisher) listDir(dir string) ([]string, error) {
 // base commit, or nil when the directory does not exist. GitHub lists at most
 // 1,000 entries.
 func (p *Publisher) readDir(dir string) ([]repoDirEntry, error) {
+	if p.backend == "gcs" {
+		return p.storageReadDir(dir)
+	}
 	p.recordPublicationRead(dir)
 	url := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiURL, p.repoSlug, dir)
 	req, err := http.NewRequest("GET", url, nil)
@@ -242,6 +268,9 @@ func (p *Publisher) readDir(dir string) ([]repoDirEntry, error) {
 // subdirectory's Git tree because the Contents API stops listing at 1,000
 // entries.
 func (p *Publisher) listGitTreeFiles(parent, name string) ([]string, error) {
+	if p.backend == "gcs" {
+		return p.listDir(parent + "/" + name)
+	}
 	entries, err := p.readDir(parent)
 	if err != nil {
 		return nil, err
@@ -291,6 +320,9 @@ func (p *Publisher) fetchManifest() (*SegmentManifest, string, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, "", fmt.Errorf("parsing manifest: %w", err)
 	}
+	if err := validateSegmentLayout(m.Segments); err != nil {
+		return nil, "", err
+	}
 	// Initialize the internal map from the deserialized segments.
 	if m.briefsBySegment == nil {
 		m.briefsBySegment = make(map[string][]BundleBrief)
@@ -331,7 +363,11 @@ func (p *Publisher) fetchChangelog() (*Changelog, string, error) {
 func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifiedSegments map[string]bool, digestsBySegment map[string][]BundleDigest) error {
 	var legacy []SegmentEntry
 	for _, seg := range manifest.Segments {
-		if !monthlySegmentPath.MatchString(seg.Path) {
+		parsed, err := feedsegment.Parse(seg.Path)
+		if err != nil {
+			return err
+		}
+		if parsed.Month == "" {
 			legacy = append(legacy, seg)
 		}
 	}
@@ -346,9 +382,21 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			return ids, nil
 		}
 		ids := make(map[string]bool)
-		existing, _, err := p.fetchSegment("output/" + segmentPath(key))
-		if err != nil {
-			return nil, err
+		existing := &SegmentContent{}
+		for _, entry := range manifest.Segments {
+			parsed, parseErr := feedsegment.Parse(entry.Path)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if parsed.Month != key {
+				continue
+			}
+			part, _, fetchErr := p.fetchSegment("output/" + entry.Path)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			existing.Briefs = append(existing.Briefs, part.Briefs...)
+			existing.Digests = append(existing.Digests, part.Digests...)
 		}
 		for _, b := range existing.Briefs {
 			ids[b.ID] = true
@@ -391,7 +439,7 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			}
 			manifest.AddBrief(b)
 			ids[b.ID] = true
-			modifiedSegments[key] = true
+			modifiedSegments[manifest.monthWriteKey(key)] = true
 			moved++
 		}
 		for _, d := range content.Digests {
@@ -403,16 +451,24 @@ func (p *Publisher) redistributeLegacySegments(manifest *SegmentManifest, modifi
 			if ids[d.ID] {
 				continue
 			}
-			digestsBySegment[key] = append(digestsBySegment[key], d)
-			manifest.EnsureSegment(key)
+			physical := manifest.monthWriteKey(key)
+			digestsBySegment[physical] = append(digestsBySegment[physical], d)
+			manifest.EnsureSegment(physical)
 			ids[d.ID] = true
-			modifiedSegments[key] = true
+			modifiedSegments[physical] = true
 			moved++
 		}
 		p.logger.Info("redistributed legacy segment", "path", seg.Path, "moved", moved)
 	}
 
 	if removed := manifest.PruneLegacySegments(); len(removed) > 0 {
+		if p.publication != nil {
+			for _, name := range removed {
+				if err := p.stageGitDelete("output/" + name); err != nil {
+					return err
+				}
+			}
+		}
 		p.logger.Info("pruned legacy segment entries from manifest", "paths", removed)
 	}
 	return nil
@@ -471,7 +527,7 @@ func (p *Publisher) listUnlistedMonthlySegments(manifest *SegmentManifest) error
 			return manifest.Segments[i].Path < manifest.Segments[j].Path
 		})
 	}
-	return nil
+	return validateSegmentLayout(manifest.Segments)
 }
 
 // ensureBriefLocations backfills the manifest's ID index once from the
@@ -528,6 +584,9 @@ func (p *Publisher) fetchSegment(path string) (*SegmentContent, string, error) {
 // fetchManifestSegment requires a manifest-listed segment to exist and match
 // its exact byte checksum and decrypted brief count.
 func (p *Publisher) fetchManifestSegment(entry SegmentEntry) (*SegmentContent, string, error) {
+	if _, err := feedsegment.Parse(entry.Path); err != nil {
+		return nil, "", err
+	}
 	path := "output/" + entry.Path
 	raw, sha, err := p.fetchJSONFile(path)
 	if err != nil {
@@ -569,6 +628,21 @@ func decodeSegment(raw []byte, publicKey string) (*SegmentContent, error) {
 // fetchJSONFile fetches a file from GitHub and returns the raw bytes and SHA.
 // Returns (nil, "", nil) on 404.
 func (p *Publisher) fetchJSONFile(path string) ([]byte, string, error) {
+	raw, sha, err := p.fetchGitJSONFile(path)
+	if err != nil || raw == nil {
+		return raw, sha, err
+	}
+	raw, err = p.resolveObjectReference(raw)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolving %s: %w", path, err)
+	}
+	return raw, sha, nil
+}
+
+func (p *Publisher) fetchGitJSONFile(path string) ([]byte, string, error) {
+	if p.backend == "gcs" {
+		return p.storageRead(path)
+	}
 	if staged, ok := p.stagedGitFile(path); ok {
 		if staged.deleted {
 			return nil, "", nil
@@ -774,6 +848,14 @@ func readFeedFile(r io.Reader, size, maxBytes int64) ([]byte, error) {
 
 // putJSONFile marshals v to JSON and uploads it as a plain (unencrypted) file.
 func (p *Publisher) putJSONFile(path string, v interface{}, sha, message string) error {
+	if p.backend == "gcs" {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = p.stageStorageFile(path, data)
+		return err
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshalling JSON: %w", err)
@@ -796,6 +878,12 @@ func (p *Publisher) putJSONFile(path string, v interface{}, sha, message string)
 // network errors, respects context cancellation, and observes the rate-limit
 // floor between attempts.
 func (p *Publisher) putContentsWithRetry(ctx context.Context, path string, payload []byte, description string) error {
+	if err := p.checkPaidPublication(); err != nil {
+		return err
+	}
+	if p.backend == "gcs" {
+		return fmt.Errorf("gcs cannot write Git contents")
+	}
 	url := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiURL, p.repoSlug, path)
 
 	var lastErr error
@@ -832,7 +920,7 @@ func (p *Publisher) putContentsWithRetry(ctx context.Context, path string, paylo
 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, githubErrorBodyBytes))
 		_ = resp.Body.Close()
-		lastErr = &githubAPIError{status: resp.StatusCode, body: string(respBody)}
+		lastErr = p.captureRepositoryQuota(&githubAPIError{status: resp.StatusCode, body: string(respBody)})
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			// Honor Retry-After if present, otherwise fall through to

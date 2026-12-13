@@ -10,8 +10,12 @@ import (
 )
 
 const (
-	batchReviewPrefix    = "review:"
-	batchAbandonedPrefix = "abandoned:"
+	batchReviewPrefix               = "review:"
+	batchAbandonedPrefix            = "abandoned:"
+	terminalOutputUnavailableReason = "terminal_output_unavailable"
+	// Retain the reason and original paid-job identity across restarts without a
+	// schema migration. Older versions still recognize this as a review hold.
+	batchTerminalOutputReviewPrefix = batchReviewPrefix + terminalOutputUnavailableReason + ":"
 	// BatchCreationReviewAfter bounds automatic attempts to discover an ambiguous
 	// creation. Expiry moves it to manual review; it NEVER authorizes resubmission.
 	BatchCreationReviewAfter = time.Hour
@@ -38,7 +42,53 @@ func (e *BatchReviewError) Error() string {
 }
 func (e *BatchReviewError) Unwrap() error { return e.Pending }
 func reviewRequests(reqs []Request, ref, reason string) *BatchReviewError {
+	if reason == "review_required" && strings.HasPrefix(ref, batchTerminalOutputReviewPrefix) {
+		reason = terminalOutputUnavailableReason
+	}
 	return &BatchReviewError{Reference: ref, Reason: reason, Pending: pendingRequests(reqs, nil)}
+}
+
+// AbandonedBatchWork reports whether the request that returned err is itself
+// abandoned, and returns its hold.
+//
+// A prefetch round keeps one pending error for all of its requests, and that
+// error's cause carries every hold of the round. A request that only waits for
+// a running job returns the shared error, so a hold found somewhere inside an
+// error can belong to another request. A request's own hold is returned by the
+// lookup of its own stored reference and is the outermost batch error: nothing
+// pending wraps it.
+func AbandonedBatchWork(err error) (*BatchReviewError, bool) {
+	var review *BatchReviewError
+	if !errors.As(err, &review) || review.Reason != "abandoned" {
+		return nil, false
+	}
+	var pending *PendingBatchError
+	if errors.As(err, &pending) && pending != review.Pending {
+		return nil, false
+	}
+	return review, true
+}
+
+// batchReviews returns every review hold err carries. A round joins the errors
+// of all of its jobs, so one error can hold several.
+func batchReviews(err error) []*BatchReviewError {
+	var reviews []*BatchReviewError
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *BatchReviewError:
+			reviews = append(reviews, e)
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				walk(child)
+			}
+		case interface{ Unwrap() error }:
+			walk(e.Unwrap())
+		}
+	}
+	walk(err)
+	return reviews
 }
 
 // BatchJobReferenceState is suitable for operational inspection/counts.
@@ -57,6 +107,8 @@ func BatchJobReferenceState(ref string) string {
 func originalBatchReference(ref string) string {
 	for {
 		switch {
+		case strings.HasPrefix(ref, batchTerminalOutputReviewPrefix):
+			ref = strings.TrimPrefix(ref, batchTerminalOutputReviewPrefix)
 		case strings.HasPrefix(ref, batchReviewPrefix):
 			ref = strings.TrimPrefix(ref, batchReviewPrefix)
 		case strings.HasPrefix(ref, batchAbandonedPrefix):
@@ -167,4 +219,24 @@ func (b *VertexBatch) requireCreationReview(ctx context.Context, ref string, req
 	}
 	b.logger.ErrorContext(ctx, "batch creation requires manual review", "reference", replacement, "reason", reason, "requests", len(reqs))
 	return nil, reviewRequests(reqs, replacement, reason)
+}
+
+func (b *VertexBatch) requireTerminalOutputReview(ctx context.Context, ref string, job *batchJob, reqs []Request, unavailable *batchOutputUnavailableError) (map[string]string, error) {
+	attrs := []any{"job", ref, "reason", terminalOutputUnavailableReason, "state", job.State, "requests", len(reqs)}
+	if age := time.Since(job.CreateTime); !job.CreateTime.IsZero() && age >= 0 {
+		attrs = append(attrs, "job_age_seconds", int64(age/time.Second))
+	}
+	if unavailable.statusCode != 0 {
+		attrs = append(attrs, "http_status", unavailable.statusCode)
+	}
+	replacement := batchTerminalOutputReviewPrefix + ref
+	if err := swapBatchReference(b.store, b.requestKeys(reqs), ref, replacement); err != nil {
+		if errors.Is(err, ErrBatchJobReferenceChanged) {
+			return nil, pendingRequests(reqs, err)
+		}
+		b.logger.ErrorContext(ctx, "batch review state persistence failed", append(attrs, "error_kind", errorKind(err))...)
+		return nil, reviewRequests(reqs, ref, "review_state_persistence_failed")
+	}
+	b.logger.ErrorContext(ctx, "terminal batch output requires manual review", attrs...)
+	return nil, reviewRequests(reqs, replacement, terminalOutputUnavailableReason)
 }

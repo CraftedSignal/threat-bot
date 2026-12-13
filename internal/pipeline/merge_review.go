@@ -143,6 +143,7 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 		}
 		if p.mergeCheckpointMatches(saved, item, draftID, targetKey) {
 			state.MergeAttempts = saved.MergeAttempts
+			state.MergeBatchPending = saved.MergeBatchPending
 			if saved.ReviewHold {
 				if err := p.ensureMergeReviewVisible(key, saved, strings.Join(saved.Issues, "; ")); err != nil {
 					return err
@@ -154,23 +155,43 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 			}
 		}
 	}
-	if state.MergeAttempts >= p.maxGroundingAttempts {
+	if !state.MergeBatchPending && state.MergeAttempts >= p.maxGroundingAttempts {
 		state.Issues = []string{fmt.Sprintf("merge assessment retry budget exhausted after %d attempts", state.MergeAttempts)}
 		if err := p.holdMergeCandidate(key, state, state.Issues[0]); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: %s", errMergeReviewRequired, state.Issues[0])
 	}
-	state.MergeAttempts++
+	if !state.MergeBatchPending {
+		state.MergeAttempts++
+	}
 	originalExtraction := cloneMergeProbeExtraction(extraction)
-	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
+	retryAt := time.Now().Add(p.retryBackoff)
+	if err := p.saveCandidate(key, state, retryAt); err != nil {
 		return err
 	}
-	err = p.unionIntoDraft(ctx, draftID, extraction, item)
+	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%s:%d", p.processingKey(item), draftID, targetKey, state.MergeAttempts))
+	err = p.unionIntoDraft(mergeCtx, draftID, extraction, item)
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return ctxErr
 	}
 	if err != nil {
+		var pending *llm.PendingBatchError
+		if errors.As(err, &pending) {
+			state.MergeBatchPending = true
+			if saveErr := p.saveCandidate(key, state, time.Time{}); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+			return err
+		}
+		if state.MergeBatchPending {
+			// A completed provider/validation failure is a real attempt. Only
+			// asynchronous suspension reuses the reserved assessment indefinitely.
+			state.MergeBatchPending = false
+			if saveErr := p.saveCandidate(key, state, retryAt); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+		}
 		var invalidTarget *mergeTargetPublicationError
 		if errors.As(err, &invalidTarget) {
 			state.Issues = append([]string(nil), invalidTarget.issues...)

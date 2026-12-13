@@ -232,10 +232,16 @@ func (d *DB) PruneProcessingArtifacts(now time.Time) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ?", now.Add(-30*24*time.Hour)); err != nil {
+	// A typed parent report can be consumed before its dependent correction
+	// finishes. Preserve those scoped artifacts while the source checkpoint
+	// remains unresolved, even after the parent's remote association clears.
+	const prunableCache = "cache_key NOT IN (SELECT request_key FROM llm_batch_jobs) AND COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json,'$.source_id') END,'') NOT IN (SELECT source_id FROM processing_checkpoints WHERE source_id<>'')"
+	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ? AND "+prunableCache, now.Add(-30*24*time.Hour)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM llm_cache WHERE cache_key IN (SELECT cache_key FROM llm_cache ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)"); err != nil {
+	// An unresolved paid key can contain its exact input manifest or a result
+	// awaiting typed acceptance. Neither may expire and reopen paid work.
+	if _, err := tx.Exec("DELETE FROM llm_cache WHERE cache_key IN (SELECT cache_key FROM llm_cache WHERE " + prunableCache + " ORDER BY created_at DESC,cache_key LIMIT -1 OFFSET 50000)"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM processing_history WHERE created_at < ?", now.Add(-90*24*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {

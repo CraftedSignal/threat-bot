@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
@@ -136,10 +137,69 @@ func (p *Pipeline) collectPaidStructuredResults(ctx context.Context) error {
 func (p *Pipeline) deferPaidWork(ctx context.Context, items []scraper.RawItem) error {
 	return errors.Join(paidadmission.ErrDeferred, p.collectPaidBatchResults(ctx, items))
 }
+
+// heldFailureReminder re-raises an ERROR for an unchanged failure during a
+// hold. A stalled public feed must not go quiet once the first notification
+// auto-closes.
+const heldFailureReminder = 6 * time.Hour
+
+// heldFailureState remembers, for one hold, when each failure class last
+// raised an ERROR. Alternating causes therefore do not raise one per retry.
+type heldFailureState struct {
+	episode  uint64
+	reported map[string]time.Time
+}
+
+func (p *Pipeline) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// heldFailureDue reports whether a failure of this class must raise an ERROR
+// now, and records that it did. A new hold starts with nothing reported.
+func (p *Pipeline) heldFailureDue(class string) bool {
+	episode, now := p.admission.Episode(), p.clock()
+	p.heldFailureMu.Lock()
+	defer p.heldFailureMu.Unlock()
+	h := &p.heldFailure
+	if h.reported == nil || h.episode != episode {
+		h.episode, h.reported = episode, map[string]time.Time{}
+	}
+	if last, seen := h.reported[class]; seen && now.Sub(last) < heldFailureReminder {
+		return false
+	}
+	h.reported[class] = now
+	return true
+}
+
+// logPublicationFailure logs a publication failure. A pure deferral is quiet:
+// nothing was attempted. A failed attempt during a hold raises an ERROR the
+// first time, when its class is new for this hold, and as a periodic reminder;
+// in between it is INFO that still carries the cause.
 func (p *Pipeline) logPublicationFailure(message string, err error) {
-	if p.paidAdmissionClosed() || errors.Is(err, paidadmission.ErrDeferred) {
+	if paidadmission.OnlyDeferred(err) {
 		p.logger.Info("publication backpressure; paid work deferred")
 		return
 	}
-	p.logger.Error(message, "error", err)
+	class := paidadmission.FailureClass(err)
+	if !p.paidAdmissionClosed() {
+		p.logger.Error(message, "error", err, "error_class", class)
+		return
+	}
+	if !p.heldFailureDue(class) {
+		p.logger.Info("publication backpressure; paid work deferred", "error", err, "error_class", class)
+		return
+	}
+	args := []any{"error", err, "error_class", class, "publication_held", true}
+	// The hold's own error text names the hold, not what the sink answered.
+	cause := err
+	for next := errors.Unwrap(cause); next != nil; next = errors.Unwrap(cause) {
+		cause = next
+	}
+	if cause.Error() != err.Error() {
+		args = append(args, "cause", cause.Error())
+	}
+	p.logger.Error(message, args...)
 }

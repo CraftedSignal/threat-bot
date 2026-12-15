@@ -36,7 +36,10 @@ func (h Hold) Validate() error {
 
 // Gate starts closed; only the publisher's initialization or verified progress
 // owner may release it. A zero value is also closed.
-type Gate struct{ open atomic.Bool }
+type Gate struct {
+	open     atomic.Bool
+	reopened atomic.Uint64
+}
 
 func New() *Gate { return &Gate{} }
 func (g *Gate) Check() error {
@@ -52,7 +55,68 @@ func (g *Gate) Hold() {
 	}
 }
 func (g *Gate) Release() {
-	if g != nil {
-		g.open.Store(true)
+	if g == nil || g.open.Load() {
+		return
 	}
+	// Count before opening: a hold that starts after this release must never
+	// observe the episode of the hold that just ended.
+	g.reopened.Add(1)
+	g.open.Store(true)
+}
+
+// Episode identifies the current hold. It changes each time a closed gate
+// reopens, so state recorded during one hold cannot carry into the next.
+func (g *Gate) Episode() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.reopened.Load()
+}
+
+// OnlyDeferred reports whether every leaf of err's tree is ErrDeferred, meaning
+// nothing was attempted. errors.Is is not enough: errors.Join(ErrDeferred, e)
+// carries a real failure. nil is not deferred.
+func OnlyDeferred(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		deferred := false
+		for _, child := range e.Unwrap() {
+			if child == nil {
+				continue
+			}
+			if !OnlyDeferred(child) {
+				return false
+			}
+			deferred = true
+		}
+		return deferred
+	case interface{ Unwrap() error }:
+		inner := e.Unwrap()
+		if inner == nil {
+			return err == ErrDeferred
+		}
+		return OnlyDeferred(inner)
+	}
+	return err == ErrDeferred
+}
+
+// UnclassifiedFailure is the class of errors that carry no typed class.
+const UnclassifiedFailure = "unclassified"
+
+// Classified is implemented by errors that know their publication failure
+// class. Classes are typed data; never derive one from message text.
+type Classified interface{ PublicationFailureClass() string }
+
+// FailureClass returns the first class found in err's chain, or UnclassifiedFailure.
+func FailureClass(err error) string {
+	var c Classified
+	if errors.As(err, &c) {
+		if class := c.PublicationFailureClass(); class != "" {
+			return class
+		}
+	}
+	return UnclassifiedFailure
 }

@@ -282,6 +282,11 @@ type githubAPIError struct {
 	body   string
 }
 
+// PublicationFailureClass implements paidadmission.Classified.
+func (e *githubAPIError) PublicationFailureClass() string {
+	return fmt.Sprintf("github_http_%d", e.status)
+}
+
 func (e *githubAPIError) Error() string {
 	body := e.body
 	if !json.Valid([]byte(body)) {

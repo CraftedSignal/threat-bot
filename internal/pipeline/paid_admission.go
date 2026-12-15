@@ -143,12 +143,19 @@ func (p *Pipeline) deferPaidWork(ctx context.Context, items []scraper.RawItem) e
 // auto-closes.
 const heldFailureReminder = 6 * time.Hour
 
-// heldFailureState remembers, for one hold, when each failure class last
-// raised an ERROR. Alternating causes therefore do not raise one per retry.
-type heldFailureState struct {
-	episode  uint64
-	reported map[string]time.Time
+// heldFailureNewHold is the shortest time between two ERRORs of one class when
+// the second belongs to a later hold. A new hold reports without waiting for
+// the reminder, but a hold that keeps reopening does not report every time.
+const heldFailureNewHold = time.Hour
+
+type heldFailureReport struct {
+	at      time.Time
+	episode uint64
 }
+
+// heldFailureState remembers when each failure class last raised an ERROR and
+// in which hold, so alternating causes do not raise one per retry.
+type heldFailureState map[string]heldFailureReport
 
 func (p *Pipeline) clock() time.Time {
 	if p.now != nil {
@@ -158,26 +165,28 @@ func (p *Pipeline) clock() time.Time {
 }
 
 // heldFailureDue reports whether a failure of this class must raise an ERROR
-// now, and records that it did. A new hold starts with nothing reported.
+// now, and records that it did.
 func (p *Pipeline) heldFailureDue(class string) bool {
 	episode, now := p.admission.Episode(), p.clock()
 	p.heldFailureMu.Lock()
 	defer p.heldFailureMu.Unlock()
-	h := &p.heldFailure
-	if h.reported == nil || h.episode != episode {
-		h.episode, h.reported = episode, map[string]time.Time{}
+	if last, seen := p.heldFailure[class]; seen {
+		since := now.Sub(last.at)
+		if since < heldFailureReminder && (last.episode == episode || since < heldFailureNewHold) {
+			return false
+		}
 	}
-	if last, seen := h.reported[class]; seen && now.Sub(last) < heldFailureReminder {
-		return false
+	if p.heldFailure == nil {
+		p.heldFailure = heldFailureState{}
 	}
-	h.reported[class] = now
+	p.heldFailure[class] = heldFailureReport{at: now, episode: episode}
 	return true
 }
 
 // logPublicationFailure logs a publication failure. A pure deferral is quiet:
 // nothing was attempted. A failed attempt during a hold raises an ERROR the
-// first time, when its class is new for this hold, and as a periodic reminder;
-// in between it is INFO that still carries the cause.
+// first time, when its class is new, and as a periodic reminder; in between it
+// is INFO that still carries the cause.
 func (p *Pipeline) logPublicationFailure(message string, err error) {
 	if paidadmission.OnlyDeferred(err) {
 		p.logger.Info("publication backpressure; paid work deferred")
@@ -188,7 +197,8 @@ func (p *Pipeline) logPublicationFailure(message string, err error) {
 		p.logger.Error(message, "error", err, "error_class", class)
 		return
 	}
-	if !p.heldFailureDue(class) {
+	// Shutdown cancels the attempt; the hold and its cause are unchanged.
+	if errors.Is(err, context.Canceled) || !p.heldFailureDue(class) {
 		p.logger.Info("publication backpressure; paid work deferred", "error", err, "error_class", class)
 		return
 	}

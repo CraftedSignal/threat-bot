@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,17 +104,102 @@ func TestHeldFailureLogging(t *testing.T) {
 	expectOne(t, read(), "ERROR", "held bundle flush failed")
 }
 
-func TestHeldFailureResetOnReleaseViaLog(t *testing.T) {
-	p, gate, _, read := heldLogFixture(t, true)
+// A new hold reports its first failure without waiting for the reminder, but a
+// hold that reopens right after an ERROR for the same class does not raise one
+// per reopening.
+func TestHeldFailureNewHoldReportsOncePerHour(t *testing.T) {
+	p, gate, now, read := heldLogFixture(t, true)
 	e := &classedTestErr{"a"}
 	p.logPublicationFailure("m", e)
 	expectOne(t, read(), "ERROR", "m")
+
 	gate.Release()
 	p.logPublicationFailure("m", fmt.Errorf("open: %w", e))
-	expectOne(t, read(), "ERROR", "m")
-	gate.Hold()
+	expectOne(t, read(), "ERROR", "m") // not held: unchanged behavior
+
+	for range 3 {
+		*now = now.Add(10 * time.Minute)
+		gate.Release()
+		gate.Hold()
+		p.logPublicationFailure("m", e)
+		if l := expectOne(t, read(), "INFO", deferredMsg); l["error"] == nil {
+			t.Fatalf("quiet line lost its cause: %v", l)
+		}
+	}
+	// Still the same reopened hold; an hour after the last ERROR it reports.
+	*now = now.Add(heldFailureNewHold - 30*time.Minute)
 	p.logPublicationFailure("m", e)
 	expectOne(t, read(), "ERROR", "m")
+	// Within one hold only the reminder repeats it.
+	*now = now.Add(heldFailureNewHold)
+	p.logPublicationFailure("m", e)
+	expectOne(t, read(), "INFO", deferredMsg)
+}
+
+// Shutdown cancels an attempt; that is not a publication failure.
+func TestHeldFailureIgnoresShutdownCancellation(t *testing.T) {
+	p, _, _, read := heldLogFixture(t, true)
+	p.logPublicationFailure("held bundle flush failed", fmt.Errorf("flush: %w", context.Canceled))
+	if l := expectOne(t, read(), "INFO", deferredMsg); l["error"] == nil {
+		t.Fatalf("cancellation lost its cause: %v", l)
+	}
+	p.logPublicationFailure("held bundle flush failed", &classedTestErr{"unclassified"})
+	expectOne(t, read(), "ERROR", "held bundle flush failed")
+}
+
+// heldPublisher scripts what the hold's retry returns to the pipeline.
+type heldPublisher struct{ retry error }
+
+func (*heldPublisher) Publish(string) error                       { return nil }
+func (*heldPublisher) Flush() error                               { return paidadmission.ErrDeferred }
+func (h *heldPublisher) RetryPaidAdmission(context.Context) error { return h.retry }
+
+// The real caller: Process retries the held publication and must report what
+// that retry returned.
+func TestProcessReportsHeldRetryFailure(t *testing.T) {
+	base, client, _ := newReadinessPipeline(t)
+	var buf bytes.Buffer
+	publisher := &heldPublisher{retry: &classedTestErr{"repository_size_quota"}}
+	p := New(Config{DB: base.db, LLMClient: client, QualityThreshold: 1, Logger: slog.New(slog.NewJSONHandler(&buf, nil)),
+		PaidAdmission: paidadmission.New(), Publisher: publisher, AutoPublish: true, RetryBackoff: -1})
+	levels := func() (out []string) {
+		for _, raw := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+			var l logLine
+			if len(raw) == 0 || json.Unmarshal(raw, &l) != nil {
+				continue
+			}
+			if l["msg"] == "held bundle flush failed" || l["msg"] == deferredMsg {
+				out = append(out, fmt.Sprint(l["level"], " ", l["msg"], " class=", l["error_class"]))
+			}
+		}
+		buf.Reset()
+		return out
+	}
+	process := func() {
+		t.Helper()
+		if err := p.Process(context.Background(), nil); !errors.Is(err, paidadmission.ErrDeferred) {
+			t.Fatalf("held cycle: %v", err)
+		}
+	}
+
+	process()
+	if got := levels(); len(got) != 1 || got[0] != "ERROR held bundle flush failed class=repository_size_quota" {
+		t.Fatalf("first held failure: %v", got)
+	}
+	process()
+	if got := levels(); len(got) != 1 || got[0] != "INFO "+deferredMsg+" class=repository_size_quota" {
+		t.Fatalf("repeated held failure: %v", got)
+	}
+	publisher.retry = paidadmission.ErrDeferred
+	process()
+	if got := levels(); len(got) != 1 || got[0] != "INFO "+deferredMsg+" class=<nil>" {
+		t.Fatalf("retry that is not due: %v", got)
+	}
+	publisher.retry = &classedTestErr{"github_http_401"}
+	process()
+	if got := levels(); len(got) != 1 || got[0] != "ERROR held bundle flush failed class=github_http_401" {
+		t.Fatalf("held failure with a new cause: %v", got)
+	}
 }
 
 func TestUnheldFailureStaysError(t *testing.T) {

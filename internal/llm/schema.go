@@ -178,10 +178,52 @@ func (s *Schema) jsonSchema() map[string]any {
 }
 
 // schemaKey is a stable digest input for s, used to tell requests apart.
+//
+// Vertex echoes each request of a batch with a response schema whose properties
+// are the union of the property names in the batch; names the request did not
+// declare carry a JSON null. A null property means "no such property", so it is
+// left out of the key and a submitted schema and its echo key identically. A
+// schema without null properties keeps the exact bytes it always had: keys are
+// persisted.
 func schemaKey(s *Schema) string {
 	if s == nil {
 		return ""
 	}
-	b, _ := json.Marshal(s)
+	b, _ := json.Marshal(withoutNilProperties(s))
 	return string(b)
+}
+
+// withoutNilProperties returns s, or a copy of the parts of s that hold a nil
+// property, without them. It never modifies s.
+func withoutNilProperties(s *Schema) *Schema {
+	if s == nil {
+		return nil
+	}
+	items := withoutNilProperties(s.Items)
+	var props map[string]*Schema
+	changed := items != s.Items
+	for _, p := range s.Properties {
+		if p == nil {
+			changed = true
+			continue
+		}
+		if q := withoutNilProperties(p); q != p {
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	if s.Properties != nil {
+		props = make(map[string]*Schema, len(s.Properties))
+		for name, p := range s.Properties {
+			if p != nil {
+				props[name] = withoutNilProperties(p)
+			}
+		}
+	}
+	c := *s
+	c.Items = items
+	c.Properties = props
+	return &c
 }

@@ -15,6 +15,7 @@ func publicationSettings(cfg *config.Config) publisher.PublisherOption {
 		SiteURL: cfg.Publish.SiteURL, Branch: cfg.Publish.Branch,
 		AuthorName: cfg.Publish.AuthorName, AuthorEmail: cfg.Publish.AuthorEmail,
 		ObjectBucket: cfg.Publish.ObjectBucket, ObjectPrefix: cfg.Publish.ObjectPrefix,
+		ObjectRetention: cfg.Publish.ObjectRetention,
 	})
 	return func(p *publisher.Publisher) { settings(p); publisher.WithBackend(cfg.Publish.Backend)(p) }
 }

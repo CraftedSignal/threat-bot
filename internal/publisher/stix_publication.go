@@ -288,6 +288,9 @@ func (p *Publisher) publishSTIXCompatibilityAlias(path string, data []byte, mess
 		return err
 	}
 	if p.settings.ObjectBucket != "" {
+		if !feedPointerPath(path) {
+			return errPointerPath(path)
+		}
 		ref, err := p.storeObject(data)
 		if err != nil {
 			return err
@@ -341,6 +344,9 @@ func (p *Publisher) putSTIXPayload(path string, data []byte, sha, message string
 	}
 	if p.settings.ObjectBucket == "" {
 		return p.putMarkdownFile(path, data, sha, message)
+	}
+	if !feedPointerPath(path) {
+		return errPointerPath(path)
 	}
 	ref, err := p.storeObject(data)
 	if err != nil {

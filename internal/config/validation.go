@@ -15,6 +15,10 @@ import (
 	"github.com/craftedsignal/threat-bot/pkg/publicfeed"
 )
 
+// MinObjectRetention is the shortest accepted publish.object_retention. Pruning
+// deletes data that a lagging reader may still reference, so it is bounded below.
+const MinObjectRetention = 24 * time.Hour
+
 var repoSlugPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // ValidateFor checks the configuration required by command without opening a
@@ -107,6 +111,17 @@ func (c *Config) ValidateFor(command string) error {
 		}
 		if strings.TrimSpace(c.DB.Path) == "" {
 			return fmt.Errorf("gcs publication requires a durable db.path journal")
+		}
+	}
+	if c.Publish.ObjectRetention != 0 {
+		if c.Publish.ObjectRetention < MinObjectRetention {
+			return fmt.Errorf("publish.object_retention must be at least %s", MinObjectRetention)
+		}
+		if c.Publish.ObjectBucket == "" {
+			return fmt.Errorf("publish.object_retention requires publish.object_bucket")
+		}
+		if gcs {
+			return fmt.Errorf("publish.object_retention is only supported by the git backend")
 		}
 	}
 	configured := gcs || c.Publish.RepoSlug != "" || c.Publish.FeedPublicKey != "" || c.Publish.SiteURL != ""

@@ -626,3 +626,16 @@ func TestObjectPruneRefusesUnknownTreeEntryTypes(t *testing.T) {
 		})
 	}
 }
+
+// A listing whose page token stops advancing is refused on the repeated token,
+// not after the page cap.
+func TestObjectPruneRefusesListingThatDoesNotAdvance(t *testing.T) {
+	f := newPruneFixture(t)
+	f.reference("output/briefs/2026-12.json", f.object(60*24*time.Hour))
+	f.gcs.listBody = `{"nextPageToken":"again"}`
+	f.run()
+	f.expectSkipped("list_failed")
+	if f.gcs.lists > 3 {
+		t.Fatalf("listed %d pages before refusing a repeated page token", f.gcs.lists)
+	}
+}

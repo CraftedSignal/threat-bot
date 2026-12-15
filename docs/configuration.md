@@ -49,7 +49,7 @@ What is guaranteed:
 - An object is never deleted while a pointer in the branch head references it at the time of the pass.
 - An object is deleted only when it was created at least the retention ago, was first seen unreferenced at least the retention ago, and has not been seen referenced since. The first-seen times live in `<db.path>.feed-object-prune-v1.json`. They restart when that file is lost, and after 24 hours without a completed pass, because an object could have been referenced and unreferenced again unseen.
 - The pass deletes the exact listed generation. It does nothing when the tree, a pointer, the listing or the state cannot be read, when no references are found, when the GitHub rate limit is low, or when the branch moved during the pass. Each skip is one `feed object pruning skipped` warning with a `reason`. A pointer in the published tree that names a missing or wrong-sized object is logged once as an error instead.
-- A pass never changes or delays a publication, and never touches paid-publication admission.
+- A pass never changes a publication and never touches paid-publication admission. It runs after the publication it follows, on the goroutine that publishes, so the next publication waits while a pass runs: at most 2 minutes, at most once per 10 minutes.
 
 The Application Default Credentials need `storage.objects.list` on the bucket and `storage.objects.delete` on the prefix, which `roles/storage.objectAdmin` provides; `objectCreator` plus `objectViewer` is not enough. A deleted object can be restored only while the bucket's soft-delete window lasts. Choose a retention longer than the slowest consumer of the feed (site builds, mirrors, lagging readers).
 

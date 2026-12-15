@@ -53,6 +53,9 @@ func (p *Publisher) fetchBundle() (*BundleContent, string, error) {
 // only after the last attempt. Other 4xx responses (e.g. 409 stale SHA, 422
 // validation failure) are returned immediately.
 func (p *Publisher) putFile(path string, manifest *BundleManifest, sha, message string) (string, error) {
+	if p.backend != "gcs" && p.settings.ObjectBucket != "" && !feedPointerPath(path) {
+		return "", errPointerPath(path)
+	}
 	if p.backend == "gcs" {
 		raw, err := json.Marshal(manifest)
 		if err != nil {
@@ -1023,6 +1026,10 @@ func (p *Publisher) awaitRateLimit(ctx context.Context) error {
 	wait := time.Until(reset) + 5*time.Second
 	if wait <= 0 {
 		return nil
+	}
+	if isMaintenanceRead(ctx) {
+		// Background maintenance never sleeps on the limit; it skips.
+		return errRateLimitedRead
 	}
 	if wait > 1*time.Hour {
 		wait = 1 * time.Hour // belt: never sleep more than an hour on a single call

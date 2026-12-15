@@ -49,6 +49,10 @@ type fakeFeedRepo struct {
 	sequence      int
 	refUpdates    int
 	raceRef       bool
+	// Tree/blob fault injection for object pruning tests.
+	truncateTrees bool
+	omitTreeSizes bool
+	blobStatus    int
 }
 
 func newFakeFeedRepo(t *testing.T) (*fakeFeedRepo, *Publisher) {
@@ -129,6 +133,10 @@ func (r *fakeFeedRepo) serve(w http.ResponseWriter, req *http.Request) {
 	if strings.HasPrefix(endpoint, "git/blobs/") && req.Method == http.MethodGet {
 		sha := strings.TrimPrefix(endpoint, "git/blobs/")
 		r.requests = append(r.requests, "GET git/blobs/"+sha)
+		if r.blobStatus != 0 {
+			w.WriteHeader(r.blobStatus)
+			return
+		}
 		content, ok := r.blobs[sha]
 		if !ok {
 			for _, candidate := range r.files {
@@ -154,7 +162,7 @@ func (r *fakeFeedRepo) serve(w http.ResponseWriter, req *http.Request) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": fakeRecursiveTree(files), "truncated": false})
+			json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": fakeRecursiveTree(files, r.omitTreeSizes), "truncated": r.truncateTrees})
 			return
 		}
 		dir, ok := r.dirTrees[sha]
@@ -384,11 +392,15 @@ type fakeDirTree struct {
 
 // fakeRecursiveTree includes directory identities so tests can detect changed
 // directory listings as well as changed file bytes at an immutable tree.
-func fakeRecursiveTree(files map[string][]byte) []map[string]string {
-	entries := []map[string]string{}
+func fakeRecursiveTree(files map[string][]byte, omitSizes bool) []map[string]any {
+	entries := []map[string]any{}
 	dirs := map[string]map[string][]byte{}
 	for path, content := range files {
-		entries = append(entries, map[string]string{"path": path, "mode": "100644", "type": "blob", "sha": gitBlobSHA(content)})
+		entry := map[string]any{"path": path, "mode": "100644", "type": "blob", "sha": gitBlobSHA(content)}
+		if !omitSizes {
+			entry["size"] = len(content)
+		}
+		entries = append(entries, entry)
 		for slash := strings.LastIndex(path, "/"); slash >= 0; slash = strings.LastIndex(path[:slash], "/") {
 			dir := path[:slash]
 			if dirs[dir] == nil {
@@ -399,7 +411,7 @@ func fakeRecursiveTree(files map[string][]byte) []map[string]string {
 	}
 	for path, files := range dirs {
 		raw, _ := json.Marshal(files)
-		entries = append(entries, map[string]string{"path": path, "mode": "040000", "type": "tree", "sha": gitBlobSHA(raw)})
+		entries = append(entries, map[string]any{"path": path, "mode": "040000", "type": "tree", "sha": gitBlobSHA(raw)})
 	}
 	return entries
 }

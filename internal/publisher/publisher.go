@@ -105,6 +105,19 @@ type Publisher struct {
 	newestPublicMu     sync.Mutex
 	newestPublicBrief  time.Time
 	newestPublicPushed time.Time
+
+	// objectPruning is set only by WithObjectPruning, for the long-running
+	// service. Retention alone never starts a pass.
+	objectPruning bool
+
+	// Feed object pruning (object_prune.go). Pruning runs on the publishing
+	// goroutine; pruneMu only guards the maps against accidental concurrent use.
+	pruneMu       sync.Mutex
+	pruneLast     time.Time
+	pruneClock    func() time.Time // tests only
+	pruneStore    objectPruneStateStore
+	pruneBlobs    map[string]*ObjectReference // Git blob SHA -> pointer, nil when not one
+	recentObjects map[string]time.Time        // hashes stored by this process
 }
 
 func (e *RetirementRejectedError) Error() string { return e.Err.Error() }

@@ -92,6 +92,11 @@ type Pipeline struct {
 	decisions         decisionLog
 	socialProvider    scraper.StatusProvider
 	socialThreadDepth int
+	// now is injectable for tests; nil means time.Now.
+	now func() time.Time
+	// heldFailure paces ERROR logs for publication failures during a hold.
+	heldFailureMu sync.Mutex
+	heldFailure   heldFailureState
 }
 
 type Config struct {
@@ -366,12 +371,12 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 	intents, _ := p.db.ListPublicationIntents()
 	recoveryErr := p.recoverPublicationIntents()
 	if recoveryErr != nil {
-		p.logPublicationFailure("publication recovery deferred", recoveryErr)
+		p.logPublicationFailure("publication recovery failed", recoveryErr)
 	}
 	if p.paidAdmissionClosed() {
 		if retry, ok := p.publisher.(interface{ RetryPaidAdmission(context.Context) error }); ok {
 			if err := retry.RetryPaidAdmission(ctx); err != nil {
-				p.logPublicationFailure("publication retry deferred", err)
+				p.logPublicationFailure("held bundle flush failed", err)
 			}
 		}
 	} else if (p.hasPrefetcher() || len(intents) > 0) && p.autoPublish && p.publisher != nil {

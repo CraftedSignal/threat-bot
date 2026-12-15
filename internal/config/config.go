@@ -94,6 +94,11 @@ type PublishConfig struct {
 	AuthorName    string `yaml:"author_name"`
 	AuthorEmail   string `yaml:"author_email"`
 	FeedPublicKey string `yaml:"feed_public_key"` // hex-encoded public compatibility key; not a confidentiality boundary
+
+	// ObjectRetention enables pruning of feed objects under object_prefix that
+	// the published tree no longer references, once they are this old (git
+	// backend with object_bucket only). Zero or absent disables pruning.
+	ObjectRetention time.Duration `yaml:"object_retention"`
 }
 
 type SourcesConfig struct {

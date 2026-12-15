@@ -32,6 +32,7 @@ monitoring:
 #   cache_dir: "" # Optional dedicated writable directory for the bounded raw Git blob cache.
 #   object_bucket: "" # Private GCS bucket; ADC requires objectCreator + objectViewer.
 #   object_prefix: objects/sha256 # Immutable encrypted payloads; Git stores small references.
+#   object_retention: 168h # Off when unset. Git backend + object_bucket only; minimum 24h. Only the running service prunes. Deletes objects unreferenced for this long (timers restart after 24h without a pass); needs storage.objects.list on the bucket and storage.objects.delete on object_prefix.
 #   repo_slug: owner/feed-repository
 #   feed_public_key: <64 hexadecimal characters; public compatibility key>
 #   site_url: https://feed.example.org

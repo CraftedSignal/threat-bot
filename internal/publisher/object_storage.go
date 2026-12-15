@@ -123,5 +123,6 @@ func (p *Publisher) storeObject(raw []byte) (*ObjectReference, error) {
 	if _, err := p.fetchObject(*ref); err != nil {
 		return nil, fmt.Errorf("verifying immutable feed object: %w", err)
 	}
+	p.noteObjectStored(hash)
 	return ref, nil
 }

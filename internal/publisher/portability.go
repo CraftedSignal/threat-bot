@@ -3,6 +3,7 @@ package publisher
 import (
 	"io"
 	"strings"
+	"time"
 )
 
 // PublicationSettings selects the destination and attribution without changing
@@ -16,6 +17,9 @@ type PublicationSettings struct {
 	// the legacy inline format for portable standalone deployments.
 	ObjectBucket string
 	ObjectPrefix string
+	// ObjectRetention enables pruning of unreferenced objects under
+	// ObjectPrefix once they are this old (git backend only). Zero disables.
+	ObjectRetention time.Duration
 }
 
 func WithPublicationSettings(settings PublicationSettings) PublisherOption {
@@ -52,3 +56,14 @@ func (p *Publisher) publicationAuthor() commitAuthor {
 func (p *Publisher) contentsPayload(message, sha string, size int, writeFile func(io.Writer) error) ([]byte, error) {
 	return contentsPayload(message, sha, size, writeFile, p.settings)
 }
+
+// WithObjectPruning lets this publisher prune unreferenced feed objects after a
+// successful Git publication, when PublicationSettings.ObjectRetention is also
+// set. Only the long-running service passes it; command-line publishers must
+// not, so a second process never deletes objects.
+func WithObjectPruning() PublisherOption {
+	return func(p *Publisher) { p.objectPruning = true }
+}
+
+// ObjectPruningEnabled reports whether WithObjectPruning was applied.
+func (p *Publisher) ObjectPruningEnabled() bool { return p.objectPruning }

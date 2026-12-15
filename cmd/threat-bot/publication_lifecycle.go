@@ -7,6 +7,7 @@ import (
 
 	"github.com/craftedsignal/threat-bot/internal/config"
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
 	"github.com/craftedsignal/threat-bot/internal/publisher"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -35,6 +36,14 @@ func newServicePublisher(cfg *config.Config, ghTokenFn func() string, logger *sl
 		pub.ConfigureNotificationCapture(pub.NotificationFingerprint(cfg.Notifier.URL, cfg.Notifier.ReceiverContract, cfg.Notifier.ManifestDigest, cfg.Notifier.Epoch))
 	}
 	return pub
+}
+
+// servicePublisherOptions are the options only the long-running service adds:
+// the shared paid-admission gate and feed object pruning. Command-line
+// publishers must never get WithObjectPruning, so a second process cannot
+// delete feed objects.
+func servicePublisherOptions(admission *paidadmission.Gate) []publisher.PublisherOption {
+	return []publisher.PublisherOption{publisher.WithPaidAdmission(admission), publisher.WithObjectPruning()}
 }
 
 // newServicePublishers grants write authority only when automatic publication

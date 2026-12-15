@@ -151,7 +151,7 @@ func runScraper() {
 		logger.Info("watchlist configured", "vendors", len(watchlist.Vendors), "products", len(watchlist.Products), "keywords", len(watchlist.Keywords))
 	}
 
-	pub, noticeVerifier := newServicePublishers(cfg, publishTokenFn, logger, llmClient, db, publisher.WithPaidAdmission(admission))
+	pub, noticeVerifier := newServicePublishers(cfg, publishTokenFn, logger, llmClient, db, servicePublisherOptions(admission)...)
 
 	if err := initializeServiceAdmission(ctx, pub, db, admission, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing publication admission: %v\n", err)

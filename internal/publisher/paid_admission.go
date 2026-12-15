@@ -294,6 +294,9 @@ func (e *quotaAdmissionError) Error() string {
 	return "publication repository size quota; paid work held"
 }
 func (e *quotaAdmissionError) Unwrap() error { return e.cause }
+
+// PublicationFailureClass implements paidadmission.Classified.
+func (e *quotaAdmissionError) PublicationFailureClass() string { return "repository_size_quota" }
 func (p *Publisher) captureRepositoryQuota(err error) error {
 	if p.admission == nil || !isRepositorySizeQuota(err) {
 		return err

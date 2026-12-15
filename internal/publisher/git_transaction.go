@@ -61,6 +61,8 @@ type gitPublication struct {
 	staged      map[string]stagedGitFile
 	readPaths   map[string]struct{}
 	afterCommit []func()
+	// refUpdated records that the branch ref now points at this publication.
+	refUpdated bool
 }
 
 func (p *Publisher) withAtomicPublication(message string, publish func() error) (err error) {
@@ -95,6 +97,13 @@ func (p *Publisher) withAtomicPublication(message string, publish func() error) 
 	}
 	for _, callback := range tx.afterCommit {
 		callback()
+	}
+	if tx.refUpdated {
+		// The transaction is closed and its callbacks have run. Pruning runs
+		// synchronously on this goroutine, which is the only one publishing, so
+		// no publication can store an object while the pass reads the bucket.
+		p.publication = nil
+		p.pruneFeedObjectsAfterPublication()
 	}
 	return nil
 }
@@ -225,37 +234,84 @@ type publicationTreeEntry struct {
 	Mode string `json:"mode"`
 	Type string `json:"type"`
 	SHA  string `json:"sha"`
+	// Size is the blob size GitHub reports; SizeKnown records that the field
+	// was present. Both are comparable values so entries remain map-comparable.
+	Size      int64 `json:"-"`
+	SizeKnown bool  `json:"-"`
+}
+
+func (e *publicationTreeEntry) UnmarshalJSON(raw []byte) error {
+	type plain publicationTreeEntry
+	var decoded struct {
+		plain
+		Size *int64 `json:"size"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*e = publicationTreeEntry(decoded.plain)
+	if decoded.Size != nil {
+		e.Size, e.SizeKnown = *decoded.Size, true
+	}
+	return nil
 }
 
 func (p *Publisher) publicationTree(sha string) (map[string]publicationTreeEntry, error) {
+	return p.publicationTreeContext(context.Background(), sha)
+}
+
+func (p *Publisher) publicationTreeContext(ctx context.Context, sha string) (map[string]publicationTreeEntry, error) {
+	list, truncated, err := p.fetchPublicationTree(ctx, sha, true)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("publication tree comparison is truncated; refusing to rebase")
+	}
+	entries := make(map[string]publicationTreeEntry, len(list))
+	for _, entry := range list {
+		entries[entry.Path] = entry
+	}
+	return entries, nil
+}
+
+// fetchPublicationTree reads one tree, recursively or not, and validates the
+// response. A truncated response is returned as such with its partial entries
+// for the caller to refuse or complete.
+func (p *Publisher) fetchPublicationTree(ctx context.Context, sha string, recursive bool) ([]publicationTreeEntry, bool, error) {
 	var tree struct {
 		SHA       string                 `json:"sha"`
 		Tree      []publicationTreeEntry `json:"tree"`
 		Truncated *bool                  `json:"truncated"`
 	}
-	if err := p.gitJSON(context.Background(), http.MethodGet, "git/trees/"+sha+"?recursive=1", nil, &tree, nil); err != nil {
-		return nil, fmt.Errorf("checking publication tree: %w", err)
+	endpoint := "git/trees/" + sha
+	if recursive {
+		endpoint += "?recursive=1"
+	}
+	if err := p.gitJSON(ctx, http.MethodGet, endpoint, nil, &tree, nil); err != nil {
+		return nil, false, fmt.Errorf("checking publication tree: %w", err)
 	}
 	if tree.Truncated != nil && *tree.Truncated {
-		return nil, fmt.Errorf("publication tree comparison is truncated; refusing to rebase")
+		// The partial listing is discarded; callers refuse or re-read by level.
+		return nil, true, nil
 	}
 	if tree.Truncated == nil || tree.Tree == nil {
-		return nil, fmt.Errorf("publication tree comparison returned incomplete metadata")
+		return nil, false, fmt.Errorf("publication tree comparison returned incomplete metadata")
 	}
 	if tree.SHA != sha {
-		return nil, fmt.Errorf("publication tree comparison returned an unexpected tree")
+		return nil, false, fmt.Errorf("publication tree comparison returned an unexpected tree")
 	}
-	entries := make(map[string]publicationTreeEntry, len(tree.Tree))
+	seen := make(map[string]struct{}, len(tree.Tree))
 	for _, entry := range tree.Tree {
 		if entry.Path == "" || entry.SHA == "" || entry.Mode == "" || entry.Type == "" {
-			return nil, fmt.Errorf("publication tree comparison returned an incomplete entry")
+			return nil, false, fmt.Errorf("publication tree comparison returned an incomplete entry")
 		}
-		if _, exists := entries[entry.Path]; exists {
-			return nil, fmt.Errorf("publication tree comparison returned a duplicate path")
+		if _, exists := seen[entry.Path]; exists {
+			return nil, false, fmt.Errorf("publication tree comparison returned a duplicate path")
 		}
-		entries[entry.Path] = entry
+		seen[entry.Path] = struct{}{}
 	}
-	return entries, nil
+	return tree.Tree, *tree.Truncated, nil
 }
 
 func (p *Publisher) recordPublicationRead(path string) {
@@ -280,6 +336,11 @@ func (e *publicationRefError) Unwrap() error { return e.err }
 type githubAPIError struct {
 	status int
 	body   string
+}
+
+// PublicationFailureClass implements paidadmission.Classified.
+func (e *githubAPIError) PublicationFailureClass() string {
+	return fmt.Sprintf("github_http_%d", e.status)
 }
 
 func (e *githubAPIError) Error() string {
@@ -367,6 +428,7 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 	if ref.Object.SHA != commit.SHA {
 		return errors.New("GitHub returned an unexpected committed ref SHA")
 	}
+	tx.refUpdated = true
 	if p.admission != nil {
 		p.admissionState.proof = true
 	}
@@ -374,8 +436,14 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 }
 
 func (p *Publisher) gitJSON(ctx context.Context, method, endpoint string, input, output any, headers http.Header) error {
-	if err := p.checkPaidPublication(); err != nil {
-		return err
+	// Background maintenance reads never touch paid-publication admission:
+	// they neither consult the gate (which closes it when uninitialized) nor
+	// open a repository-quota hold on a 403.
+	maintenance := isMaintenanceRead(ctx)
+	if !maintenance {
+		if err := p.checkPaidPublication(); err != nil {
+			return err
+		}
 	}
 	var payload []byte
 	var err error
@@ -418,10 +486,17 @@ func (p *Publisher) gitJSON(ctx context.Context, method, endpoint string, input,
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, githubErrorBodyBytes))
 			_ = resp.Body.Close()
-			lastErr = p.captureRepositoryQuota(&githubAPIError{status: resp.StatusCode, body: string(body)})
+			lastErr = &githubAPIError{status: resp.StatusCode, body: string(body)}
+			if !maintenance {
+				lastErr = p.captureRepositoryQuota(lastErr)
+			}
 			if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 				return lastErr
 			}
+		}
+		if maintenance {
+			// Background maintenance does not back off and retry: it skips.
+			return lastErr
 		}
 		if attempt < putFileMaxAttempts {
 			if err := sleepWithContext(ctx, putFileRetryDelays[attempt-1]); err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -38,13 +39,11 @@ func migratePublicationJournal(db *sql.DB) error {
 	return err
 }
 
-// LockPublication is an OS advisory lock on a sidecar of the canonical database path, shared across
-// handles/processes and automatically released on process death. It deliberately
-// does not hold a SQLite transaction across provider calls. No memory DB fallback.
-func (d *DB) LockPublication() (func(), error) {
+// mainFilename is the canonical database file; in-memory databases have none.
+func (d *DB) mainFilename() (string, error) {
 	rows, err := d.db.Query(`PRAGMA database_list`)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	filename := ""
 	for rows.Next() {
@@ -52,7 +51,7 @@ func (d *DB) LockPublication() (func(), error) {
 		var name, file string
 		if err = rows.Scan(&seq, &name, &file); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return "", err
 		}
 		if name == "main" {
 			filename = file
@@ -61,10 +60,35 @@ func (d *DB) LockPublication() (func(), error) {
 	err = rows.Err()
 	_ = rows.Close()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if filename == "" {
-		return nil, fmt.Errorf("publication requires a file-backed durable journal")
+		return "", fmt.Errorf("publication requires a file-backed durable journal")
+	}
+	return filename, nil
+}
+
+// SidecarPath names a file next to the canonical database file, on the same
+// persistent volume. It fails for in-memory databases. suffix must be a plain
+// file-name suffix such as ".feed-object-prune.json".
+func (d *DB) SidecarPath(suffix string) (string, error) {
+	if suffix == "" || strings.ContainsAny(suffix, "/\\") {
+		return "", fmt.Errorf("invalid sidecar suffix")
+	}
+	filename, err := d.mainFilename()
+	if err != nil {
+		return "", err
+	}
+	return filename + suffix, nil
+}
+
+// LockPublication is an OS advisory lock on a sidecar of the canonical database path, shared across
+// handles/processes and automatically released on process death. It deliberately
+// does not hold a SQLite transaction across provider calls. No memory DB fallback.
+func (d *DB) LockPublication() (func(), error) {
+	filename, err := d.mainFilename()
+	if err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(filename+".publication.lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {

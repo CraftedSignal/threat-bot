@@ -527,10 +527,7 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	}
 	// Waiting for a paid remote batch prevents duplicate inference. The item
 	// stays unconsumed and resumes once the answer exists.
-	var pending *llm.PendingBatchError
-	if errors.As(err, &pending) {
-		p.logger.Warn("item deferred while paid batch work is pending", "source_id", item.SourceID,
-			"source", item.Source, "error_class", "batch_pending", "error", err)
+	if p.logBatchWait(err, "source_id", item.SourceID, "source", item.Source, "error_class", "batch_pending", "stage", "item") {
 		return
 	}
 	// A malformed omission finding is already durably held and logged by the

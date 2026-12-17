@@ -42,9 +42,9 @@ const (
 	objectPruneMaxBodyBytes    = 16 << 20
 	objectPruneStateSuffix     = ".feed-object-prune-v1.json"
 	objectPruneDefaultPath     = "objects/sha256"
-	// objectPruneMaxTreeRequests bounds the Git tree requests of one pass,
-	// including the fallback for truncated recursive listings.
-	objectPruneMaxTreeRequests = 256
+	// publicationTreeMaxRequests bounds a complete Git tree walk, including the
+	// level-by-level fallback for truncated recursive listings.
+	publicationTreeMaxRequests = 256
 	// pruneObservationGap is the longest time between two completed passes for
 	// which "first seen unreferenced" marks stay valid. After a longer gap an
 	// object could have been referenced and unreferenced again unobserved, so
@@ -370,7 +370,7 @@ func (p *Publisher) runObjectPrune(ctx context.Context, now time.Time) *pruneAbo
 	if err != nil {
 		return abortGitHubRead("tree_unavailable", err)
 	}
-	entries, err := p.pruneTreeEntries(ctx, tree)
+	entries, err := p.completePublicationTree(ctx, tree)
 	if err != nil {
 		return abortGitHubRead("tree_unavailable", err)
 	}
@@ -802,19 +802,19 @@ func deleteFeedObject(ctx context.Context, client *http.Client, bucket string, o
 	return 0, &httpStatusError{op: "deleting feed object", status: resp.StatusCode}
 }
 
-// pruneTreeEntries lists every entry of a tree for a pass. GitHub truncates a
+// completePublicationTree lists every entry of a tree. GitHub truncates a
 // recursive listing at 100,000 entries or 7 MB; when that happens the tree is
 // read one level at a time instead, descending into each sub-tree with the same
 // fallback. The pass fails closed: any failed request, a truncated flat
 // listing, an entry of an unexpected type, or more than
-// objectPruneMaxTreeRequests requests abort it. Only the pass uses this; the
-// rebase path keeps refusing truncated trees.
-func (p *Publisher) pruneTreeEntries(ctx context.Context, root string) (map[string]publicationTreeEntry, error) {
+// publicationTreeMaxRequests requests abort it. Object pruning and publication
+// conflict checks share this complete view of the repository.
+func (p *Publisher) completePublicationTree(ctx context.Context, root string) (map[string]publicationTreeEntry, error) {
 	requests := 0
 	entries := map[string]publicationTreeEntry{}
 	fetch := func(sha string, recursive bool) ([]publicationTreeEntry, bool, error) {
-		if requests >= objectPruneMaxTreeRequests {
-			return nil, false, fmt.Errorf("listing the publication tree needs more than %d requests", objectPruneMaxTreeRequests)
+		if requests >= publicationTreeMaxRequests {
+			return nil, false, fmt.Errorf("listing the publication tree needs more than %d requests", publicationTreeMaxRequests)
 		}
 		requests++
 		return p.fetchPublicationTree(ctx, sha, recursive)
@@ -864,11 +864,18 @@ func (p *Publisher) pruneTreeEntries(ctx context.Context, root string) (map[stri
 				if prefix != "" {
 					subtree = prefix + "/" + subtree
 				}
+				if err := add(prefix, entry); err != nil {
+					return err
+				}
 				if err := walk(entry.SHA, subtree); err != nil {
 					return err
 				}
 			case "commit":
-				// A submodule pointer holds no blob of this repository.
+				// A submodule pointer holds no blob of this repository, but it
+				// remains part of the complete tree used for conflict checks.
+				if err := add(prefix, entry); err != nil {
+					return err
+				}
 			default:
 				return fmt.Errorf("publication tree entry %q has unexpected type %q", entry.Path, entry.Type)
 			}

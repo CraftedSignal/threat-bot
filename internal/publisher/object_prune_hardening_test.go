@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -527,19 +528,29 @@ func TestObjectPruneTreeRequestCap(t *testing.T) {
 	}
 }
 
-func TestRebaseTreeHelperStillRefusesTruncatedTrees(t *testing.T) {
+func TestRebaseTreeHelperCompletesTruncatedTreesByLevel(t *testing.T) {
 	f := newPruneFixture(t)
 	f.reference("output/briefs/2026-12.json", f.object(60*24*time.Hour))
 	_, tree, err := f.p.pruneHead(t.Context()) // makes the fake publish the head tree
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.p.publicationTree(tree); err != nil {
+	tf := &treeFake{}
+	tf.install(t, f)
+	want, err := f.p.publicationTree(tree)
+	if err != nil {
 		t.Fatalf("untruncated tree refused: %v", err)
 	}
-	f.repo.truncateTrees = true
-	if _, err := f.p.publicationTree(tree); err == nil {
-		t.Fatal("rebase helper accepted a truncated tree")
+	tf.truncRecursive = map[string]bool{"": true}
+	got, err := f.p.publicationTree(tree)
+	if err != nil {
+		t.Fatalf("truncated tree fallback failed: %v", err)
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("truncated tree entries differ:\n got: %#v\nwant: %#v", got, want)
+	}
+	if tf.requests < 4 {
+		t.Fatalf("fallback not exercised: %d tree requests", tf.requests)
 	}
 }
 

@@ -98,6 +98,9 @@ func (c *Config) ValidateFor(command string) error {
 			return err
 		}
 	}
+	if u := c.Monitoring.UnbriefedCVE; u.MinSources < 0 || u.Window < 0 || u.MinAge < 0 || u.RealertInterval < 0 {
+		return fmt.Errorf("monitoring.unbriefed_cve values must not be negative")
+	}
 	gcs := c.Publish.Backend == "gcs"
 	if c.Publish.Backend != "" && c.Publish.Backend != "git" && !gcs {
 		return fmt.Errorf("publish.backend must be git or gcs")

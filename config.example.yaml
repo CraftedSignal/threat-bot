@@ -27,6 +27,15 @@ sources:
 monitoring:
   # Empty disables public-site freshness requests.
   public_feed_url: ""
+  # Logs an error when several sources name one CVE as an item's subject, an item
+  # or pending draft for it is stuck, and no approved brief lists it.
+  # Shown with its defaults; `enabled: false` turns the check off.
+  unbriefed_cve:
+    enabled: true
+    min_sources: 3
+    window: 72h
+    min_age: 6h
+    realert_interval: 12h
 # Optional GitHub publishing: see examples/config.github.yaml and docs/configuration.md.
 # publish:
 #   cache_dir: "" # Optional dedicated writable directory for the bounded raw Git blob cache.

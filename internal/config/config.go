@@ -28,8 +28,52 @@ type MonitoringConfig struct {
 	PublicFeedURL string `yaml:"public_feed_url"`
 	// PublicFeedPublishGrace is how long the public site may take to show a
 	// brief after threat-bot pushed it before the feed counts as stale.
-	PublicFeedPublishGrace  time.Duration `yaml:"public_feed_publish_grace"`
-	PublicFeedCheckInterval time.Duration `yaml:"public_feed_check_interval"`
+	PublicFeedPublishGrace  time.Duration      `yaml:"public_feed_publish_grace"`
+	PublicFeedCheckInterval time.Duration      `yaml:"public_feed_check_interval"`
+	UnbriefedCVE            UnbriefedCVEConfig `yaml:"unbriefed_cve"`
+}
+
+// Defaults of the unbriefed-CVE check (monitoring.unbriefed_cve).
+const (
+	DefaultUnbriefedCVEMinSources      = 3
+	DefaultUnbriefedCVEWindow          = 72 * time.Hour
+	DefaultUnbriefedCVEMinAge          = 6 * time.Hour
+	DefaultUnbriefedCVERealertInterval = 12 * time.Hour
+)
+
+// UnbriefedCVEConfig tunes the check that logs an error when several sources
+// report one CVE and the feed has no brief for it. Zero values take the
+// defaults; Enabled is on unless set to false.
+type UnbriefedCVEConfig struct {
+	Enabled *bool `yaml:"enabled"`
+	// MinSources is how many distinct sources must report the CVE.
+	MinSources int `yaml:"min_sources"`
+	// Window is how far back ingested items count.
+	Window time.Duration `yaml:"window"`
+	// MinAge is how long the earliest item must have waited.
+	MinAge time.Duration `yaml:"min_age"`
+	// RealertInterval is the least time between two errors for one CVE.
+	RealertInterval time.Duration `yaml:"realert_interval"`
+}
+
+// On reports whether the check runs.
+func (c UnbriefedCVEConfig) On() bool { return c.Enabled == nil || *c.Enabled }
+
+// WithDefaults fills every unset value.
+func (c UnbriefedCVEConfig) WithDefaults() UnbriefedCVEConfig {
+	if c.MinSources == 0 {
+		c.MinSources = DefaultUnbriefedCVEMinSources
+	}
+	if c.Window == 0 {
+		c.Window = DefaultUnbriefedCVEWindow
+	}
+	if c.MinAge == 0 {
+		c.MinAge = DefaultUnbriefedCVEMinAge
+	}
+	if c.RealertInterval == 0 {
+		c.RealertInterval = DefaultUnbriefedCVERealertInterval
+	}
+	return c
 }
 
 // NotifierConfig wires direct threat-bot → feed-notifier dispatch for
@@ -373,6 +417,8 @@ func Load(path string) (*Config, error) {
 	if cfg.Monitoring.PublicFeedCheckInterval == 0 {
 		cfg.Monitoring.PublicFeedCheckInterval = 15 * time.Minute
 	}
+
+	cfg.Monitoring.UnbriefedCVE = cfg.Monitoring.UnbriefedCVE.WithDefaults()
 
 	// Notifier defaults. GCS selection alone never grants delivery authority.
 	if cfg.Notifier.Authority == "" {

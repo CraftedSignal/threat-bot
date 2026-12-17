@@ -53,7 +53,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 					return true
 				}
 				if errors.Is(err, errMergeRelevanceUnavailable) {
-					p.logger.Warn("merge assessment unavailable; retaining source for retry", "source_id", item.SourceID, "error", err)
+					p.warnRetained("merge assessment unavailable; retaining source for retry", err, "source_id", item.SourceID)
 					return true
 				}
 				if errors.Is(err, errMergeNotRelevant) && !item.CorroborationOnly {
@@ -87,7 +87,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 					return true
 				}
 				if errors.Is(err, errMergeRelevanceUnavailable) {
-					p.logger.Warn("update merge assessment unavailable; retaining source for retry", "source_id", item.SourceID, "draft_id", targetID, "error", err)
+					p.warnRetained("update merge assessment unavailable; retaining source for retry", err, "source_id", item.SourceID, "draft_id", targetID)
 					return true
 				}
 				p.logMergeFailure("post-extraction update merge failed", err, "source_id", item.SourceID, "draft_id", targetID)
@@ -573,7 +573,7 @@ func (p *Pipeline) routeToRoundup(ctx context.Context, item scraper.RawItem, ext
 	roundupContentExtraction, err := p.filterRoundupContentExtraction(ctx, vendor, extraction, item)
 	if err != nil {
 		if errors.Is(err, errMergeRelevanceUnavailable) {
-			p.logger.Warn("roundup assessment unavailable; retaining source for retry", "source_id", item.SourceID, "error", err)
+			p.warnRetained("roundup assessment unavailable; retaining source for retry", err, "source_id", item.SourceID)
 			return true
 		}
 		return false
@@ -592,7 +592,7 @@ func (p *Pipeline) routeToRoundup(ctx context.Context, item scraper.RawItem, ext
 					return true
 				}
 				if errors.Is(err, errMergeRelevanceUnavailable) {
-					p.logger.Warn("roundup merge assessment unavailable; retaining source for retry", "source_id", item.SourceID, "draft_id", e.DraftID, "error", err)
+					p.warnRetained("roundup merge assessment unavailable; retaining source for retry", err, "source_id", item.SourceID, "draft_id", e.DraftID)
 					return true
 				}
 				p.logMergeFailure("roundup merge failed", err, "cycle", key, "draft_id", e.DraftID)

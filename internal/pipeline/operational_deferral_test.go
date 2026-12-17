@@ -39,7 +39,7 @@ func TestPendingBatchWorkDefersWithoutFailingThePipeline(t *testing.T) {
 	if strings.Contains(logs.String(), `"msg":"pipeline error"`) || p.Decisions(time.Hour).Failed != 0 {
 		t.Fatalf("pending batch work reported as a pipeline failure: %s", logs.String())
 	}
-	for _, field := range []string{`"msg":"item deferred while paid batch work is pending"`, `"level":"WARN"`, `"source":"cisa"`, `"error_class":"batch_pending"`} {
+	for _, field := range []string{`"msg":"waiting for batch result"`, `"level":"INFO"`, `"source":"cisa"`, `"error_class":"batch_pending"`} {
 		if !strings.Contains(logs.String(), field) {
 			t.Fatalf("missing deferral diagnostic %s: %s", field, logs.String())
 		}

@@ -204,6 +204,13 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				workStarted = true
 				state.AttemptID = attemptID
 				if state.MergeDraftID == "" {
+					if done, err := p.routeResumedCandidate(ctx, key, item, &state); done || err != nil {
+						return err
+					}
+					// A refused merge leaves no checkpoint; keep the paid candidate.
+					if err := p.saveCandidate(key, state, cp.RetryAt); err != nil {
+						return err
+					}
 					p.logger.Info("resuming validated candidate", "source_id", item.SourceID, "stage", "grounding")
 					return p.processCandidate(ctx, key, state)
 				}
@@ -488,11 +495,153 @@ func (p *Pipeline) routePreExtraction(ctx context.Context, key string, state pro
 	return routing, false, nil
 }
 
+// routeExtractedDuplicate gives an extracted candidate its duplicate routing: the
+// post-extraction match, roundup and campaign folding, and the DedupUpdate merge.
+// done reports that the item was consumed or retained and the caller stops; the
+// returned rebuild target is the draft a new brief must replace, if any.
+func (p *Pipeline) routeExtractedDuplicate(ctx context.Context, state processingCandidate, dedupDecision DedupDecision, dedupEntries []storage.ContentIndexEntry) (rebuildDraftID string, done bool, err error) {
+	item, extraction := state.Item, state.Extraction
+	preCVEs, rebuildDraftID := state.PreCVEs, state.RebuildDraftID
+	// Post-extraction dedup: confirm subject CVEs and use the
+	// vendor+product+class fingerprint fallback. On a skip, append the
+	// new source URL to the original draft's notes so the canonical
+	// brief still records that this source corroborated it.
+	if extraction != nil && dedupDecision == DedupNew {
+		postDecision, postEntries := p.dedup.CheckPostExtraction(item, extraction)
+		rebuildDraftID = p.draftRebuildTarget(item, postDecision, postEntries)
+	}
+	if extraction != nil && dedupDecision == DedupNew && rebuildDraftID == "" {
+		handled := p.handlePostExtractionDedup(ctx, item, extraction, preCVEs)
+		if err := ctx.Err(); err != nil {
+			return rebuildDraftID, true, err
+		}
+		if handled {
+			return rebuildDraftID, true, nil
+		}
+		// Roundup consolidation (gated, off by default): fold a patch-cycle
+		// vendor's monthly CVEs into one brief instead of one brief per CVE.
+		handled = p.routeToRoundup(ctx, item, extraction)
+		if err := ctx.Err(); err != nil {
+			return rebuildDraftID, true, err
+		}
+		if handled {
+			return rebuildDraftID, true, nil
+		}
+		// Campaign consolidation (gated, off by default): fold sightings of a
+		// known campaign family (ClickFix, Shai-Hulud) into one umbrella brief.
+		handled = p.routeToCampaign(ctx, item, extraction)
+		if err := ctx.Err(); err != nil {
+			return rebuildDraftID, true, err
+		}
+		if handled {
+			return rebuildDraftID, true, nil
+		}
+	}
+
+	// DedupUpdate path: pre-extraction flagged this item as carrying new
+	// exploitation, patch, or severity signal for an already-indexed CVE.
+	// Merge into the existing draft instead of assembling a parallel brief
+	// that would fragment coverage of the same CVE. Falls through to new
+	// draft creation only if every merge attempt fails (e.g. draft deleted).
+	if extraction != nil && dedupDecision == DedupUpdate && len(dedupEntries) > 0 && rebuildDraftID == "" {
+		for _, e := range dedupEntries {
+			if e.DraftID == "" {
+				continue
+			}
+			if err := p.mergeIntoDraft(ctx, e.DraftID, extraction, item); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+					return rebuildDraftID, true, ctxErr
+				}
+				if errors.Is(err, errMergeReviewRequired) {
+					return rebuildDraftID, true, nil
+				}
+				if errors.Is(err, errMergeRelevanceUnavailable) {
+					return rebuildDraftID, true, fmt.Errorf("update merge assessment unavailable; retaining source for retry: %w", err)
+				}
+				p.logMergeFailure("DedupUpdate merge failed, will create new draft", err,
+					"source_id", item.SourceID, "draft_id", e.DraftID)
+				break
+			}
+			p.logger.Info("DedupUpdate: merged exploit/patch signal into existing draft",
+				"source_id", item.SourceID, "draft_id", e.DraftID)
+			p.indexContent(e.DraftID, item, preCVEs, extraction)
+			if err := p.markSeen(item); err != nil {
+				return rebuildDraftID, true, fmt.Errorf("recording seen item: %w", err)
+			}
+			return rebuildDraftID, true, nil
+		}
+	}
+
+	return rebuildDraftID, false, nil
+}
+
+// routeResumedCandidate gives a candidate resumed from its checkpoint the
+// duplicate decision a fresh candidate with the same extraction would get now.
+// Several sources about one hot CVE wait on batch jobs at the same time; the
+// first to finish creates the brief, and without this check each later one
+// creates another. It spends nothing: it reads the checkpointed extraction.
+// done reports that the item was consumed or retained and the caller stops.
+// A candidate that already produced a draft, or that rebuilds one, resumes as
+// before: its own draft is not a duplicate of itself.
+func (p *Pipeline) routeResumedCandidate(ctx context.Context, key string, item scraper.RawItem, state *processingCandidate) (done bool, err error) {
+	if state.RebuildDraftID != "" {
+		return false, nil
+	}
+	owns, err := p.ownsDraft(item)
+	if err != nil {
+		return true, fmt.Errorf("checking for the candidate's own draft: %w", err)
+	}
+	if owns {
+		return false, nil
+	}
+	// Route the refreshed item, as the fresh path does: its checkpoints must
+	// compare equal to the evidence the next delivery refreshes.
+	routed := *state
+	routed.Item = item
+	routing, done, err := p.routePreExtraction(ctx, key, routed)
+	if err == nil && !done {
+		routed.RebuildDraftID = routing.RebuildDraftID
+		state.RebuildDraftID, done, err = p.routeExtractedDuplicate(ctx, routed, routing.Decision, routing.Entries)
+	}
+	if err != nil || done {
+		if err == nil {
+			// A consumed item must not keep the grounding rounds of its checkpoint.
+			if seen, seenErr := p.db.HasSeenRevision(item.SourceID, item.Revision); seenErr == nil && seen {
+				err = p.db.ClearGroundingAttempts(item.SourceID)
+			}
+		}
+		return true, err
+	}
+	return false, nil
+}
+
+// ownsDraft reports whether the item's source already produced a draft: one
+// whose first source is the item itself. Later sources only join a draft.
+func (p *Pipeline) ownsDraft(item scraper.RawItem) (bool, error) {
+	entries, err := p.db.FindBySourceID(item.SourceID)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.DraftID == "" {
+			continue
+		}
+		draft, err := p.db.GetDraft(entry.DraftID)
+		if err != nil {
+			return false, err
+		}
+		var sourceIDs []string
+		if draft != nil && json.Unmarshal([]byte(draft.SourceIDs), &sourceIDs) == nil && len(sourceIDs) > 0 && sourceIDs[0] == item.SourceID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Continue only after quality and extraction have succeeded. Claim checkpoints
 // resume here; their empty BriefYAML must never enter processCandidate.
 func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state processingCandidate, dedupDecision DedupDecision, dedupEntries []storage.ContentIndexEntry) error {
 	item, extraction := state.Item, state.Extraction
-	preCVEs, rebuildDraftID := state.PreCVEs, state.RebuildDraftID
 	// Look up related sigma rules for context.
 	var sigmaRules []sigma.Rule
 	if item.SigmaRule != nil {
@@ -553,74 +702,9 @@ func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state pr
 		}
 	}
 
-	// Post-extraction dedup: confirm subject CVEs and use the
-	// vendor+product+class fingerprint fallback. On a skip, append the
-	// new source URL to the original draft's notes so the canonical
-	// brief still records that this source corroborated it.
-	if extraction != nil && dedupDecision == DedupNew {
-		postDecision, postEntries := p.dedup.CheckPostExtraction(item, extraction)
-		rebuildDraftID = p.draftRebuildTarget(item, postDecision, postEntries)
-	}
-	if extraction != nil && dedupDecision == DedupNew && rebuildDraftID == "" {
-		handled := p.handlePostExtractionDedup(ctx, item, extraction, preCVEs)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if handled {
-			return nil
-		}
-		// Roundup consolidation (gated, off by default): fold a patch-cycle
-		// vendor's monthly CVEs into one brief instead of one brief per CVE.
-		handled = p.routeToRoundup(ctx, item, extraction)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if handled {
-			return nil
-		}
-		// Campaign consolidation (gated, off by default): fold sightings of a
-		// known campaign family (ClickFix, Shai-Hulud) into one umbrella brief.
-		handled = p.routeToCampaign(ctx, item, extraction)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if handled {
-			return nil
-		}
-	}
-
-	// DedupUpdate path: pre-extraction flagged this item as carrying new
-	// exploitation, patch, or severity signal for an already-indexed CVE.
-	// Merge into the existing draft instead of assembling a parallel brief
-	// that would fragment coverage of the same CVE. Falls through to new
-	// draft creation only if every merge attempt fails (e.g. draft deleted).
-	if extraction != nil && dedupDecision == DedupUpdate && len(dedupEntries) > 0 && rebuildDraftID == "" {
-		for _, e := range dedupEntries {
-			if e.DraftID == "" {
-				continue
-			}
-			if err := p.mergeIntoDraft(ctx, e.DraftID, extraction, item); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-					return ctxErr
-				}
-				if errors.Is(err, errMergeReviewRequired) {
-					return nil
-				}
-				if errors.Is(err, errMergeRelevanceUnavailable) {
-					return fmt.Errorf("update merge assessment unavailable; retaining source for retry: %w", err)
-				}
-				p.logMergeFailure("DedupUpdate merge failed, will create new draft", err,
-					"source_id", item.SourceID, "draft_id", e.DraftID)
-				break
-			}
-			p.logger.Info("DedupUpdate: merged exploit/patch signal into existing draft",
-				"source_id", item.SourceID, "draft_id", e.DraftID)
-			p.indexContent(e.DraftID, item, preCVEs, extraction)
-			if err := p.markSeen(item); err != nil {
-				return fmt.Errorf("recording seen item: %w", err)
-			}
-			return nil
-		}
+	rebuildDraftID, done, err := p.routeExtractedDuplicate(ctx, state, dedupDecision, dedupEntries)
+	if done || err != nil {
+		return err
 	}
 
 	briefYAML, err := p.assembleWithVerifiedEvidence(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "assembly"}), item, extraction, sigmaRules)

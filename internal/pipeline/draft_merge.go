@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -236,6 +237,32 @@ func (p *Pipeline) mergeAssembledBriefIntoDraftWithNarrative(draftID, incomingYA
 
 func duplicateCVEOnlyCleanup(cleanedCVEs, addedCVEs, otherChanged bool) bool {
 	return cleanedCVEs && !addedCVEs && !otherChanged
+}
+
+// logWaitingForBatch is the one line for work that waits on a running paid batch
+// job. It is deliberately distinct from every "retaining ... for retry" message,
+// so retry-loop monitoring does not count a healthy wait.
+const logWaitingForBatch = "waiting for batch result"
+
+// logBatchWait logs a wait on pending batch work at INFO and reports whether err
+// was one. The typed error's request keys replace the error text, which would
+// otherwise reach the "error" field that monitoring matches.
+func (p *Pipeline) logBatchWait(err error, args ...any) bool {
+	var pending *llm.PendingBatchError
+	if !errors.As(err, &pending) {
+		return false
+	}
+	p.logger.Info(logWaitingForBatch, slices.Concat(args, []any{"request_keys", pending.Keys})...)
+	return true
+}
+
+// warnRetained logs why a source is retained for retry: a wait on pending batch
+// work at INFO, any other cause at WARN with its error.
+func (p *Pipeline) warnRetained(msg string, err error, args ...any) {
+	if p.logBatchWait(err, slices.Concat(args, []any{"stage", msg})...) {
+		return
+	}
+	p.logger.Warn(msg, slices.Concat(args, []any{"error", err})...)
 }
 
 // logMergeFailure logs a failed merge. A merge the relevance check refused is

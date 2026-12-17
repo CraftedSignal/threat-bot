@@ -100,7 +100,7 @@ func (p *Pipeline) routeToCampaign(ctx context.Context, item scraper.RawItem, ex
 					return true
 				}
 				if errors.Is(err, errMergeRelevanceUnavailable) {
-					p.logger.Warn("campaign merge assessment unavailable; retaining source for retry", "source_id", item.SourceID, "draft_id", e.DraftID, "error", err)
+					p.warnRetained("campaign merge assessment unavailable; retaining source for retry", err, "source_id", item.SourceID, "draft_id", e.DraftID)
 					return true
 				}
 				p.logMergeFailure("campaign merge failed", err, "family", family, "draft_id", e.DraftID)

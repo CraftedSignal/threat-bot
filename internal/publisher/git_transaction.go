@@ -261,18 +261,7 @@ func (p *Publisher) publicationTree(sha string) (map[string]publicationTreeEntry
 }
 
 func (p *Publisher) publicationTreeContext(ctx context.Context, sha string) (map[string]publicationTreeEntry, error) {
-	list, truncated, err := p.fetchPublicationTree(ctx, sha, true)
-	if err != nil {
-		return nil, err
-	}
-	if truncated {
-		return nil, fmt.Errorf("publication tree comparison is truncated; refusing to rebase")
-	}
-	entries := make(map[string]publicationTreeEntry, len(list))
-	for _, entry := range list {
-		entries[entry.Path] = entry
-	}
-	return entries, nil
+	return p.completePublicationTree(ctx, sha)
 }
 
 // fetchPublicationTree reads one tree, recursively or not, and validates the

@@ -32,6 +32,23 @@ Release notes must include user-visible changes, upgrade/rollback instructions, 
 
 `image-digest.txt` contains the immutable GHCR image reference. The attested `release-record.json` records its version, full source revision, image digest, platform, repository, and producing workflow. Infrastructure consumes that image by digest; where Artifact Registry is required, mirror the same image bytes instead of rebuilding source.
 
+## Feed validator release
+
+The public threat feed checks every change with `feedcheck`, a command that validates briefs, STIX bundles and sitemaps. It is built from this repository's `cmd/feedcheck` and the `pkg/` packages it imports, at a released commit, so the bot that writes the briefs and the validator that checks them share one copy of the rules. The feed repository downloads a checksum-pinned binary and runs it from its own checkout, for example `feedcheck --base-ref BASE_SHA site/content/briefs/example.md` or `feedcheck --generated-site site/public`. It has no access to this repository or to any credential.
+
+Prepare the release files from a commit that is reachable from `origin/main`:
+
+```sh
+git fetch origin main
+scripts/prepare-feedcheck-release.sh FULL_MERGED_SOURCE_SHA /tmp/feedcheck-release
+```
+
+The script exports that commit with `git archive`, so the working tree plays no part. It builds with the Go version in `go.mod`, with `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false` and `-ldflags='-s -w'` for linux/amd64, and writes four files to the empty output directory: `feedcheck-linux-amd64`, `feedcheck-manifest.json`, `build-info.txt` and `dependencies.txt`. The manifest records the source repository and commit, the binary's URL, SHA-256 and size, the Go version, every external module linked into the binary with its version and checksum, the SHA-256 of `go.mod`, `go.sum` and every file in the packages of this module that the binary links (tests included, found with `go list -deps`), and the build settings. Building the same commit twice gives the same binary and manifest. Setting `FEEDCHECK_ALLOW_UNMERGED=1` skips the `origin/main` check so that a branch can be rehearsed; never publish files made that way.
+
+Review the manifest, then publish only `feedcheck-linux-amd64` and `feedcheck-manifest.json` as a prerelease named `feedcheck-FULL_MERGED_SOURCE_SHA` in `CraftedSignal/threat-feed`, using `--prerelease --latest=false` so the feed bundle's latest release does not change. An authenticated operator does this by hand; the script never publishes or reads a credential. The feed pins the validator with `.github/tooling/feedcheck.json` in the feed repository, which is a verbatim copy of the generated manifest. Do not overwrite an existing tag; a new commit gets a new tag.
+
+After a release that changes `pkg/` or `cmd/feedcheck`, publish the validator from the same commit and update the feed's pin. Otherwise the feed keeps validating with older rules than the bot writes with.
+
 ## Check packaging locally
 
 Install the pinned tools with `make tools`, then run:

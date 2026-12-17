@@ -124,6 +124,32 @@
         "created_at": "2026-12-12"
       },
       "transformation": "First-party offline relationship generator, copy-returning lookup helper or authored regression tests; not an imported upstream implementation or captured production fixture."
+    },
+    {
+      "path": "pkg/publicfeed/site.go",
+      "sha256": "ce15464aef07d558beeb00db419641f214f53ca0afc1fb9dfd7da2cfb886e5fe",
+      "origin": {
+        "repository": "CraftedSignal/ti-bot",
+        "revision": "29f0a557799f4771124df0fab13faf8d177b64aa",
+        "path": "pkg/publicfeed/check.go",
+        "sha256": "ba7171dbf90d19c572f47361a5b714ea0aef407be853261c69ddb7df5a1f8e78",
+        "license_path": "LICENSE",
+        "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+      },
+      "transformation": "Copy the feed-site STIX bundle and sitemap checks (CheckSTIX, CheckSTIXWithReportCount, CheckSitemap, CheckSitemapSite and their helpers) into their own file; reuse the existing issue, sorted, validRFC3339 and validURL helpers; the validators are not otherwise changed."
+    },
+    {
+      "path": "pkg/publicfeed/site_test.go",
+      "sha256": "ae23a957cd4dedd2007a94ed4f297055ba3d877f433a0880e91aa67554b1d2ef",
+      "origin": {
+        "repository": "CraftedSignal/ti-bot",
+        "revision": "29f0a557799f4771124df0fab13faf8d177b64aa",
+        "path": "pkg/publicfeed/check_test.go",
+        "sha256": "33902809c78d07ed7ce0feb62e6646eed810781bce04b14b00074b9864c67bb4",
+        "license_path": "LICENSE",
+        "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+      },
+      "transformation": "Copy the STIX and sitemap tests into their own file; the brief tests stay in check_test.go and the shared helpers requireIssue and issueCodes are reused."
     }
   ],
   "mitre_relationship_source": {

@@ -18,6 +18,12 @@ its MITRE import now names this module. No sibling checkout, alternate module
 replacement or duplicated validator is required. The upstream lookup table
 identifies its source as MITRE ATT&CK Enterprise v16.
 
+The feed-site STIX bundle and sitemap checks omitted from the first import were
+added in `pkg/publicfeed/site.go` and `site_test.go`, copied from ti-bot commit
+`29f0a557799f4771124df0fab13faf8d177b64aa` and listed in the local-file origin
+inventory. They back `cmd/feedcheck`, so the feed's deploy gate runs the same
+rules that write the briefs.
+
 The Software Extensions identities were corrected against the official MITRE
 pages on 2026-12-12: [T1176 Software Extensions](https://attack.mitre.org/techniques/T1176/),
 [T1176.001 Browser Extensions](https://attack.mitre.org/techniques/T1176/001/) and

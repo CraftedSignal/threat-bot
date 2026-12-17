@@ -67,6 +67,30 @@ func parseDraftAmendOptions(args []string) (draftAmendOptions, error) {
 	return opts, nil
 }
 
+type draftImportOptions struct {
+	file, source, sourceID, expectSHA, operator, reason string
+	apply                                               bool
+}
+
+func parseDraftImportOptions(args []string) (draftImportOptions, error) {
+	var opts draftImportOptions
+	fs := commandFlagSet("drafts import")
+	fs.StringVar(&opts.file, "file", "", "Path to the reviewed brief YAML")
+	fs.StringVar(&opts.source, "source", "operator", "Source recorded on the new draft")
+	fs.StringVar(&opts.sourceID, "source-id", "", "Source ID recorded on the new draft (default operator:<brief id>)")
+	fs.BoolVar(&opts.apply, "apply", false, "Store, index and publish the brief (default: preview only)")
+	fs.StringVar(&opts.expectSHA, "expect-sha256", "", "SHA256 of the reviewed YAML shown in preview")
+	fs.StringVar(&opts.operator, "operator", "", "Operator responsible for the import")
+	fs.StringVar(&opts.reason, "reason", "", "Reason for the import")
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if opts.file == "" || fs.NArg() != 0 {
+		return opts, fmt.Errorf("usage: threat-bot drafts import --file PATH [--source NAME] [--source-id ID] [--apply --expect-sha256 HEX --operator NAME --reason TEXT]")
+	}
+	return opts, nil
+}
+
 type draftRetirementOptions struct {
 	canonicalID, operator, reason string
 	duplicateIDs                  repeatedStringFlag

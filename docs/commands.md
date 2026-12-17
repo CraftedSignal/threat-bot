@@ -16,6 +16,7 @@ An apparently read-only database command can open/create SQLite or apply schema 
 | `drafts approve [--publish] ID` | Approves locally; `--publish` also publishes remotely. |
 | `drafts approve --all-above-score N [--publish]` | Bulk approval; review the affected set first. |
 | `drafts reject ID [--reason TEXT]` | Updates local rejection status. |
+| `drafts import --file PATH [--apply ...]` | Imports a reviewed brief as a new pending draft; preview by default, never publishes (see Reviewed corrections). |
 | `drafts republish [--id ID]` | Publishes approved drafts immediately; no preview default. |
 | `drafts republish --since RFC3339 [--exclude-id ID]` | Publishes approved drafts in a time range. |
 | `drafts notify-update --id ID --summary TEXT [--send [--force]]` | Previews the update notification an approved, published draft would send, with its published type, severity and filter fields, and when the last one went out; `--send` posts it to the configured notifier, which delivers it to every subscription whose filter matches and that opted into updates. Refuses drafts that fail the publication contract; refuses disputed or retracted claims and sends within the notification cooldown unless `--force` is given. Use it to re-send an update whose automatic dispatch was lost. |
@@ -35,6 +36,8 @@ Preview an amendment to an approved draft:
 ```
 
 Applying requires `--apply`, the preview's `--expect-sha256` and `--expect-proposed-sha256`, `--backup-dir`, `--operator`, and `--reason`. If the revised YAML omits `lastmod`, apply stamps it with the current UTC time; the proposed hash continues to cover the reviewed input YAML. The original YAML is backed up; remote publication must succeed before the local snapshot is updated. The alternative `--set-brief-id ID --set-slug SLUG` changes identity and requires careful collision review. `--resolve-unpublished-identity-collision` is only for a draft whose original identity never published.
+
+`drafts import --file PATH [--source NAME] [--source-id ID]` creates a new pending draft from an operator-reviewed brief YAML (use `/dev/stdin` to read from a pipe) when the pipeline cannot produce one. It needs no publish config and never publishes. The default is a preview showing the brief identity, CVEs and file SHA256. Preview and apply both run the publication contract and editorial-consistency checks and refuse a brief ID or slug already used by a pending or approved draft, and a CVE the content index maps to a pending or approved draft. Applying adds `--apply --expect-sha256 HEX --operator NAME --reason TEXT`; it stores the draft and its duplicate-detection index rows in one transaction. Review it with `drafts show DRAFT_ID`, then publish with `drafts approve --publish DRAFT_ID`.
 
 `drafts retire-duplicates --canonical-id ID --duplicate-id ID` previews duplicate consolidation; repeat `--duplicate-id` as needed. Applying adds `--apply --operator NAME --reason TEXT` and changes remote artifacts and local duplicate status.
 

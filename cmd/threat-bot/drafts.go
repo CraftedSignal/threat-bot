@@ -20,7 +20,7 @@ import (
 
 func handleDrafts(db *storage.DB, pub *publisher.Publisher, args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: threat-bot drafts <list|find|show|approve|reject|amend|republish|retire-duplicates|notify-update|notifications>")
+		fmt.Fprintln(os.Stderr, "Usage: threat-bot drafts <list|find|show|approve|reject|amend|import|republish|retire-duplicates|notify-update|notifications>")
 		os.Exit(1)
 	}
 
@@ -51,6 +51,11 @@ func handleDrafts(db *storage.DB, pub *publisher.Publisher, args []string) {
 			amendPub = pub
 		}
 		if err := runDraftsAmend(db, amendPub, args[1:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "import":
+		if err := runDraftsImport(db, args[1:], os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}

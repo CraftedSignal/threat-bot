@@ -23,6 +23,7 @@ An apparently read-only database command can open/create SQLite or apply schema 
 | `digests generate [--hours N] [--publish]` | Renders local approved-brief digest, default 24 hours; optional remote publication. |
 | `sources replay [--dry-run] SOURCE_ITEM_ID...` | Refetches live source items and queues replay unless dry-run; later processing can incur model cost. Use `-` to read IDs from stdin. |
 | `sources reseed [--days N] [--source-id ID] SOURCE` | Clears applicable seen-state and rewinds polling; default 14 days. It mutates state immediately. |
+| `sources unbriefed-cves` | Read-only. Lists every CVE that now meets the `monitoring.unbriefed_cve` conditions (reported by enough sources, stuck, no approved brief), one line each with the alert's fields, ignoring the activation baseline and the re-alert interval. Works when the check is disabled. |
 | `canonicalize-products --content-dir DIR [--apply]` | Previews local Markdown taxonomy changes; `--apply` writes files. |
 
 ## Reviewed corrections

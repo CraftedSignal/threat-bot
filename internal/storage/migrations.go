@@ -302,6 +302,9 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 
+	if err := migrateUnbriefedCVE(db); err != nil {
+		return err
+	}
 	if err := migratePublicationJournal(db); err != nil {
 		return err
 	}

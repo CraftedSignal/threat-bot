@@ -258,6 +258,7 @@ func runScraper() {
 		newestPublic = pub.NewestPublicBrief
 	}
 	feedFreshness := newFeedFreshnessMonitor(cfg.Monitoring, newestPublic, logger)
+	unbriefedCVE := pipeline.NewUnbriefedCVEMonitor(db, cfg.Monitoring.UnbriefedCVE, logger)
 
 	// Until this load succeeds every CVE's kev_status stays unknown, never
 	// false. A failure is logged here once; a later KEV poll retries it.
@@ -322,6 +323,7 @@ func runScraper() {
 
 		checkBriefStarvation(pipe.Decisions, startedAt, lastNewItems, &starvation, logger)
 		feedFreshness.Check(ctx)
+		unbriefedCVE.Run(ctx, time.Now())
 
 		// Auto-publish digests if publisher is configured.
 		if pub != nil {

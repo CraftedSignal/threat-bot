@@ -113,6 +113,49 @@ func TestStorageEPSSThresholdNoopRetainsHead(t *testing.T) {
 	}
 }
 
+func TestRefreshEPSSDoesNotRepublishUnchangedBriefsFromChangedSegment(t *testing.T) {
+	repo, p := newFakeFeedRepo(t)
+	p.UseSegmented = true
+	publishedAt := "2026-01-03T12:00:00Z"
+	changed := NormalizePublicationMetadata(BundleBrief{
+		ID: "changed-risk", Slug: "changed-risk", Title: "Changed risk", Summary: "Risk data changes.",
+		Content: "## Overview\nRisk data changes.\n\n## Recommendation\nUpgrade Acme Server to the vendor-fixed release and restrict network access until remediation is complete.\n", PublishedAt: publishedAt,
+		AffectedVendors: []string{"Acme"}, AffectedProducts: []string{"Acme Server"}, References: []string{"https://example.com/changed"},
+		CVEs: []BundleCVE{{ID: "CVE-2026-1000", EPSS: 0.1, EPSSPercentile: 0.5, KEVStatus: "false"}},
+	})
+	unrelated := NormalizePublicationMetadata(BundleBrief{
+		ID: "unrelated-legacy", Slug: "unrelated-legacy", Title: "Current canonical title", Summary: "An unrelated legacy brief.",
+		Content: "## Overview\nAn unrelated legacy brief.\n\n## Recommendation\nReview the cited advisory.\n", PublishedAt: publishedAt,
+		AffectedVendors: []string{"Example"}, AffectedProducts: []string{"Example Product"}, References: []string{"https://example.com/unrelated"},
+	})
+	repo.putSegment(t, "2026-01", changed, unrelated)
+	repo.putJSON(t, manifestPath, &SegmentManifest{Version: "v1", Segments: []SegmentEntry{{Path: "briefs/2026-01.json", BriefCount: 2}}})
+
+	changedPage, err := briefToMarkdown(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPageBrief := unrelated
+	legacyPageBrief.Title = "Legacy public title"
+	legacyPage, err := briefToMarkdown(legacyPageBrief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.files[publicMarkdownPath(changed)] = changedPage
+	repo.files[publicMarkdownPath(unrelated)] = legacyPage
+
+	cache := epssCacheServing(t, "cve,epss,percentile\nCVE-2026-1000,0.9,0.99\n")
+	if err := p.RefreshEPSS(cache, scraper.NewKEVCatalog(), EPSSRefreshConfig{MinScoreDelta: 0.01}, p.logger); err != nil {
+		t.Fatal(err)
+	}
+	if got := repo.files[publicMarkdownPath(unrelated)]; !bytes.Equal(got, legacyPage) {
+		t.Fatal("EPSS refresh rewrote an unchanged brief from the same segment")
+	}
+	if got := string(repo.files[publicMarkdownPath(changed)]); !strings.Contains(got, "epss: 0.9") {
+		t.Fatalf("changed brief was not projected: %s", got)
+	}
+}
+
 type failEPSSProjectionUpload struct{ mode string }
 
 func (f failEPSSProjectionUpload) RoundTrip(r *http.Request) (*http.Response, error) {

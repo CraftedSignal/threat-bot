@@ -101,12 +101,16 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
-		if refreshSegmentEPSSAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime) {
+		changedBriefs := refreshSegmentEPSSChangesAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime)
+		if len(changedBriefs) > 0 {
 			key := physicalSegmentKey(seg.Path)
 			if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
 				return fmt.Errorf("writing EPSS segment %s: %w", key, err)
 			}
 			for _, brief := range segContent.Briefs {
+				if _, changed := changedBriefs[brief.ID]; !changed {
+					continue
+				}
 				// Only existing approved public documents are refreshed. Suppressed
 				// historical records have no public document to mutate.
 				existing, _, readErr := p.fetchJSONFile(publicMarkdownPath(brief))
@@ -193,11 +197,15 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 // one segment, recomputing the priority of every brief whose CVE scores moved,
 // and reports whether any brief changed.
 func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog) bool {
-	return refreshSegmentEPSSAt(segContent, epssCache, kev, minScoreDelta, changelog, time.Now())
+	return len(refreshSegmentEPSSChangesAt(segContent, epssCache, kev, minScoreDelta, changelog, time.Now())) > 0
 }
 
 func refreshSegmentEPSSAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) bool {
-	segModified := false
+	return len(refreshSegmentEPSSChangesAt(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt)) > 0
+}
+
+func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) map[string]struct{} {
+	changedBriefs := make(map[string]struct{})
 	for i, brief := range segContent.Briefs {
 		segContent.Briefs[i].CVEs = slices.Clone(brief.CVEs)
 		briefChanged := false
@@ -279,10 +287,10 @@ func refreshSegmentEPSSAt(segContent *SegmentContent, epssCache *scraper.EPSSCac
 			current.RevisionHistory = append(current.RevisionHistory, BundleRevision{Revision: current.Revision, At: revisionAt.Format(time.RFC3339), Checksum: "sha256:" + ComputeChecksum(state), Summary: "Refreshed derived CVE risk data", ChangedFields: []string{"cves", "priority", "priority_score", "priority_signals"}, Maintenance: true})
 			segContent.Briefs[i] = current
 			changelog.RecordUpdate(brief.ID, []string{"cves.epss", "priority"})
-			segModified = true
+			changedBriefs[brief.ID] = struct{}{}
 		}
 	}
-	return segModified
+	return changedBriefs
 }
 
 // addCVEScores records the scores of every CVE the briefs carry. A CVE that

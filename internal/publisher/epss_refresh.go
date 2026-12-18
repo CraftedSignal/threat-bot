@@ -200,10 +200,6 @@ func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache
 	return len(refreshSegmentEPSSChangesAt(segContent, epssCache, kev, minScoreDelta, changelog, time.Now())) > 0
 }
 
-func refreshSegmentEPSSAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) bool {
-	return len(refreshSegmentEPSSChangesAt(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt)) > 0
-}
-
 func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) map[string]struct{} {
 	changedBriefs := make(map[string]struct{})
 	for i, brief := range segContent.Briefs {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,15 @@ func (s *mergeCompletionStore) GetLLMCache(key string) (string, bool, error) {
 func mergeCompletionPipeline(t *testing.T, db *storage.DB, model, policy string) (*Pipeline, *mergeCompletionStore) {
 	t.Helper()
 	client := shutdownStageLLM{generateJSON: func(_ context.Context, prompt, system string, out any) error {
-		if system != mergeRelevanceSystemPrompt {
+		switch system {
+		case qualitySystemPrompt:
+			*out.(*QualityScore) = QualityScore{Credibility: 5, Actionability: 5, Novelty: 5}
+			return nil
+		case extractionSystemPrompt:
+			*out.(*ExtractionResult) = ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedVendors: []string{"Acme"}, AffectedProducts: []string{"WidgetServer"}, AffectedOS: []string{"Windows Server 2022"}}
+			return nil
+		case mergeRelevanceSystemPrompt:
+		default:
 			t.Fatalf("unexpected online model call: %s", system)
 		}
 		os := "Windows Server 2022"
@@ -64,16 +73,21 @@ func retainMergeCompletion(t *testing.T, db *storage.DB, item scraper.RawItem, m
 	}
 }
 
-// Failure modes: an unrelated target reference abandons a paid completion;
-// positive or negative results cross actual claim/evidence/model boundaries;
-// or replay skips normal relevance/delta checks and mutates an unsupported
-// target. Assertions inspect the real retained artifact and canonical draft.
-func TestMergeBatchCompletionSurvivesOnlyUnchangedGroundingInput(t *testing.T) {
+func useOfflineBatchCredentials(t *testing.T) {
+	t.Helper()
 	credentials := filepath.Join(t.TempDir(), "dummy-adc.json")
 	if err := os.WriteFile(credentials, []byte(`{"type":"authorized_user","client_id":"offline-test","client_secret":"offline-test","refresh_token":"offline-test"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credentials)
+}
+
+// Failure modes: an unrelated target reference abandons a paid completion;
+// positive or negative results cross actual claim/evidence/model boundaries;
+// or replay skips normal relevance/delta checks and mutates an unsupported
+// target. Assertions inspect the real retained artifact and canonical draft.
+func TestMergeBatchCompletionSurvivesOnlyUnchangedGroundingInput(t *testing.T) {
+	useOfflineBatchCredentials(t)
 	for _, verdict := range []string{"accepted", "rejected"} {
 		for _, change := range []string{"unrelated target", "claims", "evidence", "source identity", "model", "policy"} {
 			t.Run(verdict+"/"+change, func(t *testing.T) {
@@ -142,6 +156,99 @@ func TestMergeBatchCompletionSurvivesOnlyUnchangedGroundingInput(t *testing.T) {
 					t.Fatal("pending or rejected grounding changed the canonical brief")
 				}
 			})
+		}
+	}
+}
+
+// A target-only edit must preserve the pending ordinal, including through the
+// polling caller's checkpoint invalidation path. Otherwise a completed later
+// round is abandoned or an earlier terminal failure is replayed instead.
+func TestLaterMergeBatchCompletionSurvivesTargetChange(t *testing.T) {
+	useOfflineBatchCredentials(t)
+	for _, attempt := range []int{2, 3} {
+		for _, caller := range []string{"direct", "polling"} {
+			for _, verdict := range []string{"accepted", "rejected"} {
+				t.Run(fmt.Sprintf("attempt %d/%s/%s", attempt, caller, verdict), func(t *testing.T) {
+					db := mustOpenTestDB(t)
+					defer db.Close()
+					item := seedMergeReview(t, db)
+					const model = "offline-model"
+					p, store := mergeCompletionPipeline(t, db, model, "policy-one")
+					p.maxGroundingAttempts = 3
+					extraction := &ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedVendors: []string{"Acme"}, AffectedProducts: []string{"WidgetServer"}, AffectedOS: []string{"Windows Server 2022"}}
+					var pending *llm.PendingBatchError
+					key := ""
+					for round := 1; round <= attempt; round++ {
+						ctx, _ := llm.WithStructuredBatch(llm.WithCallMetadata(context.Background(), llm.CallMetadata{SourceID: item.SourceID}))
+						if err := p.mergeIntoDraft(ctx, "draft-existing", cloneExtraction(extraction), item); !errors.As(err, &pending) {
+							t.Fatalf("round %d did not reserve grounding: %v", round, err)
+						}
+						key = store.lastRead
+						_, state, _ := pendingCheckpoint(t, db, item.SourceID)
+						if state.MergeAttempts != round || !state.MergeBatchPending {
+							t.Fatalf("round %d was not reserved: %+v", round, state)
+						}
+						if round == attempt {
+							break
+						}
+						// Retain a real malformed output and let the normal caller
+						// consume the failed round before reserving its successor.
+						retainMergeCompletion(t, db, item, model, key, "not JSON")
+						if err := p.mergeIntoDraft(ctx, "draft-existing", cloneExtraction(extraction), item); !errors.Is(err, errMergeRelevanceUnavailable) || errors.As(err, &pending) {
+							t.Fatalf("round %d failure did not consume the reservation: %v", round, err)
+						}
+						expireClaimRetry(t, db, item.SourceID)
+					}
+					report := `{"issues":[]}`
+					if verdict == "rejected" {
+						report = `{"issues":[{"kind":"unsupported_claim","field":"affected_os","brief_quote":"Windows Server 2022","reason":"The source does not establish this operating system."}]}`
+					}
+					retainMergeCompletion(t, db, item, model, key, report)
+					draft, err := db.GetDraft("draft-existing")
+					if err != nil {
+						t.Fatal(err)
+					}
+					changed := draft.BriefYAML + "\nreferences: [https://vendor.example/unrelated-update]\n"
+					if err := db.UpdateDraftYAML(draft.ID, changed); err != nil {
+						t.Fatal(err)
+					}
+					p, store = mergeCompletionPipeline(t, db, model, "policy-one")
+					p.maxGroundingAttempts = 3
+					ctx, _ := llm.WithStructuredBatch(llm.WithCallMetadata(context.Background(), llm.CallMetadata{SourceID: item.SourceID}))
+					if caller == "polling" {
+						err = p.processItem(ctx, item)
+					} else {
+						err = p.mergeIntoDraft(ctx, draft.ID, cloneExtraction(extraction), item)
+					}
+					if errors.As(err, &pending) || store.lastRead != key {
+						t.Fatalf("unrelated edit abandoned reserved round %d: old key=%s new key=%s err=%v", attempt, key, store.lastRead, err)
+					}
+					if verdict == "accepted" {
+						if err != nil {
+							t.Fatalf("accepted completion was not consumed: %v", err)
+						}
+					} else {
+						if caller == "direct" && !errors.Is(err, errMergeReviewRequired) || caller == "polling" && err != nil {
+							t.Fatalf("rejected completion was not retained: %v", err)
+						}
+						_, state, _ := pendingCheckpoint(t, db, item.SourceID)
+						if !state.ReviewHold || state.MergeAttempts != attempt {
+							t.Fatalf("rejected round %d lost its terminal review: %+v", attempt, state)
+						}
+					}
+					after, err := db.GetDraft(draft.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if verdict == "accepted" {
+						if !strings.Contains(after.BriefYAML, "Windows Server 2022") || !strings.Contains(after.BriefYAML, "https://vendor.example/unrelated-update") {
+							t.Fatal("accepted completion lost the delta or concurrent reference")
+						}
+					} else if after.BriefYAML != changed {
+						t.Fatal("rejected completion changed the canonical brief")
+					}
+				})
+			}
 		}
 	}
 }

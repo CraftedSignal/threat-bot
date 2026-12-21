@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -262,7 +263,7 @@ func TestDraftsImportCollisions(t *testing.T) {
 	for _, status := range []string{storage.StatusPending, storage.StatusApproved} {
 		t.Run("cve covered by "+status+" draft", func(t *testing.T) {
 			db := openImportDB(t)
-			seedImportDraft(t, db, "covering", status, other("unrelated", "unrelated"))
+			seedImportDraft(t, db, "covering", status, other("unrelated", "unrelated")+"cves:\n  - id: CVE-2026-2222\n")
 			seedImportIndex(t, db, "CVE-2026-2222", "covering")
 			err := runDraftsImport(db, importApplyArgs(file, importYAML), &bytes.Buffer{})
 			want := "CVE-2026-2222 is already covered by " + status + " draft covering; amend or approve that draft instead of importing"
@@ -305,6 +306,116 @@ func TestDraftsImportCollisions(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "Skipped 1 draft(s) with invalid brief YAML.") {
 			t.Fatalf("output = %s", out.String())
+		}
+	})
+}
+
+func TestDraftsImportRequiresCurrentSubjectCoverage(t *testing.T) {
+	for _, status := range []string{storage.StatusPending, storage.StatusApproved} {
+		for _, subjects := range []string{
+			"cves:\n  - id: CVE-2026-4444\n",
+			"cves: [CVE-2026-22220]\n",
+		} {
+			t.Run(status+"/"+strings.TrimSpace(subjects), func(t *testing.T) {
+				db := openImportDB(t)
+				// The index and narrative mention the imported CVE, but the
+				// current structured subject belongs to a neighboring brief.
+				neighbor := "id: brief-neighbor\nslug: neighbor\ntitle: Neighbor\npublished_at: 2026-12-01T00:00:00Z\ncontent: Historical reference CVE-2026-2222.\n" + subjects
+				seedImportDraft(t, db, "neighbor", status, neighbor)
+				seedImportIndex(t, db, "CVE-2026-2222", "neighbor")
+				before, err := db.FindByCVE("CVE-2026-2222")
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := writeImportFile(t, importYAML)
+				if err := runDraftsImport(db, []string{"--file", file}, &bytes.Buffer{}); err != nil {
+					t.Fatalf("neighbor index prevented preview: %v", err)
+				}
+				if countDrafts(t, db) != 1 {
+					t.Fatal("preview changed drafts")
+				}
+				if err := runDraftsImport(db, importApplyArgs(file, importYAML), &bytes.Buffer{}); err != nil {
+					t.Fatalf("neighbor index prevented new pending draft: %v", err)
+				}
+				if countDrafts(t, db) != 2 {
+					t.Fatal("expected exactly one new draft")
+				}
+				old, err := db.GetDraft("neighbor")
+				if err != nil || old.Status != status || old.BriefYAML != neighbor {
+					t.Fatalf("neighbor changed: %+v, %v", old, err)
+				}
+				after, err := db.FindByCVE("CVE-2026-2222")
+				if err != nil || len(after) != len(before)+1 {
+					t.Fatalf("index after import = %+v, %v", after, err)
+				}
+				var importedID string
+				for _, entry := range after {
+					if entry.DraftID == "neighbor" {
+						if !reflect.DeepEqual(entry, before[0]) {
+							t.Fatalf("existing index row changed: %+v", entry)
+						}
+					} else {
+						importedID = entry.DraftID
+					}
+				}
+				imported, err := db.GetDraft(importedID)
+				if err != nil || imported.Status != storage.StatusPending || imported.BriefYAML != importYAML {
+					t.Fatalf("new pending draft = %+v, %v", imported, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDraftsImportRetainsExactSubjectCoverageGuard(t *testing.T) {
+	for _, status := range []string{storage.StatusPending, storage.StatusApproved} {
+		for _, subjects := range []string{"cves:\n  - id: ' cve-2026-2222 '\n", "cves: [' cve-2026-2222 ']\n"} {
+			t.Run(status+"/"+strings.TrimSpace(subjects), func(t *testing.T) {
+				db := openImportDB(t)
+				seedImportDraft(t, db, "covering", status, "id: brief-covering\nslug: covering\n"+subjects)
+				seedImportIndex(t, db, "CVE-2026-2222", "covering")
+				file := writeImportFile(t, importYAML)
+				for _, args := range [][]string{{"--file", file}, importApplyArgs(file, importYAML)} {
+					err := runDraftsImport(db, args, &bytes.Buffer{})
+					want := "CVE-2026-2222 is already covered by " + status + " draft covering; amend or approve that draft instead of importing"
+					if err == nil || err.Error() != want {
+						t.Fatalf("err = %v, want %q", err, want)
+					}
+				}
+				if countDrafts(t, db) != 1 {
+					t.Fatal("covered import changed drafts")
+				}
+			})
+		}
+	}
+}
+
+func TestDraftsImportFailsClosedForUnreadableLinkedCoverage(t *testing.T) {
+	for _, status := range []string{storage.StatusPending, storage.StatusApproved} {
+		t.Run(status, func(t *testing.T) {
+			db := openImportDB(t)
+			seedImportDraft(t, db, "broken", status, "not: [valid")
+			seedImportIndex(t, db, "CVE-2026-2222", "broken")
+			file := writeImportFile(t, importYAML)
+			for _, args := range [][]string{{"--file", file}, importApplyArgs(file, importYAML)} {
+				err := runDraftsImport(db, args, &bytes.Buffer{})
+				if err == nil || !strings.Contains(err.Error(), "parsing indexed draft broken for CVE-2026-2222") {
+					t.Fatalf("expected fail-closed coverage parse error, got %v", err)
+				}
+			}
+			if countDrafts(t, db) != 1 {
+				t.Fatal("unreadable coverage import changed drafts")
+			}
+		})
+	}
+	t.Run("lookup failure", func(t *testing.T) {
+		db := openImportDB(t)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err := runDraftsImport(db, importApplyArgs(writeImportFile(t, importYAML), importYAML), &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Fatalf("expected fail-closed lookup error, got %v", err)
 		}
 	})
 }

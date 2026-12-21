@@ -105,7 +105,21 @@ func runDraftsImport(db *storage.DB, args []string, out io.Writer) error {
 				return fmt.Errorf("looking up draft %s for %s: %w", entry.DraftID, cve, err)
 			}
 			if found && (status == storage.StatusPending || status == storage.StatusApproved) {
-				return fmt.Errorf("%s is already covered by %s draft %s; amend or approve that draft instead of importing", cve, status, entry.DraftID)
+				draft, err := db.GetDraft(entry.DraftID)
+				if err != nil {
+					return fmt.Errorf("reading indexed draft %s for %s: %w", entry.DraftID, cve, err)
+				}
+				existing, err := publisher.ParseBriefYAML(draft.BriefYAML)
+				if err != nil {
+					return fmt.Errorf("parsing indexed draft %s for %s: %w", entry.DraftID, cve, err)
+				}
+				// An index row can outlive a neighboring CVE's removal from
+				// the draft. Only its current declared subjects prove coverage.
+				for _, subject := range existing.CVEs {
+					if strings.EqualFold(strings.TrimSpace(subject.ID), cve) {
+						return fmt.Errorf("%s is already covered by %s draft %s; amend or approve that draft instead of importing", cve, status, entry.DraftID)
+					}
+				}
 			}
 		}
 	}

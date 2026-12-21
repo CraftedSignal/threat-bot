@@ -115,6 +115,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  drafts approve   Approve a draft brief")
 	fmt.Fprintln(os.Stderr, "  drafts reject    Reject a draft brief")
 	fmt.Fprintln(os.Stderr, "  drafts amend     Preview or apply one approved draft correction")
+	fmt.Fprintln(os.Stderr, "  drafts correct-pending Preview or audit a local pending correction; requires all other DB writers quiesced")
 	fmt.Fprintln(os.Stderr, "  drafts retire-duplicates Remove published duplicates after canonical correction")
 	fmt.Fprintln(os.Stderr, "  drafts republish Republish approved drafts (optional --id ID or --since RFC3339, --exclude-id ID)")
 	fmt.Fprintln(os.Stderr, "  digests generate Generate a digest of approved briefs")

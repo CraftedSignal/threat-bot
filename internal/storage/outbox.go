@@ -13,6 +13,8 @@ const (
 	// OutboxKindRetirement is a duplicate brief queued for removal. Its row ID
 	// is "retire:<retired brief ID>" and its payload is JSON.
 	OutboxKindRetirement = "retirement"
+	// OutboxRetirementPrefix is the persisted retirement wire identity.
+	OutboxRetirementPrefix = "retire:"
 )
 
 // OutboxRow is one buffered publication awaiting a feed flush. For briefs

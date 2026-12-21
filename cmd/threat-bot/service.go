@@ -279,6 +279,20 @@ func runScraper() {
 	lastArtifactPrune := time.Now()
 	for {
 		drainServiceNotifications(ctx, pipe.DrainNotifications, logger)
+		// Refresh accepted risk before polling or paid processing can occupy the loop.
+		if pub != nil {
+			// EPSS refresh: periodically re-score CVEs across all segments.
+			if !admission.Closed() && time.Since(lastEPSSRefresh) >= cfg.EPSS.RefreshInterval {
+				if err := pub.RefreshEPSS(epssCache, kevCatalog, publisher.EPSSRefreshConfig{
+					Interval:      cfg.EPSS.RefreshInterval,
+					MinScoreDelta: cfg.EPSS.MinScoreDelta,
+				}, logger); err != nil {
+					logger.Error("EPSS refresh failed", "error", err)
+				} else {
+					lastEPSSRefresh = time.Now()
+				}
+			}
+		}
 		if time.Since(lastArtifactPrune) >= 24*time.Hour {
 			if err := db.PruneProcessingArtifacts(time.Now().UTC()); err != nil {
 				logger.Warn("pruning completed processing artifacts", "error", err)
@@ -356,18 +370,6 @@ func runScraper() {
 			}
 			if age := time.Since(lastWeeklyDigest); age > 8*24*time.Hour {
 				logger.Warn("weekly digest overdue", "last_published", lastWeeklyDigest, "age", age.Round(time.Hour))
-			}
-
-			// EPSS refresh: periodically re-score CVEs across all segments.
-			if !admission.Closed() && time.Since(lastEPSSRefresh) >= cfg.EPSS.RefreshInterval {
-				if err := pub.RefreshEPSS(epssCache, kevCatalog, publisher.EPSSRefreshConfig{
-					Interval:      cfg.EPSS.RefreshInterval,
-					MinScoreDelta: cfg.EPSS.MinScoreDelta,
-				}, logger); err != nil {
-					logger.Error("EPSS refresh failed", "error", err)
-				} else {
-					lastEPSSRefresh = time.Now()
-				}
 			}
 		}
 

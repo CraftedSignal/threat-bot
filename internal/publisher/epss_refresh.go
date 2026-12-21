@@ -63,9 +63,10 @@ func applyEPSSUpdate(old BundleCVE, newEPSS, newPct float64, kev kevMembership, 
 }
 
 // RefreshEPSS runs the daily EPSS refresh job. It downloads fresh EPSS scores
-// and walks the feed one segment at a time: briefs whose CVE scores moved get
-// their priority recomputed, and each changed segment blob is staged before
-// the next one is fetched, so the refresh never holds more than one segment.
+// and scans accepted risk before refreshing the feed one segment at a time.
+// Briefs whose CVE scores moved get their priority recomputed, and each changed
+// segment blob is staged before the next refresh read. Neither pass retains
+// more than one decrypted segment.
 // The segments, CVE metadata, changelog, and manifest become visible through
 // one branch update. The CVE metadata index is rebuilt from every segment.
 // kev is the CISA KEV catalog; while it has not loaded, KEV fields are kept.
@@ -133,6 +134,10 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err := requireCurrentSegments(manifest.Segments); err != nil {
 		return err
 	}
+	conflictingCVEs, err := p.acceptedCVERiskConflicts(manifest.Segments, heldCVEs)
+	if err != nil {
+		return err
+	}
 	scores := make(map[string]CVEScore)
 	var discovered []string
 	var firstReview error
@@ -148,7 +153,7 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
-		changedBriefs := refreshSegmentEPSSChangesWithHolds(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime, heldCVEs)
+		changedBriefs := refreshSegmentEPSSChangesWithConflictsAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime, heldCVEs, conflictingCVEs)
 		if len(changedBriefs) > 0 {
 			key := physicalSegmentKey(seg.Path)
 			if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
@@ -284,6 +289,10 @@ func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.
 }
 
 func refreshSegmentEPSSChangesWithHolds(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time, heldCVEs map[string]bool) map[string]struct{} {
+	return refreshSegmentEPSSChangesWithConflictsAt(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt, heldCVEs, nil)
+}
+
+func refreshSegmentEPSSChangesWithConflictsAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time, heldCVEs map[string]bool, conflictingCVEs map[string]struct{}) map[string]struct{} {
 	changedBriefs := make(map[string]struct{})
 	for i, brief := range segContent.Briefs {
 		segContent.Briefs[i].CVEs = slices.Clone(brief.CVEs)
@@ -297,6 +306,11 @@ func refreshSegmentEPSSChangesWithHolds(segContent *SegmentContent, epssCache *s
 				continue
 			}
 			changed, updated := applyEPSSUpdate(cve, epssScore.EPSS, epssScore.Percentile, lookupKEV(kev, cve.ID), minScoreDelta)
+			// Repair only divergent accepted risk, without creating a revision
+			// for an occurrence that already has the authoritative values.
+			if _, conflicting := conflictingCVEs[cve.ID]; conflicting && derivedCVERisk(cve) != derivedCVERisk(updated) {
+				changed = true
+			}
 			if changed {
 				segContent.Briefs[i].CVEs[j] = updated
 				briefChanged = true
@@ -375,12 +389,50 @@ func refreshSegmentEPSSChangesWithHolds(segContent *SegmentContent, epssCache *s
 	return changedBriefs
 }
 
+type cveDerivedRisk struct {
+	epss       float64
+	percentile float64
+	kev        bool
+}
+
+func derivedCVERisk(cve BundleCVE) cveDerivedRisk {
+	return cveDerivedRisk{epss: cve.EPSS, percentile: cve.EPSSPercentile, kev: cve.KEV}
+}
+
+// acceptedCVERiskConflicts scans the same transaction-pinned accepted segments
+// before any refresh writes. Only derived risk tuples are retained, so both
+// passes hold one decrypted segment at a time. Conflicting occurrences need a
+// common authoritative value even when their individual score deltas are small.
+func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, heldCVEs map[string]bool) (map[string]struct{}, error) {
+	accepted := make(map[string]cveDerivedRisk)
+	conflicting := make(map[string]struct{})
+	for _, entry := range segments {
+		content, _, err := p.fetchManifestSegment(entry)
+		if err != nil {
+			return nil, fmt.Errorf("reading accepted CVE risk from %s: %w", entry.Path, err)
+		}
+		for _, brief := range content.Briefs {
+			for _, cve := range brief.CVEs {
+				if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
+					continue
+				}
+				risk := derivedCVERisk(cve)
+				if previous, exists := accepted[cve.ID]; exists && previous != risk {
+					conflicting[cve.ID] = struct{}{}
+				}
+				accepted[cve.ID] = risk
+			}
+		}
+	}
+	return conflicting, nil
+}
+
 // addCVEScores records the scores of every CVE the briefs carry. A CVE that
 // appears in several briefs must have the same accepted refreshed risk data.
 func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) error {
 	for _, brief := range briefs {
 		for _, cve := range brief.CVEs {
-			if previous, ok := scores[cve.ID]; ok && (previous.EPSS != cve.EPSS || previous.EPSSPercentile != cve.EPSSPercentile || previous.KEV != cve.KEV) {
+			if previous, ok := scores[cve.ID]; ok && (cveDerivedRisk{epss: previous.EPSS, percentile: previous.EPSSPercentile, kev: previous.KEV}) != derivedCVERisk(cve) {
 				return fmt.Errorf("accepted CVE risk data conflicts across briefs: %s", cve.ID)
 			}
 			scores[cve.ID] = CVEScore{

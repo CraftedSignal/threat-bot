@@ -180,7 +180,11 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 	if err := p.saveCandidate(key, state, retryAt); err != nil {
 		return err
 	}
-	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%s:%d", p.processingKey(item), draftID, targetKey, state.MergeAttempts))
+	// Relevance and the applied delta are recomputed against the current
+	// target below. Its unrelated edits must not abandon an exact paid delta
+	// check: the batch key already binds the full checker input and schema.
+	// Source evidence/policy, draft, model and reserved attempt stay isolated.
+	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%d", p.processingKey(item), draftID, state.MergeAttempts))
 	err = p.unionIntoDraft(mergeCtx, draftID, extraction, item)
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return ctxErr

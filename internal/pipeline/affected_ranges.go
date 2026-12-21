@@ -297,23 +297,35 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 		doc["source_assessment"] = assessment
 	}
 	prior := nonEmptyTrimmed(yamlStringList(assessment["gaps"]))
-	changed := false
+	before := append([]string(nil), prior...)
 	for _, gap := range gaps {
+		// Validation normalizes generated prose before every resumed check.
+		// Use that same spelling here, otherwise a source product containing
+		// an en dash buys a new gap and batch request on every poll.
+		gap = normalizePublicProse(gap)
 		// Replace only the exact machine-generated legacy wording for this
 		// scope. Retained candidates may already contain it, and retaining it
 		// would continue to contradict an explicitly sourced solution.
 		legacy := strings.Replace(gap, "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE.", "Do not infer a fixed release from this record.", 1)
-		for i := range prior {
-			if prior[i] == legacy {
-				prior[i] = gap
-				changed = true
+		kept := make([]string, 0, len(prior)+1)
+		found := false
+		for _, line := range prior {
+			normalized := normalizePublicProse(line)
+			if normalized == gap || normalized == legacy {
+				if !found {
+					kept = append(kept, gap)
+					found = true
+				}
+				continue
 			}
+			kept = append(kept, line)
 		}
-		if !slices.Contains(prior, gap) {
-			prior = append(prior, gap)
-			changed = true
+		if !found {
+			kept = append(kept, gap)
 		}
+		prior = kept
 	}
+	changed := !slices.Equal(prior, before)
 	if changed {
 		assessment["gaps"] = prior
 	}

@@ -177,7 +177,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 			}
 			p := newPipeline()
 			item := structuredWaveCandidate(t, p, "grounding-metadata", "Harbor")
-			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			_, state, _ := pendingCheckpoint(t, db, item.SourceID)
 			item.Title += " CVE-2026-1234"
 			state.Item = item
 			state.EvidenceKey = ""
@@ -193,7 +193,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 				err := p.processItem(ctx, item)
 				var pending *llm.PendingBatchError
 				var held durableGroundingHoldError
-				if !errors.As(err, &pending) && !((kind == "changed-checker-view" || kind == "legacy-missing-association" || kind == "corrupt-scope") && errors.As(err, &held)) {
+				if !errors.As(err, &pending) && ((kind != "changed-checker-view" && kind != "legacy-missing-association" && kind != "corrupt-scope") || !errors.As(err, &held)) {
 					t.Fatalf("expected pending or bounded changed-input hold: %v", err)
 				}
 				session.Flush(ctx, func(req llm.Request) bool {
@@ -211,7 +211,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 				}}
 				drive(p)
 				p.grounding.llm = checker
-				cp, state, _ = pendingCheckpoint(t, db, item.SourceID)
+				_, state, _ = pendingCheckpoint(t, db, item.SourceID)
 				scope := "grounding:" + state.GroundingDeferredReservation + ":" + p.acceptedGroundingDigest(state) + "/initial"
 				seedCalls := 2
 				if provider.initialPending {
@@ -247,7 +247,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 			if provider.initial != 1 || provider.evidence != wantEvidence {
 				t.Fatalf("fixture did not retain the expected old stage: initial=%d evidence=%d want_evidence=%d", provider.initial, provider.evidence, wantEvidence)
 			}
-			cp, state, _ = pendingCheckpoint(t, db, item.SourceID)
+			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
 			before := p.acceptedGroundingDigest(state)
 			token := state.GroundingDeferredReservation
 			if strings.HasPrefix(kind, "legacy-") || kind == "corrupt-scope" {

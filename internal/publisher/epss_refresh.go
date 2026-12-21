@@ -134,7 +134,7 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err := requireCurrentSegments(manifest.Segments); err != nil {
 		return err
 	}
-	conflictingCVEs, err := p.acceptedCVERiskConflicts(manifest.Segments, heldCVEs)
+	conflictingCVEs, err := p.acceptedCVERiskConflicts(manifest.Segments, epssCache, kev, cfg.MinScoreDelta, heldCVEs)
 	if err != nil {
 		return err
 	}
@@ -306,8 +306,8 @@ func refreshSegmentEPSSChangesWithConflictsAt(segContent *SegmentContent, epssCa
 				continue
 			}
 			changed, updated := applyEPSSUpdate(cve, epssScore.EPSS, epssScore.Percentile, lookupKEV(kev, cve.ID), minScoreDelta)
-			// Repair only divergent accepted risk, without creating a revision
-			// for an occurrence that already has the authoritative values.
+			// Reconcile the group without creating a revision for an
+			// occurrence that already has the authoritative risk values.
 			if _, conflicting := conflictingCVEs[cve.ID]; conflicting && derivedCVERisk(cve) != derivedCVERisk(updated) {
 				changed = true
 			}
@@ -401,10 +401,14 @@ func derivedCVERisk(cve BundleCVE) cveDerivedRisk {
 
 // acceptedCVERiskConflicts scans the same transaction-pinned accepted segments
 // before any refresh writes. Only derived risk tuples are retained, so both
-// passes hold one decrypted segment at a time. Conflicting occurrences need a
-// common authoritative value even when their individual score deltas are small.
-func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, heldCVEs map[string]bool) (map[string]struct{}, error) {
-	accepted := make(map[string]cveDerivedRisk)
+// passes hold one decrypted segment at a time. Reconcile groups whose accepted
+// values disagree or whose ordinary updates would leave them inconsistent.
+// The current attempt's held CVEs are excluded before any prospective update.
+func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, heldCVEs map[string]bool) (map[string]struct{}, error) {
+	type riskTransition struct {
+		accepted, refreshed cveDerivedRisk
+	}
+	accepted := make(map[string]riskTransition)
 	conflicting := make(map[string]struct{})
 	for _, entry := range segments {
 		content, _, err := p.fetchManifestSegment(entry)
@@ -416,7 +420,12 @@ func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, heldCVEs m
 				if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
 					continue
 				}
-				risk := derivedCVERisk(cve)
+				risk := riskTransition{accepted: derivedCVERisk(cve), refreshed: derivedCVERisk(cve)}
+				if score, found := epssCache.Lookup(cve.ID); found {
+					if changed, updated := applyEPSSUpdate(cve, score.EPSS, score.Percentile, lookupKEV(kev, cve.ID), minScoreDelta); changed {
+						risk.refreshed = derivedCVERisk(updated)
+					}
+				}
 				if previous, exists := accepted[cve.ID]; exists && previous != risk {
 					conflicting[cve.ID] = struct{}{}
 				}

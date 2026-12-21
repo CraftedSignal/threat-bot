@@ -281,6 +281,8 @@ func TestStorageEPSSReconcilesAcceptedDuplicateRisk(t *testing.T) {
 		{name: "percentile_only", first: BundleCVE{ID: sharedID, EPSS: 0.00355, CVSS: 8.7, KEVStatus: "false"}, second: BundleCVE{ID: sharedID, EPSS: 0.00355, EPSSPercentile: 0.0922, CVSS: 6.1, KEVStatus: "false"}, score: "0.00355,0.30892", kevKnown: true, changed: 2},
 		{name: "already_current_occurrence", first: first, second: BundleCVE{ID: sharedID, EPSS: 0.00355, EPSSPercentile: 0.30892, CVSS: 6.1, KEVStatus: "false"}, score: "0.00355,0.30892", kevKnown: true, changed: 1},
 		{name: "known_kev_conflict", first: BundleCVE{ID: sharedID, EPSS: 0.00355, EPSSPercentile: 0.30892, CVSS: 8.7, KEV: true, KEVStatus: "true"}, second: BundleCVE{ID: sharedID, EPSS: 0.00355, EPSSPercentile: 0.30892, CVSS: 6.1, KEVStatus: "false"}, score: "0.00355,0.30892", kevKnown: true, changed: 1},
+		{name: "mixed_kev_status_updates_peer", first: BundleCVE{ID: sharedID, EPSS: 0.00032, EPSSPercentile: 0.0922, CVSS: 8.7, KEVStatus: "unknown"}, second: second, score: "0.00355,0.30892", kevKnown: true, changed: 2},
+		{name: "mixed_kev_status_catalog_unknown", first: BundleCVE{ID: sharedID, EPSS: 0.00032, EPSSPercentile: 0.0922, CVSS: 8.7, KEVStatus: "unknown"}, second: second, score: "0.00355,0.30892"},
 		{name: "source_unavailable", first: first, second: second, kevKnown: true, wantError: true},
 		{name: "unknown_kev_conflict", first: BundleCVE{ID: sharedID, CVSS: 8.7, KEV: true, KEVStatus: "true"}, second: second, score: "0.00355,0.30892", wantError: true},
 		{name: "held_conflicting_accepted_risk_fails_closed", first: first, second: second, score: "0.00355,0.30892", kevKnown: true, invalidCoverage: true, wantError: true},

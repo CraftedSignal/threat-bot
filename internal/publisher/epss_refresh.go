@@ -2,10 +2,12 @@ package publisher
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
@@ -71,12 +73,53 @@ func (p *Publisher) RefreshEPSS(epssCache *scraper.EPSSCache, kev *scraper.KEVCa
 	if err := epssCache.RefreshIfOlderThan(cfg.Interval); err != nil {
 		return fmt.Errorf("refreshing EPSS cache: %w", err)
 	}
-	return p.withAtomicPublication("chore: publish EPSS refresh", func() error {
-		return p.refreshEPSSRelease(epssCache, kev, cfg, logger)
-	})
+	heldCVEs := make(map[string]bool)
+	nested := p.publication != nil
+	for {
+		err := p.withAtomicPublication("chore: publish EPSS refresh", func() error {
+			return p.refreshEPSSRelease(epssCache, kev, cfg, logger, heldCVEs)
+		})
+		// Only retry an explicitly aborted transaction. In particular, a joined
+		// abort failure must not be mistaken for a safe retry.
+		hold, ok := err.(*epssEditorialHold)
+		if !ok || nested {
+			return err
+		}
+		added := false
+		for _, id := range hold.cves {
+			if !heldCVEs[id] {
+				heldCVEs[id] = true
+				added = true
+			}
+		}
+		if !added {
+			return fmt.Errorf("EPSS editorial hold made no progress: %w", hold)
+		}
+		logger.Warn("EPSS CVEs held for editorial review", "brief_id", hold.briefID, "held_cve_count", len(hold.cves), "error", hold.reason)
+	}
 }
 
-func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger) error {
+type epssEditorialHold struct {
+	briefID string
+	cves    []string
+	reason  error
+}
+
+func (e *epssEditorialHold) Error() string {
+	return fmt.Sprintf("EPSS hold %s: %v", e.briefID, e.reason)
+}
+
+func epssBriefCVEs(b BundleBrief) []string {
+	var ids []string
+	for _, cve := range b.CVEs {
+		if id := strings.ToUpper(strings.TrimSpace(cve.ID)); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger, heldCVEs map[string]bool) error {
 	manifest, manifestSHA, err := p.fetchManifest()
 	if err != nil {
 		return fmt.Errorf("fetching manifest: %w", err)
@@ -91,6 +134,10 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 		return err
 	}
 	scores := make(map[string]CVEScore)
+	var discovered []string
+	var firstReview error
+	var firstReviewBrief string
+	var scoreErr error
 	modifiedSegments := 0
 	runTime := p.publicationTime()
 	now := runTime.Format(time.RFC3339)
@@ -101,7 +148,7 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
-		changedBriefs := refreshSegmentEPSSChangesAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime)
+		changedBriefs := refreshSegmentEPSSChangesWithHolds(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime, heldCVEs)
 		if len(changedBriefs) > 0 {
 			key := physicalSegmentKey(seg.Path)
 			if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
@@ -119,6 +166,19 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 				}
 				if len(existing) > 0 {
 					if err := p.publishBriefMarkdown(brief); err != nil {
+						var review *publicBriefReviewError
+						if errors.As(err, &review) {
+							ids := epssBriefCVEs(brief)
+							if len(ids) == 0 {
+								return fmt.Errorf("required EPSS Markdown %s: %w", brief.ID, err)
+							}
+							discovered = append(discovered, ids...)
+							logger.Warn("EPSS brief needs editorial review", "brief_id", brief.ID, "cves", ids, "error", err)
+							if firstReview == nil {
+								firstReview, firstReviewBrief = err, brief.ID
+							}
+							continue
+						}
 						return fmt.Errorf("required EPSS Markdown %s: %w", brief.ID, err)
 					}
 				}
@@ -126,9 +186,28 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 
 			modifiedSegments++
 		}
-		if err := addCVEScores(scores, segContent.Briefs); err != nil {
-			return err
+		if err := addCVEScores(scores, segContent.Briefs); err != nil && scoreErr == nil {
+			scoreErr = err
 		}
+	}
+
+	// An editorial failure invalidates this entire staged attempt. Discover all
+	// failures before aborting so one clean retry can hold their CVEs globally.
+	// Other CVEs in a shared brief may still be refreshed independently.
+	var expanded []string
+	seen := make(map[string]bool)
+	for _, id := range discovered {
+		if !heldCVEs[id] && !seen[id] {
+			seen[id] = true
+			expanded = append(expanded, id)
+		}
+	}
+	if len(expanded) > 0 {
+		slices.Sort(expanded)
+		return &epssEditorialHold{briefID: firstReviewBrief, cves: expanded, reason: firstReview}
+	}
+	if scoreErr != nil {
+		return scoreErr
 	}
 
 	if modifiedSegments == 0 {
@@ -201,11 +280,18 @@ func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache
 }
 
 func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) map[string]struct{} {
+	return refreshSegmentEPSSChangesWithHolds(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt, nil)
+}
+
+func refreshSegmentEPSSChangesWithHolds(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time, heldCVEs map[string]bool) map[string]struct{} {
 	changedBriefs := make(map[string]struct{})
 	for i, brief := range segContent.Briefs {
 		segContent.Briefs[i].CVEs = slices.Clone(brief.CVEs)
 		briefChanged := false
 		for j, cve := range brief.CVEs {
+			if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
+				continue
+			}
 			epssScore, found := epssCache.Lookup(cve.ID)
 			if !found {
 				continue

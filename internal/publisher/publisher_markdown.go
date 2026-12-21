@@ -447,6 +447,13 @@ func publicMarkdownPath(b BundleBrief) string {
 	return publicMarkdownDir + strings.ToLower(firstNonEmpty(b.Slug, b.ID)) + ".md"
 }
 
+// publicBriefReviewError identifies deterministic problems in one public brief.
+// Storage and transport failures are deliberately not classified as review.
+type publicBriefReviewError struct{ err error }
+
+func (e *publicBriefReviewError) Error() string { return e.err.Error() }
+func (e *publicBriefReviewError) Unwrap() error { return e.err }
+
 // RenderPublicBriefMarkdown applies the same redaction, suppression, and
 // existing-identity checks as the live publisher without performing I/O. It
 // supports atomic repository migrations that rebuild many pages in one Git
@@ -457,18 +464,18 @@ func RenderPublicBriefMarkdown(b BundleBrief, existing []byte) (path string, con
 		return path, nil, b, false, nil
 	}
 	if err := validatePublicSourceReferences(b); err != nil {
-		return path, nil, b, false, err
+		return path, nil, b, false, &publicBriefReviewError{err}
 	}
 	// Backfill and maintenance render stored bundles without prepareBrief.
 	// Recheck the exact normalized snapshot so these routes share the same
 	// editorial gate as new, merged, and manually published briefs.
 	b, err = preserveExistingPublicIdentity(b, existing)
 	if err != nil {
-		return path, nil, b, false, err
+		return path, nil, b, false, &publicBriefReviewError{err}
 	}
 	b.CVEs, err = normalizePublicCVERows(b.CVEs)
 	if err != nil {
-		return path, nil, b, false, err
+		return path, nil, b, false, &publicBriefReviewError{err}
 	}
 	b.AffectedProducts = pipeline.CleanProductList(b.AffectedProducts)
 	raw, marshalErr := yaml.Marshal(b)
@@ -476,7 +483,7 @@ func RenderPublicBriefMarkdown(b BundleBrief, existing []byte) (path string, con
 		return path, nil, b, false, marshalErr
 	}
 	if issues := pipeline.ValidatePublicationConsistency(string(raw)); len(issues) > 0 {
-		return path, nil, b, false, fmt.Errorf("brief requires editorial review: %s", strings.Join(issues, "; "))
+		return path, nil, b, false, &publicBriefReviewError{fmt.Errorf("brief requires editorial review: %s", strings.Join(issues, "; "))}
 	}
 	content, err = briefToMarkdown(b)
 	if err != nil {
@@ -487,7 +494,7 @@ func RenderPublicBriefMarkdown(b BundleBrief, existing []byte) (path string, con
 		issues = append(issues, feedcontract.CheckBriefAppendOnly(path, existing, content)...)
 	}
 	if len(issues) > 0 {
-		return path, nil, b, false, fmt.Errorf("public feed contract %s: %s", issues[0].Code, issues[0].Message)
+		return path, nil, b, false, &publicBriefReviewError{fmt.Errorf("public feed contract %s: %s", issues[0].Code, issues[0].Message)}
 	}
 	return path, content, b, true, nil
 }
@@ -851,7 +858,7 @@ func (p *Publisher) publishBriefMarkdown(b BundleBrief) error {
 		return nil
 	}
 	if err := validatePublicSourceReferences(b); err != nil {
-		return err
+		return &publicBriefReviewError{err}
 	}
 	path := publicMarkdownPath(b)
 	redirectPath := "site/static/briefs/" + normalizedSlug(firstNonEmpty(b.Slug, b.ID)) + "/index.html"

@@ -44,12 +44,20 @@ type groundingScopeJob struct {
 	output  string
 	initial bool
 }
+
+const (
+	groundingScopeInitialReadyDrive = 3
+	groundingScopeMaxStageDrives    = 32
+	groundingScopeStageTimeout      = 30 * time.Second
+)
+
 type groundingScopeProvider struct {
 	mu             sync.Mutex
 	uploads        map[string]json.RawMessage
 	jobs           map[string]groundingScopeJob
 	initial        int
 	initialPending bool
+	drives         int
 	evidence       int
 	firstInitial   string
 	changedInitial bool
@@ -119,7 +127,7 @@ func (f *groundingScopeProvider) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		state := "JOB_STATE_RUNNING"
-		if job.initial && !f.initialPending {
+		if job.initial && !f.initialPending && f.drives >= groundingScopeInitialReadyDrive {
 			state = "JOB_STATE_SUCCEEDED"
 		}
 		json.NewEncoder(w).Encode(map[string]any{"name": name, "state": state, "outputInfo": map[string]any{"gcsOutputDirectory": "gs://bkt/" + strings.TrimSuffix(job.output, "/output.jsonl")}})
@@ -187,9 +195,15 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 			}
 			const id = "CVE-2026-1234"
 			p.cveVerifier.cache[id] = &CVEMeta{Verification: CVEVerification{Status: "unavailable", Source: "nvd+cve_program", CheckedAt: time.Now().Add(-time.Hour)}, CachedAt: time.Now()}
-			drive := func(p *Pipeline) {
+			advance := func() {
+				provider.mu.Lock()
+				provider.drives++
+				provider.mu.Unlock()
+			}
+			drive := func(ctx context.Context, p *Pipeline) {
 				t.Helper()
-				ctx, session := llm.WithStructuredBatch(context.Background())
+				advance()
+				ctx, session := llm.WithStructuredBatch(ctx)
 				err := p.processItem(ctx, item)
 				var pending *llm.PendingBatchError
 				var held durableGroundingHoldError
@@ -201,6 +215,37 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 					return e == nil && snapshot != nil && p.structuredBatchEligible(ctx, item, *snapshot, req.Scope)
 				})
 			}
+			// A completed provider poll need not be consumed in the same pass.
+			// Observe the real stage rather than assuming two passes are enough.
+			awaitStage := func(phase string, wantEvidence int, step func(context.Context)) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(context.Background(), groundingScopeStageTimeout)
+				defer cancel()
+				for attempt := 1; attempt <= groundingScopeMaxStageDrives; attempt++ {
+					if attempt > 1 && ctx.Err() != nil {
+						t.Fatalf("%s exhausted its stage deadline: %v", phase, ctx.Err())
+					}
+					step(ctx) // Every phase, including a held resume, runs at least once.
+					provider.mu.Lock()
+					initial, evidence, drives := provider.initial, provider.evidence, provider.drives
+					provider.mu.Unlock()
+					if initial > 1 || evidence > wantEvidence {
+						t.Fatalf("%s bought extra work: initial=%d evidence=%d want_evidence=%d", phase, initial, evidence, wantEvidence)
+					}
+					if ctx.Err() != nil {
+						t.Fatalf("%s did not reach its stage within %v: initial=%d evidence=%d want_evidence=%d", phase, groundingScopeStageTimeout, initial, evidence, wantEvidence)
+					}
+					if initial == 1 && evidence == wantEvidence {
+						t.Logf("%s ready after %d normal drives: initial=%d evidence=%d total_drives=%d", phase, attempt, initial, evidence, drives)
+						return
+					}
+				}
+				t.Fatalf("%s did not reach its stage within %d normal drives", phase, groundingScopeMaxStageDrives)
+			}
+			wantEvidence := 1
+			if provider.initialPending {
+				wantEvidence = 0
+			}
 			if strings.HasPrefix(kind, "legacy-") {
 				// Reserve/prepare with the normal pipeline, then seed genuine old
 				// wire/scope associations through the real batch client. This is
@@ -209,16 +254,13 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 				p.grounding.llm = referenceTestLLM{respond: func(context.Context, string, string, *llm.Schema, any) error {
 					return &llm.PendingBatchError{Keys: []string{"legacy-preparation"}}
 				}}
-				drive(p)
+				drive(context.Background(), p)
 				p.grounding.llm = checker
 				_, state, _ = pendingCheckpoint(t, db, item.SourceID)
 				scope := "grounding:" + state.GroundingDeferredReservation + ":" + p.acceptedGroundingDigest(state) + "/initial"
-				seedCalls := 2
-				if provider.initialPending {
-					seedCalls = 1
-				}
-				for i := 0; i < seedCalls; i++ {
-					ctx, session := llm.WithStructuredBatch(context.Background())
+				awaitStage("old-scope preparation", wantEvidence, func(ctx context.Context) {
+					advance()
+					ctx, session := llm.WithStructuredBatch(ctx)
 					ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{SourceID: item.SourceID, Stage: "grounding"}), scope)
 					_, err := p.grounding.Check(ctx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), state.Extraction, state.BriefYAML), p.groundingViewWithDoSSeverity(state.BriefYAML, state))
 					var pending *llm.PendingBatchError
@@ -226,7 +268,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 						t.Fatalf("old-scope fixture did not suspend: %v", err)
 					}
 					session.Flush(ctx, nil)
-				}
+				})
 				if kind == "legacy-missing-association" || kind == "legacy-orphan-initial" {
 					refs, err := db.ListBatchJobReferences()
 					if err != nil || len(refs) != 1 {
@@ -237,12 +279,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 					}
 				}
 			} else {
-				drive(p)
-				drive(p)
-			}
-			wantEvidence := 1
-			if provider.initialPending {
-				wantEvidence = 0
+				awaitStage("preparation", wantEvidence, func(ctx context.Context) { drive(ctx, p) })
 			}
 			if provider.initial != 1 || provider.evidence != wantEvidence {
 				t.Fatalf("fixture did not retain the expected old stage: initial=%d evidence=%d want_evidence=%d", provider.initial, provider.evidence, wantEvidence)
@@ -291,7 +328,7 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 					meta := p.cveVerifier.cache[id]
 					meta.CachedAt = time.Now().Add(-6 * time.Minute)
 				}
-				drive(p)
+				awaitStage(fmt.Sprintf("resume-%d", cycle+1), wantEvidence, func(ctx context.Context) { drive(ctx, p) })
 			}
 			_, after, _ := pendingCheckpoint(t, db, item.SourceID)
 			if provider.initial != 1 || provider.evidence != wantEvidence {

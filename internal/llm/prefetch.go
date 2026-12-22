@@ -496,7 +496,7 @@ func (c *PrefetchClient) GenerateStructured(ctx context.Context, prompt, system 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if handled, err := c.generateStructuredBatch(ctx, prompt, system, schema, out); handled {
+	if handled, err := c.generateStructuredBatch(ctx, prompt, system, schema, out, structuredBatchNormal); handled {
 		return err
 	}
 	if err := checkGate(c.admission); err != nil {

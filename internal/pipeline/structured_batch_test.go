@@ -249,7 +249,7 @@ func TestStructuredBatchFlushRejectsChangedVerifiedPrimaryEvidence(t *testing.T)
 		if err := yaml.Unmarshal([]byte(cp.Payload), &saved); err != nil {
 			t.Fatal(err)
 		}
-		req := llm.Request{Metadata: llm.CallMetadata{SourceID: item.SourceID, Stage: "grounding"}, Scope: "grounding:reserved:" + p.acceptedGroundingDigest(saved) + "/initial"}
+		req := llm.Request{Metadata: llm.CallMetadata{SourceID: item.SourceID, Stage: "grounding"}, Scope: "grounding:reserved:" + saved.GroundingDeferredScopeDigest + "/initial"}
 		if !eligible(req) {
 			t.Fatal("original verified evidence rejected")
 		}

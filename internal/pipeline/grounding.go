@@ -464,10 +464,23 @@ const groundingRepairSystemPrompt = "Revise the threat brief to contain only cla
 // source material the checker saw. The caller must validate and re-check the
 // result before it can be saved or published.
 func (g *GroundingChecker) Repair(ctx context.Context, sourceTitle, sourceContent, briefYAML string, issues []string) (string, error) {
-	return g.repair(ctx, sourceTitle, sourceContent, briefYAML, issues, false)
+	return g.repair(ctx, sourceTitle, sourceContent, briefYAML, issues, "")
 }
 
-func (g *GroundingChecker) repair(ctx context.Context, sourceTitle, sourceContent, briefYAML string, issues []string, nvd bool) (string, error) {
+// repairGuidance is the part of a repair request that depends on the item:
+// rules its writer was given for this source, which a rewrite has to keep to.
+func repairGuidance(item scraper.RawItem) string {
+	var guidance string
+	if item.Source == "nvd" {
+		guidance += "\n\n" + nvdAssemblyVersionConflictGuidance
+	}
+	if listsCVSSAssessors(item) {
+		guidance += "\n\n" + strings.TrimSpace(cvssAssessorInstruction)
+	}
+	return guidance
+}
+
+func (g *GroundingChecker) repair(ctx context.Context, sourceTitle, sourceContent, briefYAML string, issues []string, guidance string) (string, error) {
 	source := sourceTitle + "\n\n" + sourceContent
 	if len(source) > maxSourceLen {
 		source = truncateUTF8(source, maxSourceLen)
@@ -493,9 +506,7 @@ must be exactly confirmed_active, not_observed, or unknown. Use confirmed_active
 only when the source shows exploitation or exploitation attempts in the wild.
 
 %s`, source, briefYAML, strings.Join(issues, "\n"), exploitationStatesDefinition)
-	if nvd {
-		prompt += "\n\n" + nvdAssemblyVersionConflictGuidance
-	}
+	prompt += guidance
 	var revised revisedBrief
 	client := g.repairLLM
 	if client == nil {

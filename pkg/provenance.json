@@ -57,7 +57,7 @@
   "local_files": [
     {
       "path": "pkg/publicfeed/quality.go",
-      "sha256": "a4dec8e8769df3798de840d93d7a93e8c1b3c8d20b2b52dbe0d5a8a05c694c3e",
+      "sha256": "49f4b74215b03a2e9e96c5e5727e815e2489a2f8c6f1cdcf8aee1e0b48657342",
       "origin": {
         "repository": "CraftedSignal/ti-bot",
         "revision": "5675ba82abbf0c71e9d4388ff59e5f6378db15a9",
@@ -66,7 +66,7 @@
         "license_path": "LICENSE",
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
-      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt."
+      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check also accepts an action after \"recommended to\" or \"advised to\", a sentence that names the fixed release, plural pointer nouns, \"refer to\", and verifying an installation against vendor guidance."
     },
     {
       "path": "pkg/publicfeed/quality_test.go",
@@ -80,6 +80,16 @@
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
       "transformation": "Copy first-party readiness tests, replacing real product-label and filename references with fictional Widget/fixture names; no captured production brief is included."
+    },
+    {
+      "path": "pkg/publicfeed/quality_remediation_test.go",
+      "sha256": "9a90e75505ad85d3b96debb700ff9d3d6747cd3dd8837d57c40b3582f77e49cf",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-23"
+      },
+      "transformation": "First-party authored regression tests for the response check, with fictional Widget names; not an imported upstream implementation or captured production fixture."
     },
     {
       "path": "pkg/mitre/generate_tactic_data.py",

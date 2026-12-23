@@ -151,16 +151,42 @@ func markdownSection(content string, names map[string]bool) string {
 
 var responseHeadings = map[string]bool{"recommendation": true, "recommendations": true, "recommended actions": true, "remediation": true, "mitigation": true, "mitigations": true, "response": true, "next steps": true}
 
-// Actions begin a clause or follow an explicit instruction. Matching a verb
-// anywhere would also count nouns in "no patch is available" as instructions.
-const instructionStart = `(?:^|[.!?;,\n]\s*|\b(?:and|then|should|must)\s+)`
+// Actions begin a clause or follow an explicit instruction, which includes the
+// advisory formula "users are recommended to". Matching a verb anywhere would
+// also count nouns in "no patch is available" as instructions.
+const instructionStart = `(?:^|[.!?;,\n]\s*|\b(?:and|then|should|must)\s+|\b(?:recommended|advised|urged|encouraged)\s+to\s+)`
 
 var mitigationAction = regexp.MustCompile(`(?im)` + instructionStart + `(?:apply|install|deploy|upgrade|update|patch|disable|deactivate|remove|restrict|block|isolate|revoke|rotate|avoid|restore|roll back)\s+([^.!?;\n]+)`)
 var patchedReleaseAction = regexp.MustCompile(`(?im)` + instructionStart + `use\s+(?:the\s+)?(?:patched|fixed|updated)\s+([^.!?;\n]+)`)
 var nonActionTarget = regexp.MustCompile(`(?i)^(?:is|are|was|were|has|have|availability|information|details|status)\b`)
-var advisoryAction = regexp.MustCompile(`(?i)\b(?:consult|check|review|monitor|confirm|contact|follow)\b[^\n.!?;]*\b(?:advisory|vendor|release notes|bulletin|guidance|cited source)\b`)
-var remediationContext = regexp.MustCompile(`(?i)\b(?:remediation|fix|fixed|patch|mitigation|security update|guidance|affected versions|response)\b`)
+var advisoryAction = regexp.MustCompile(`(?i)\b(?:consult|check|review|monitor|confirm|contact|follow|refer to)\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|release notes|bulletins?|guidance|cited source|updates)\b`)
+
+// The pipeline's own wording for a record whose ranges cannot be mapped is to
+// verify the installation against the vendor's guidance. Verifying usage is
+// not that, so "verify" counts only in this comparison.
+var guidanceComparison = regexp.MustCompile(`(?i)\bverify\b[^\n.!?;]*\bagainst\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|bulletins?|guidance)\b`)
+var remediationContext = regexp.MustCompile(`(?i)\b(?:remediation|fix(?:es|ed)?|patch(?:es|ed)?|mitigation|security updates?|guidance|affected versions|response)\b`)
 var inventoryObject = regexp.MustCompile(`(?i)\b(?:inventory|inventories|asset list|installation list|software list|asset register|cmdb)\b`)
+
+// A response can say where the fix is without an imperative: "fixed in Widget
+// 1.0.12", "version 1.0.12 patches the issue", "addressed by updating to
+// 1.0.12". Such a sentence holds a remediation word and a release number and
+// denies nothing: "does not name a fixed version" next to an affected range is
+// not a fix. A two-part number is a release only after "version" or "release",
+// so a CVSS score is not read as one.
+var sentenceEnd = regexp.MustCompile(`[.!?;]+(?:\s+|$)|\n+`)
+var releaseNumber = regexp.MustCompile(`(?i)\b(?:\d+(?:\.\d+){2,}|(?:versions?|releases?)\s+\d+(?:\.\d+)+)`)
+var fixStatement = regexp.MustCompile(`(?i)\b(?:fix(?:es|ed)?|patch(?:es|ed)?|resolv(?:es|ed?)|resolution|addressed|remediat(?:es|ed?)|upgrad(?:e|ing)|updat(?:e|ing))\b`)
+var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|cannot|unknown|unavailable|without|unclear)\b|n't\b`)
+
+func namesFixedRelease(text string) bool {
+	for _, sentence := range sentenceEnd.Split(text, -1) {
+		if releaseNumber.MatchString(sentence) && fixStatement.MatchString(sentence) && !denial.MatchString(sentence) {
+			return true
+		}
+	}
+	return false
+}
 
 func actionableResponse(text string) bool {
 	text = plainText(prose(text))
@@ -188,7 +214,10 @@ func actionableResponse(text string) bool {
 			return true
 		}
 	}
-	return advisoryAction.MatchString(text) && remediationContext.MatchString(text)
+	if namesFixedRelease(text) {
+		return true
+	}
+	return (advisoryAction.MatchString(text) || guidanceComparison.MatchString(text)) && remediationContext.MatchString(text)
 }
 
 func hasResponse(content string, plan map[string]any) bool {

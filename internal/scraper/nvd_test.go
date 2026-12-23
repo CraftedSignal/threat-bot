@@ -373,10 +373,39 @@ func TestNVDModifiedSweepFailureCannotReportCompletePoll(t *testing.T) {
 // nvdAssessmentRecord is one NVD API record as the service sends it, with the
 // given cvssMetricV31 entries.
 func nvdAssessmentRecord(metrics string) string {
+	return nvdRecord("Fixture overflow in Example Gateway", metrics)
+}
+
+// nvdRecord is one NVD API record with the given description, which must need
+// no JSON escaping, and cvssMetricV31 entries.
+func nvdRecord(description, metrics string) string {
 	return `{"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2026-0003","sourceIdentifier":"psirt@vendor.example",` +
 		`"published":"` + time.Now().UTC().Format("2006-01-02T15:04:05.000") + `","vulnStatus":"Analyzed",` +
-		`"descriptions":[{"lang":"en","value":"Fixture overflow in Example Gateway"}],` +
+		`"descriptions":[{"lang":"en","value":"` + description + `"}],` +
 		`"metrics":{"cvssMetricV31":[` + metrics + `]}}}]}`
+}
+
+// The title carries the first 100 bytes of the description. A cut inside a
+// multi-byte character left bytes in the title that are not UTF-8; the JSON
+// encoder replaced them on the way to the model, and the batch answer no
+// longer matched its request.
+func TestNVDTitleIsNotCutInsideACharacter(t *testing.T) {
+	const metric = `{"source":"nvd@nist.gov","type":"Primary","cvssData":{"version":"3.1","baseScore":9.8}}`
+	for name, tc := range map[string]struct{ description, want string }{
+		// The dash takes bytes 100 to 102.
+		"character across the limit": {strings.Repeat("a", 98) + " – and more text", strings.Repeat("a", 98) + " ..."},
+		// The dash takes bytes 98 to 100.
+		"character ending at the limit": {strings.Repeat("a", 97) + "– and more text", strings.Repeat("a", 97) + "–..."},
+		"plain text":                    {strings.Repeat("a", 150), strings.Repeat("a", 100) + "..."},
+		"description within the limit":  {"Fixture – overflow in Example Gateway", "Fixture – overflow in Example Gateway"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			item := pollNVDRecord(t, nvdRecord(tc.description, metric))
+			if want := "CVE-2026-0003 — " + tc.want; item.Title != want {
+				t.Errorf("title = %q, want %q", item.Title, want)
+			}
+		})
+	}
 }
 
 func pollNVDRecord(t *testing.T, record string) RawItem {

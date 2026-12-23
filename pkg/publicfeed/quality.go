@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ContentQualityInput is shared by internal publication and public Markdown
@@ -153,36 +154,110 @@ var responseHeadings = map[string]bool{"recommendation": true, "recommendations"
 
 // Actions begin a clause or follow an explicit instruction, which includes the
 // advisory formula "users are recommended to". Matching a verb anywhere would
-// also count nouns in "no patch is available" as instructions.
-const instructionStart = `(?:^|[.!?;,\n]\s*|\b(?:and|then|should|must)\s+|\b(?:recommended|advised|urged|encouraged)\s+to\s+)`
+// also count nouns in "no patch is available" as instructions. The one capture
+// group holds the negation of a formula ("are not advised to"), which is no
+// instruction.
+const instructionStart = `(?:^|[.!?;,\n]\s*|\b(?:and|then|should|must)\s+|\b(not\s+|never\s+)?(?:recommended|advised|urged|encouraged)\s+to\s+)`
 
-var mitigationAction = regexp.MustCompile(`(?im)` + instructionStart + `(?:apply|install|deploy|upgrade|update|patch|disable|deactivate|remove|restrict|block|isolate|revoke|rotate|avoid|restore|roll back)\s+([^.!?;\n]+)`)
-var patchedReleaseAction = regexp.MustCompile(`(?im)` + instructionStart + `use\s+(?:the\s+)?(?:patched|fixed|updated)\s+([^.!?;\n]+)`)
+var instructionVerbs = []*regexp.Regexp{
+	regexp.MustCompile(`(?im)` + instructionStart + `(?:apply|install|deploy|upgrade|update|patch|disable|deactivate|remove|restrict|block|isolate|revoke|rotate|avoid|restore|roll back)\s+`),
+	regexp.MustCompile(`(?im)` + instructionStart + `use\s+(?:the\s+)?(?:patched|fixed|updated)\s+`),
+}
 var nonActionTarget = regexp.MustCompile(`(?i)^(?:is|are|was|were|has|have|availability|information|details|status)\b`)
-var advisoryAction = regexp.MustCompile(`(?i)\b(?:consult|check|review|monitor|confirm|contact|follow|refer to)\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|release notes|bulletins?|guidance|cited source|updates)\b`)
+var advisoryAction = regexp.MustCompile(`(?i)\b(?:consult|check|review|monitor|confirm|contact|follow|refer to)\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|release notes|bulletins?|guidance|cited source|security updates?)\b`)
+
+// When no fix exists yet, a response can say where it will appear: "monitor
+// for updates from the Widget project". Updates count only as what is watched
+// for; "check whether automatic updates are enabled" is a configuration check.
+var fixWatch = regexp.MustCompile(`(?i)\b(?:monitor|watch|check|follow)\b[^\n.!?;]*\bfor\s+(?:(?:security|vendor|official|future|further|upcoming|new|firmware|software|product|status)\s+)*(?:updates|patches|fix(?:es)?|an?\s+(?:fix|patch|update))\b`)
 
 // The pipeline's own wording for a record whose ranges cannot be mapped is to
-// verify the installation against the vendor's guidance. Verifying usage is
-// not that, so "verify" counts only in this comparison.
-var guidanceComparison = regexp.MustCompile(`(?i)\bverify\b[^\n.!?;]*\bagainst\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|bulletins?|guidance)\b`)
+// verify the installed branch against the vendor's guidance. Verifying usage or
+// an inventory against it is not that, so "verify" counts only when it compares
+// what is installed.
+var guidanceComparison = regexp.MustCompile(`(?i)\bverify\b[^\n.!?;]*\b(?:installed|installations?|deployed|deployments?|running|versions?|branch(?:es)?|releases?|builds?)\b[^\n.!?;]*\bagainst\b[^\n.!?;]*\b(?:advisor(?:y|ies)|vendor|bulletins?|guidance)\b`)
 var remediationContext = regexp.MustCompile(`(?i)\b(?:remediation|fix(?:es|ed)?|patch(?:es|ed)?|mitigation|security updates?|guidance|affected versions|response)\b`)
 var inventoryObject = regexp.MustCompile(`(?i)\b(?:inventory|inventories|asset list|installation list|software list|asset register|cmdb)\b`)
 
-// A response can say where the fix is without an imperative: "fixed in Widget
-// 1.0.12", "version 1.0.12 patches the issue", "addressed by updating to
-// 1.0.12". Such a sentence holds a remediation word and a release number and
-// denies nothing: "does not name a fixed version" next to an affected range is
-// not a fix. A two-part number is a release only after "version" or "release",
-// so a CVSS score is not read as one.
-var sentenceEnd = regexp.MustCompile(`[.!?;]+(?:\s+|$)|\n+`)
-var releaseNumber = regexp.MustCompile(`(?i)\b(?:\d+(?:\.\d+){2,}|(?:versions?|releases?)\s+\d+(?:\.\d+)+)`)
-var fixStatement = regexp.MustCompile(`(?i)\b(?:fix(?:es|ed)?|patch(?:es|ed)?|resolv(?:es|ed?)|resolution|addressed|remediat(?:es|ed?)|upgrad(?:e|ing)|updat(?:e|ing))\b`)
-var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|cannot|unknown|unavailable|without|unclear)\b|n't\b`)
+// instructionTargets returns what each instruction in text acts on, up to the
+// end of its sentence. Every instruction is read on its own, so one that does
+// not count ("update the asset inventory") cannot hide a later one in the same
+// sentence ("then disable the plugin").
+func instructionTargets(text string) []string {
+	var targets []string
+	for _, verb := range instructionVerbs {
+		for _, at := range verb.FindAllStringSubmatchIndex(text, -1) {
+			if at[2] >= 0 {
+				continue
+			}
+			target := text[at[1]:]
+			if end := strings.IndexAny(target, ".!?;\n"); end >= 0 {
+				target = target[:end]
+			}
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}
+
+// A response can say where the fix is without an imperative. That takes a
+// sentence that ties a release to the fix in one of the ways below and denies
+// nothing. A release number near a remediation word is not enough: "introduced
+// by a patch in version 2.3.0" and "has yet to publish a patch for 1.0.11" hold
+// both. A two-part number is a release only after "version" or "release", so a
+// CVSS score is not read as one.
+const (
+	release  = `[("']?(?:v?\d+(?:\.\d+){2,}|(?:versions?|releases?)\s+v?\d+(?:\.\d+)+)`
+	fewWords = `(?:\S+\s+){0,8}?`
+	// A product name can be long: "updating the Widget Secure Server for
+	// Example, Sample and other agents plugin to version 1.0.12".
+	objectWords = `(?:\S+\s+){0,16}?`
+)
+
+var fixedRelease = []*regexp.Regexp{
+	// "fixed in Widget 1.0.12", "addressed by updating to version 1.0.12"
+	regexp.MustCompile(`(?i)\b(?:fixed|patched|resolved|addressed|remediated|corrected)\s+` + fewWords + `(?:in|with|by|since|as of)\s+` + fewWords + release),
+	// "version 1.0.12 patches the issue", "1.0.12, which contains a fix"
+	regexp.MustCompile(`(?i)(?:^|\s)` + release + `\S*\s+` + fewWords + `(?:(?:fix(?:es|ed)?|patch(?:es|ed)?)\s+(?:the|this|that|these|those|it|both|all|cve)\b|(?:resolv|address|remediat|correct|clos)(?:es|ed|e|s)\b|(?:contains?|includes?|provides?|delivers?|introduces?|adds?)\s+(?:an?\s+|the\s+)?(?:security\s+)?(?:fix|patch)(?:es)?\b|(?:as|is|are)\s+the\s+(?:resolution|fix|fixed\s+(?:versions?|releases?))\b)`),
+	// "upgrading to 1.0.12 resolves it", "recommends updating the plugin to
+	// 1.0.12". The bare verb counts only where a clause begins: in "a crafted
+	// update request to version 1.0.11" it is a noun.
+	regexp.MustCompile(`(?im)(?:\b(?:upgrading|updating|migrating)|(?:^|[.!?;:,\n]\s*)(?:upgrade|update|migrate))\s+` + objectWords + `to\s+` + fewWords + release),
+	// "fixed releases are 4.3.2 and 4.5.0"
+	regexp.MustCompile(`(?i)\b(?:fixed|patched)\s+(?:versions?|releases?)\s+(?:is|are)\s+` + fewWords + release),
+	// "a fix is available in version 1.0.12"
+	regexp.MustCompile(`(?i)\b(?:fix(?:es)?|patch(?:es)?|security\s+updates?)\s+` + fewWords + `(?:available|included|released|provided|shipped|delivered|published|implemented|introduced)\s+(?:in|with|as|by)\s+` + fewWords + release),
+}
+var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|none|neither|nor|cannot|unknown|unavailable|without|unclear|unverified|unconfirmed|lack(?:s|ed|ing)?|fail(?:s|ed|ing|ure)?|bypass(?:es|ed)?|incomplete|ineffective|insufficient|partial(?:ly)?|yet to|pending|tbd)\b|n['’]t\b`)
+
+// sentences cuts text where a sentence ends: at "!", "?" or ";", and at a full
+// stop or a line break unless a lower-case letter follows. That keeps "e.g. for
+// version 1.0.11" and a wrapped line in one piece, so a denial stays with the
+// release it is about.
+var sentenceBreak = regexp.MustCompile(`[!?;]+\s*|\.+\s+|\n+`)
+
+func sentences(text string) []string {
+	var parts []string
+	start := 0
+	for _, at := range sentenceBreak.FindAllStringIndex(text, -1) {
+		next, _ := utf8.DecodeRuneInString(text[at[1]:])
+		if strings.ContainsAny(text[at[0]:at[1]], "!?;") || !unicode.IsLower(next) {
+			parts = append(parts, text[start:at[0]])
+			start = at[1]
+		}
+	}
+	return append(parts, text[start:])
+}
 
 func namesFixedRelease(text string) bool {
-	for _, sentence := range sentenceEnd.Split(text, -1) {
-		if releaseNumber.MatchString(sentence) && fixStatement.MatchString(sentence) && !denial.MatchString(sentence) {
-			return true
+	for _, sentence := range sentences(text) {
+		if denial.MatchString(sentence) {
+			continue
+		}
+		for _, pattern := range fixedRelease {
+			if pattern.MatchString(sentence) {
+				return true
+			}
 		}
 	}
 	return false
@@ -194,10 +269,8 @@ func actionableResponse(text string) bool {
 	if !MeaningfulText(text) {
 		return false
 	}
-	actions := mitigationAction.FindAllStringSubmatch(text, -1)
-	actions = append(actions, patchedReleaseAction.FindAllStringSubmatch(text, -1)...)
-	for _, action := range actions {
-		target := strings.TrimSpace(action[1])
+	for _, target := range instructionTargets(text) {
+		target = strings.TrimSpace(target)
 		for _, article := range []string{"the ", "a ", "an "} {
 			target = strings.TrimPrefix(strings.ToLower(target), article)
 		}
@@ -217,7 +290,7 @@ func actionableResponse(text string) bool {
 	if namesFixedRelease(text) {
 		return true
 	}
-	return (advisoryAction.MatchString(text) || guidanceComparison.MatchString(text)) && remediationContext.MatchString(text)
+	return (advisoryAction.MatchString(text) || fixWatch.MatchString(text) || guidanceComparison.MatchString(text)) && remediationContext.MatchString(text)
 }
 
 func hasResponse(content string, plan map[string]any) bool {

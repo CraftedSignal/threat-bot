@@ -25,6 +25,24 @@ import (
 //     denial that sits next to a range, or a CVSS score next to "patch".
 //  7. It accepts a usage check, a statement that nothing is known, or watching
 //     for attacks as a response.
+//  8. A release number stands near a remediation word in a sentence that does
+//     not say the release fixes anything: "a fix is expected in version X",
+//     "introduced by a patch in version X", "a crafted update request to
+//     version X".
+//  9. The sentence denies the fix in words the check does not know: "has yet
+//     to publish a patch", "lack a fix", "neither a patch nor a workaround",
+//     "failed to fix", "can be bypassed", "Patch: TBD", "hasn’t fixed" with a
+//     typographic apostrophe.
+//  10. A sentence is cut at an abbreviation or at a wrapped line, so the denial
+//     lands in another piece than the release it is about.
+//  11. A release written with a leading v is not read as a release.
+//  12. An instruction that does not count ("update the asset inventory") hides
+//     the one that follows it in the same sentence ("then disable the plugin").
+//  13. A negated formula counts as an instruction: "are not advised to
+//     upgrade".
+//  14. "updates" or "verify ... against" accept a configuration or usage check:
+//     "check whether automatic updates are enabled", "verify current usage
+//     against vendor licensing guidance".
 func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
@@ -48,6 +66,21 @@ func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 		{name: "prescribed wording for unmapped ranges", response: "The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance."},
 		{name: "watch the project for the fix", response: "No fix is currently available. Users are advised to monitor for updates from the Widget project."},
 		{name: "watch support channels for security updates", response: "No official remediation is identified. Users should monitor official Widget support channels for security updates."},
+		{name: "fixed in a release with a leading v", response: "Fixed in v2.4.1."},
+		{name: "upgrading to a release with a leading v", response: "Upgrading to v1.0.12 resolves the issue."},
+		{name: "fix is available in a release", response: "A fix is available in version 1.0.12."},
+		{name: "release contains a fix", response: "Version 1.0.12 contains a fix for this issue."},
+		{name: "release named as the resolution", response: "The CVE Program identifies version 1.6.0 or higher as the resolution for this vulnerability in Widget."},
+		{name: "long product name before the release", response: "The CVE Program recommends updating the Widget Secure Server for Example, Sample and other agents plugin to version 1.5.13 or later."},
+		{name: "release in parentheses", response: "The source indicates that updating the Widget plugin to the latest available version (at least 3.24.4) is recommended as a solution."},
+		{name: "fixed releases listed", response: "Fixed releases are 4.3.2 for the 3.5.0 branch (affected >= 3.5.0, < 4.3.2) and 4.5.0 for the 4.4.0 branch."},
+		{name: "watch a portal for firmware updates", response: "No fixed version is currently specified by the source. Users should monitor the Widget support portal for firmware updates."},
+		{name: "ask support about security updates", response: "Contact Widget customer support to inquire about firmware security updates for the affected products."},
+		{name: "consult the vendor's security updates", response: "Consult Widget security updates for information regarding affected packages and available remediations."},
+		{name: "watch project communications", response: "There is currently no official fix available from the vendor. Organizations are advised to monitor official project communications for status updates."},
+		{name: "watch the project for patches", response: "No fixed release information is currently available. Users are advised to monitor the upstream Widget project for patches addressing the flaw."},
+		{name: "action after an inventory step", response: "Users are advised to update the asset inventory, then disable the plugin."},
+		{name: "action after an inventory step in a formula", response: "Administrators are urged to update their CMDB, then restrict access to the admin page."},
 
 		{name: "affected range is not a fix", response: "Versions 1.0.0 through 1.0.11 are affected.", reject: true},
 		{name: "denial next to a range", response: "Versions before 1.0.12 are affected and the source does not name a fixed version.", reject: true},
@@ -58,6 +91,25 @@ func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 		{name: "watching for attacks", response: "No remediation is identified. Verify the installation status of the affected version and monitor for unauthorized activity.", reject: true},
 		{name: "usage check that names the vendor", response: "Verify current usage of the vendor plugin. No patch is currently available.", reject: true},
 		{name: "updates without a remediation context", response: "Monitor the project for updates.", reject: true},
+		{name: "fix only expected", response: "A fix is expected in version 2.0.1.", reject: true},
+		{name: "flaw introduced by a patch", response: "The flaw was introduced by a patch in version 2.3.0.", reject: true},
+		{name: "update as a noun in an attack description", response: "Attackers exploit this by sending a crafted update request to version 1.0.11.", reject: true},
+		{name: "patch not yet published", response: "The vendor has yet to publish a patch for version 1.0.11.", reject: true},
+		{name: "releases lack a fix", response: "All releases through 1.0.11 lack a fix.", reject: true},
+		{name: "neither patch nor workaround", response: "Version 1.0.11 is affected and neither a patch nor a workaround exists.", reject: true},
+		{name: "release failed to fix", response: "Version 1.0.12 failed to fix the issue.", reject: true},
+		{name: "patch can be bypassed", response: "The patch released as 1.0.12 can be bypassed.", reject: true},
+		{name: "fix unverified", response: "It is unverified that release 1.0.12 resolves the flaw.", reject: true},
+		{name: "typographic apostrophe in a denial", response: "The vendor hasn’t fixed this in version 1.0.11.", reject: true},
+		{name: "placeholder for the patch", response: "Patch: TBD (affected 1.0.11)", reject: true},
+		{name: "fixed version none", response: "Fixed version: none (latest is 1.0.11).", reject: true},
+		{name: "denial before an abbreviation", response: "No fix is available, e.g. for the update channel of version 1.0.11.", reject: true},
+		{name: "denial before a company suffix", response: "There is no patch yet for Widget Inc. and its update service 1.0.11.", reject: true},
+		{name: "denial on a wrapped line", response: "No fix is available for\nversion 1.0.11 of the Patch Manager.", reject: true},
+		{name: "negated formula", response: "Users are not advised to upgrade to any release.", reject: true},
+		{name: "configuration check about updates", response: "No fix is available. Check whether automatic updates are enabled.", reject: true},
+		{name: "usage check against vendor guidance", response: "Verify current usage against vendor licensing guidance. Affected versions are unknown.", reject: true},
+		{name: "inventory check against a vendor list", response: "Verify your asset inventory against the vendor list to determine affected versions.", reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := "## Overview\nWidget permits object injection.\n\n## Recommendation\n" + tc.response

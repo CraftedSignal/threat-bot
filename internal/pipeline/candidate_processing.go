@@ -421,6 +421,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingUnavailable = true
 		return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding check: %w", groundingErr))
 	}
+	noteRemovedMappings := func(stage string, mappings []string) {
+		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
+		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", stage, "mappings", mappings)
+	}
 	// A check whose findings only dispute technique mappings is settled by
 	// deleting those entries: no paid repair and no further check (see
 	// removeUnsupportedTTPs). It serves the first check and a recheck alike.
@@ -433,8 +437,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		for _, issue := range result.Issues {
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
-		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
-		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", groundingDispatchStage, "mappings", mappings)
+		noteRemovedMappings(groundingDispatchStage, mappings)
 		return true
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
@@ -455,7 +458,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
+		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, repairGuidance(item))
 		if err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
@@ -492,11 +495,21 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if kept := keptFlaggedClaims(flaggedYAML, cleanedYAML, item.URL, groundingResult.Findings, nil); len(kept) > 0 {
 			issues := make([]string, len(kept))
 			fields := make([]string, len(kept))
+			findings := make([]GroundingFinding, len(kept))
 			for i, claim := range kept {
-				issues[i], fields[i] = claim.Finding.Issue, claim.Field
+				issues[i], fields[i], findings[i] = claim.Finding.Issue, claim.Field, claim.Finding
 			}
-			p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
-			return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
+			// A repair that fixed the text and kept only flagged technique
+			// mappings leaves what code does without a model: those entries
+			// are deleted, and the recheck reads the result. Any other kept
+			// claim still ends the round here.
+			trimmed, mappings, removed := removeKeptUnsupportedTTPs(flaggedYAML, cleanedYAML, &GroundingResult{Findings: findings, Issues: issues})
+			if !removed {
+				p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
+				return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
+			}
+			cleanedYAML = trimmed
+			noteRemovedMappings("grounding_repair", mappings)
 		}
 		priorRepairDoS := state
 		state.BriefYAML, state.Issues = cleanedYAML, nil

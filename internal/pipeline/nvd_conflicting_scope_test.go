@@ -82,7 +82,7 @@ func TestConflictingVersionScopeRepairKeepsBothSourceStatements(t *testing.T) {
 		}
 		return errors.New("test provider unavailable")
 	}})
-	_, err := checker.repair(context.Background(), "CVE-2026-85253", identityIQAffected85253+"\n"+identityIQSource85253, "content: all versions of IdentityIQ", []string{"grounding issue"}, true)
+	_, err := checker.repair(context.Background(), "CVE-2026-85253", identityIQAffected85253+"\n"+identityIQSource85253, "content: all versions of IdentityIQ", []string{"grounding issue"}, repairGuidance(scraper.RawItem{Source: "nvd"}))
 	if err == nil || attempts != 1 {
 		t.Fatalf("unexpected repair result: calls=%d err=%v", attempts, err)
 	}

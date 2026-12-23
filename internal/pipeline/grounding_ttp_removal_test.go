@@ -244,6 +244,81 @@ func TestTechniqueMappingFindingSkipsModelRepair(t *testing.T) {
 	}
 }
 
+// A repair is asked to fix every finding of a check at once, and it can fix
+// the text and leave a flagged mapping in place. The ways handling that could
+// go wrong: the brief is quarantined although deleting the entry is all that
+// is left to do, the entry is deleted and the repaired text goes out without
+// its recheck, a claim the repair kept outside ttps is forgiven along with
+// the mapping, or an entry is deleted although the finding singles none out.
+// The finding was made on the checked brief: a sentence two of its entries
+// shared names neither, also once the repair has dropped one of the two.
+func TestTechniqueMappingKeptByRepairIsRemovedInCode(t *testing.T) {
+	initialAccess := ttpEntryYAML("TA0001", "T1190", "", ttpRemoteEvidence)
+	unixShell := ttpEntryYAML("TA0002", "T1059", "T1059.004", ttpShellEvidence)
+	const checkedContent, repairedContent = "content: Review Windows process creation telemetry for the binary path described by the source.", "content: Review process creation for the binary path described by the source."
+	shell := groundingIssue{Kind: groundingKindUnsupported, Field: "ttps", BriefQuote: ttpShellEvidence, Reason: "The source describes PHP code execution, not a Unix shell."}
+	telemetry := groundingIssue{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Review Windows process creation telemetry", Reason: "The source names no telemetry."}
+	repairedRound, paidRound := []string{"grounding", "grounding_repair"}, []string{"grounding", "grounding_repair", "grounding_recheck"}
+	sharedSentence := ttpEntryYAML("TA0001", "T1190", "", ttpShellEvidence)
+	for _, tc := range []struct {
+		name        string
+		entries     []string // of the checked brief
+		repaired    []string // of the brief the scripted repair returns
+		repairText  bool     // the scripted repair rewrites the flagged content sentence
+		stages      []string
+		quarantined bool
+		mappings    []string
+	}{
+		{"repair fixed the text and kept the mapping", []string{initialAccess, unixShell}, []string{initialAccess, unixShell}, true, paidRound, false, []string{"TA0001/T1190/"}},
+		{"repair kept the mapping and the flagged text", []string{initialAccess, unixShell}, []string{initialAccess, unixShell}, false, repairedRound, true, nil},
+		{"kept evidence sentence names two mappings", []string{sharedSentence, unixShell}, []string{sharedSentence, unixShell}, true, repairedRound, true, nil},
+		{"repair dropped one of two mappings that shared the sentence", []string{sharedSentence, unixShell}, []string{sharedSentence}, true, repairedRound, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			original, repair := ttpBrief(tc.entries...), ttpBrief(tc.repaired...)
+			if tc.repairText {
+				repair = strings.Replace(repair, checkedContent, repairedContent, 1)
+			}
+			client := &contractStageLLM{t: t, repair: repair, reports: []groundingReport{{Issues: []groundingIssue{shell, telemetry}}}}
+			var logs bytes.Buffer
+			p := New(Config{DB: db, LLMClient: client, Logger: slog.New(slog.NewTextHandler(&logs, nil)), MaxGroundingAttempts: 1})
+			item := scraper.RawItem{SourceID: "ttp-kept:" + tc.name, Source: "research", URL: "https://vendor.example/advisory", Title: "Windows path detection", Content: strings.Repeat(ttpRemoteEvidence+" "+ttpShellEvidence+" ", 6), Enriched: true}
+			state := processingCandidate{Item: item, BriefYAML: original, Score: 5, Confidence: 1, AttemptID: "attempt-1"}
+			if err := p.processCandidate(context.Background(), p.processingInputKey(item), state); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(client.stages, ",") != strings.Join(tc.stages, ",") {
+				t.Fatalf("paid model stages = %v, want %v\n%s", client.stages, tc.stages, logs.String())
+			}
+			if reason, quarantined, err := db.PipelineQuarantineReason(item.SourceID); err != nil || quarantined != tc.quarantined {
+				t.Fatalf("quarantined = %v (%q, %v), want %v\n%s", quarantined, reason, err, tc.quarantined, logs.String())
+			}
+			var drafts [][]string
+			for draft, err := range db.DraftsWithStatus(storage.StatusPending) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(draft.BriefYAML, repairedContent) {
+					t.Fatalf("draft does not carry the repaired text: %s", draft.BriefYAML)
+				}
+				drafts = append(drafts, briefMappings(t, draft.BriefYAML))
+			}
+			want := [][]string{tc.mappings}
+			if tc.quarantined {
+				want = nil
+			}
+			if !reflect.DeepEqual(drafts, want) {
+				t.Fatalf("draft mappings = %v, want %v\n%s", drafts, want, logs.String())
+			}
+			if logged := strings.Contains(logs.String(), "removed unsupported technique mappings in code"); logged == tc.quarantined {
+				t.Fatalf("removal in code logged = %v, quarantined = %v\n%s", logged, tc.quarantined, logs.String())
+			}
+		})
+	}
+}
+
 // A pure denial-of-service brief carries the pipeline's severity cap as a
 // witness bound to the exact brief text. Removing a mapping changes that text
 // and none of the cap's inputs, so the decision must follow the trimmed brief:

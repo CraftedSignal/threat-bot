@@ -545,10 +545,17 @@ func structuredAdvisoryFacts(item scraper.RawItem) string {
 	if data == "" {
 		return ""
 	}
-	if strings.TrimSpace(item.Metadata[scraper.CVSSAssessmentsKey]) != "" {
+	if listsCVSSAssessors(item) {
 		return data + structuredAdvisoryInstruction + cvssAssessorInstruction
 	}
 	return data + structuredAdvisoryInstruction
+}
+
+// listsCVSSAssessors reports whether the facts of the item list its CVSS
+// scores by assessor. Every step that writes the brief from those facts, the
+// repair included, is given cvssAssessorInstruction with them.
+func listsCVSSAssessors(item scraper.RawItem) bool {
+	return strings.TrimSpace(item.Metadata[scraper.CVSSAssessmentsKey]) != "" && structuredAdvisoryData(item) != ""
 }
 
 // cvssAssessorInstruction applies when the facts list CVSS scores by

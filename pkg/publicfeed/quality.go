@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 )
 
 // ContentQualityInput is shared by internal publication and public Markdown
@@ -226,25 +225,30 @@ var fixedRelease = []*regexp.Regexp{
 	// "fixed releases are 4.3.2 and 4.5.0"
 	regexp.MustCompile(`(?i)\b(?:fixed|patched)\s+(?:versions?|releases?)\s+(?:is|are)\s+` + fewWords + release),
 	// "a fix is available in version 1.0.12"
-	regexp.MustCompile(`(?i)\b(?:fix(?:es)?|patch(?:es)?|security\s+updates?)\s+` + fewWords + `(?:available|included|released|provided|shipped|delivered|published|implemented|introduced)\s+(?:in|with|as|by)\s+` + fewWords + release),
+	regexp.MustCompile(`(?i)\b(?:fix(?:es)?|patch(?:es)?|security\s+updates?)\s+` + fewWords + `(?:available|included|released|provided|shipped|delivered|published|implemented|introduced)\s+(?:in|with|as)\s+` + fewWords + release),
 }
-var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|none|neither|nor|cannot|unknown|unavailable|without|unclear|unverified|unconfirmed|lack(?:s|ed|ing)?|fail(?:s|ed|ing|ure)?|bypass(?:es|ed)?|incomplete|ineffective|insufficient|partial(?:ly)?|yet to|pending|tbd)\b|n['’]t\b`)
 
-// sentences cuts text where a sentence ends: at "!", "?" or ";", and at a full
-// stop or a line break unless a lower-case letter follows. That keeps "e.g. for
-// version 1.0.11" and a wrapped line in one piece, so a denial stays with the
-// release it is about.
+// A sentence denies the fix when it says there is none, that it is unknown, or
+// that it is still to come. Words that often name the flaw itself ("bypass",
+// "failure", "partial", "insufficient", "without") are left out, so "the
+// authentication bypass was fixed in 1.0.12" is read as the fix it states.
+var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|none|nothing|neither|nor|cannot|unknown|unclear|unavailable|unverified|unconfirmed|unfixed|unpatched|unresolved|yet to|pending|tbd|expected|planned|scheduled|forthcoming|anticipated|awaited|will be|bypassed|fail(?:s|ed) to)\b|n['’‘ʼ]t\b`)
+
+// sentences cuts text where a sentence ends: at "!", "?", ";" or a line break,
+// and at a full stop unless it closes an abbreviation. That keeps "e.g. for
+// version 1.0.11" in one piece, so a denial stays with the release it is about.
 var sentenceBreak = regexp.MustCompile(`[!?;]+\s*|\.+\s+|\n+`)
+var abbreviationEnd = regexp.MustCompile(`(?i)(?:^|[\s(])(?:e\.g|i\.e|etc|incl|vs|approx|inc|ltd|corp|ver)$`)
 
 func sentences(text string) []string {
 	var parts []string
 	start := 0
 	for _, at := range sentenceBreak.FindAllStringIndex(text, -1) {
-		next, _ := utf8.DecodeRuneInString(text[at[1]:])
-		if strings.ContainsAny(text[at[0]:at[1]], "!?;") || !unicode.IsLower(next) {
-			parts = append(parts, text[start:at[0]])
-			start = at[1]
+		if text[at[0]] == '.' && abbreviationEnd.MatchString(text[start:at[0]]) {
+			continue
 		}
+		parts = append(parts, text[start:at[0]])
+		start = at[1]
 	}
 	return append(parts, text[start:])
 }

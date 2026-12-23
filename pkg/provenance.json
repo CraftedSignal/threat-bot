@@ -57,7 +57,7 @@
   "local_files": [
     {
       "path": "pkg/publicfeed/quality.go",
-      "sha256": "7e3c2c46c88ffcba59145d88611292a1e4b0ff7be255e64f589defa5f187a8df",
+      "sha256": "c8386f6172c022d9bf3dd15555c2040ae6fccf491e341fa37f5b0736e402a8f3",
       "origin": {
         "repository": "CraftedSignal/ti-bot",
         "revision": "5675ba82abbf0c71e9d4388ff59e5f6378db15a9",
@@ -83,7 +83,7 @@
     },
     {
       "path": "pkg/publicfeed/quality_remediation_test.go",
-      "sha256": "f021fa141c7b6798996dc4472cb483f9e0fce233a9078d568dea61c11b11ce6b",
+      "sha256": "d799515ed0bed30d9d5275e4a6cd7e887d47d9fa4b11f95f9311fcddda02a5a4",
       "origin": {
         "repository": "CraftedSignal/threat-bot",
         "type": "new first-party implementation",

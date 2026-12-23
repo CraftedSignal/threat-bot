@@ -43,6 +43,11 @@ import (
 //  14. "updates" or "verify ... against" accept a configuration or usage check:
 //     "check whether automatic updates are enabled", "verify current usage
 //     against vendor licensing guidance".
+//  15. A word that can deny is part of the flaw's name, and the fix sentence is
+//     held: "the authentication bypass was fixed in X", "fixes this denial of
+//     service caused by a partial write".
+//  16. A sentence that begins with a lower-case product name is not cut from
+//     the denial before it: "No workaround exists. widgetd 1.0.12 fixes it."
 func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
@@ -79,6 +84,9 @@ func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 		{name: "consult the vendor's security updates", response: "Consult Widget security updates for information regarding affected packages and available remediations."},
 		{name: "watch project communications", response: "There is currently no official fix available from the vendor. Organizations are advised to monitor official project communications for status updates."},
 		{name: "watch the project for patches", response: "No fixed release information is currently available. Users are advised to monitor the upstream Widget project for patches addressing the flaw."},
+		{name: "flaw named by a word that can deny", response: "The authentication bypass was fixed in Widget 1.0.12."},
+		{name: "flaw described after the fix", response: "Version 1.0.12 fixes this denial of service caused by a partial write."},
+		{name: "fix after a lower-case product name", response: "No workaround exists. widgetd 1.0.12 fixes the issue."},
 		{name: "action after an inventory step", response: "Users are advised to update the asset inventory, then disable the plugin."},
 		{name: "action after an inventory step in a formula", response: "Administrators are urged to update their CMDB, then restrict access to the admin page."},
 
@@ -107,6 +115,10 @@ func TestContentQualityRecognisesStatedRemediation(t *testing.T) {
 		{name: "denial before a company suffix", response: "There is no patch yet for Widget Inc. and its update service 1.0.11.", reject: true},
 		{name: "denial on a wrapped line", response: "No fix is available for\nversion 1.0.11 of the Patch Manager.", reject: true},
 		{name: "negated formula", response: "Users are not advised to upgrade to any release.", reject: true},
+		{name: "nothing fixed", response: "Nothing has been fixed in version 1.0.11.", reject: true},
+		{name: "fix expected in a release", response: "The flaw is expected to be fixed in version 2.0.1.", reject: true},
+		{name: "fix announced for a release", response: "A fix will be available in version 2.0.1.", reject: true},
+		{name: "flaw left unfixed", response: "The flaw remains unfixed in the branch patched with version 1.0.11.", reject: true},
 		{name: "configuration check about updates", response: "No fix is available. Check whether automatic updates are enabled.", reject: true},
 		{name: "usage check against vendor guidance", response: "Verify current usage against vendor licensing guidance. Affected versions are unknown.", reject: true},
 		{name: "inventory check against a vendor list", response: "Verify your asset inventory against the vendor list to determine affected versions.", reject: true},

@@ -421,6 +421,25 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingUnavailable = true
 		return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding check: %w", groundingErr))
 	}
+	// A check whose findings only dispute technique mappings is settled by
+	// deleting those entries: no paid repair and no further check (see
+	// removeUnsupportedTTPs). It serves the first check and a recheck alike.
+	settledInCode := func(result *GroundingResult) bool {
+		mappings, ok := p.settleUnsupportedTTPs(&state, result)
+		if !ok {
+			return false
+		}
+		cleanedYAML = state.BriefYAML
+		for _, issue := range result.Issues {
+			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
+		}
+		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
+		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", groundingDispatchStage, "mappings", mappings)
+		return true
+	}
+	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
+		groundingResult = &GroundingResult{Grounded: true}
+	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded {
 		for _, issue := range groundingResult.Issues {
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
@@ -518,6 +537,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			consumeDeferredGrounding()
 			groundingUnavailable = true
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
+		}
+		if !groundingResult.Grounded && settledInCode(groundingResult) {
+			groundingResult = &GroundingResult{Grounded: true}
 		}
 		if !groundingResult.Grounded {
 			state.clearDeferredGrounding()

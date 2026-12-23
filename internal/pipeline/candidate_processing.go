@@ -503,7 +503,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			// mappings leaves what code does without a model: those entries
 			// are deleted, and the recheck reads the result. Any other kept
 			// claim still ends the round here.
-			trimmed, mappings, removed := removeUnsupportedTTPs(cleanedYAML, &GroundingResult{Findings: findings, Issues: issues})
+			trimmed, mappings, removed := removeKeptUnsupportedTTPs(flaggedYAML, cleanedYAML, &GroundingResult{Findings: findings, Issues: issues})
 			if !removed {
 				p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
 				return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)

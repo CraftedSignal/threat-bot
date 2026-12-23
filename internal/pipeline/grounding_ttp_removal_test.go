@@ -250,6 +250,8 @@ func TestTechniqueMappingFindingSkipsModelRepair(t *testing.T) {
 // is left to do, the entry is deleted and the repaired text goes out without
 // its recheck, a claim the repair kept outside ttps is forgiven along with
 // the mapping, or an entry is deleted although the finding singles none out.
+// The finding was made on the checked brief: a sentence two of its entries
+// shared names neither, also once the repair has dropped one of the two.
 func TestTechniqueMappingKeptByRepairIsRemovedInCode(t *testing.T) {
 	initialAccess := ttpEntryYAML("TA0001", "T1190", "", ttpRemoteEvidence)
 	unixShell := ttpEntryYAML("TA0002", "T1059", "T1059.004", ttpShellEvidence)
@@ -257,25 +259,27 @@ func TestTechniqueMappingKeptByRepairIsRemovedInCode(t *testing.T) {
 	shell := groundingIssue{Kind: groundingKindUnsupported, Field: "ttps", BriefQuote: ttpShellEvidence, Reason: "The source describes PHP code execution, not a Unix shell."}
 	telemetry := groundingIssue{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Review Windows process creation telemetry", Reason: "The source names no telemetry."}
 	repairedRound, paidRound := []string{"grounding", "grounding_repair"}, []string{"grounding", "grounding_repair", "grounding_recheck"}
+	sharedSentence := ttpEntryYAML("TA0001", "T1190", "", ttpShellEvidence)
 	for _, tc := range []struct {
 		name        string
-		entries     []string
-		repairText  bool // the scripted repair rewrites the flagged content sentence
+		entries     []string // of the checked brief
+		repaired    []string // of the brief the scripted repair returns
+		repairText  bool     // the scripted repair rewrites the flagged content sentence
 		stages      []string
 		quarantined bool
 		mappings    []string
 	}{
-		{"repair fixed the text and kept the mapping", []string{initialAccess, unixShell}, true, paidRound, false, []string{"TA0001/T1190/"}},
-		{"repair kept the mapping and the flagged text", []string{initialAccess, unixShell}, false, repairedRound, true, nil},
-		{"kept evidence sentence names two mappings", []string{ttpEntryYAML("TA0001", "T1190", "", ttpShellEvidence), unixShell}, true, repairedRound, true, nil},
+		{"repair fixed the text and kept the mapping", []string{initialAccess, unixShell}, []string{initialAccess, unixShell}, true, paidRound, false, []string{"TA0001/T1190/"}},
+		{"repair kept the mapping and the flagged text", []string{initialAccess, unixShell}, []string{initialAccess, unixShell}, false, repairedRound, true, nil},
+		{"kept evidence sentence names two mappings", []string{sharedSentence, unixShell}, []string{sharedSentence, unixShell}, true, repairedRound, true, nil},
+		{"repair dropped one of two mappings that shared the sentence", []string{sharedSentence, unixShell}, []string{sharedSentence}, true, repairedRound, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := mustOpenTestDB(t)
 			defer db.Close()
-			original := ttpBrief(tc.entries...)
-			repair := original
+			original, repair := ttpBrief(tc.entries...), ttpBrief(tc.repaired...)
 			if tc.repairText {
-				repair = strings.Replace(original, checkedContent, repairedContent, 1)
+				repair = strings.Replace(repair, checkedContent, repairedContent, 1)
 			}
 			client := &contractStageLLM{t: t, repair: repair, reports: []groundingReport{{Issues: []groundingIssue{shell, telemetry}}}}
 			var logs bytes.Buffer

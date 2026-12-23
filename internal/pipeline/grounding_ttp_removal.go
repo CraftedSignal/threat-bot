@@ -89,6 +89,27 @@ func removeUnsupportedTTPs(briefYAML string, result *GroundingResult) (string, [
 	return string(trimmed), removed, true
 }
 
+// removeKeptUnsupportedTTPs deletes from a repaired brief the technique
+// mappings its repair kept although the check disputed them, when those are
+// all the repair kept. The findings were made on the checked brief, so they
+// have to single out their entries there: a sentence two entries shared names
+// neither, also once the repair has dropped one of the two. The repaired
+// brief then loses only mappings the check named. It reports false, and the
+// caller treats the kept claims like any other, when a finding is not an
+// unsupported mapping, names no entry of either brief, or would take a
+// mapping from the repaired brief that it did not name in the checked one.
+func removeKeptUnsupportedTTPs(checkedYAML, repairedYAML string, kept *GroundingResult) (string, []string, bool) {
+	_, named, ok := removeUnsupportedTTPs(checkedYAML, kept)
+	if !ok {
+		return "", nil, false
+	}
+	trimmed, removed, ok := removeUnsupportedTTPs(repairedYAML, kept)
+	if !ok || slices.ContainsFunc(removed, func(mapping string) bool { return !slices.Contains(named, mapping) }) {
+		return "", nil, false
+	}
+	return trimmed, removed, true
+}
+
 // settleUnsupportedTTPs applies removeUnsupportedTTPs to the candidate a check
 // just read and reports the removed mappings. The DoS severity decision is
 // bound to the exact brief text; its inputs (title, summary, content, tags)

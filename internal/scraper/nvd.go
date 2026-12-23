@@ -432,7 +432,9 @@ func (n *NVD) fetchPageMode(ctx context.Context, url string, includeCorrections 
 
 		titleDesc := description
 		if len(titleDesc) > 100 {
-			titleDesc = titleDesc[:100] + "..."
+			// The limit can fall inside a character: drop its leading bytes
+			// rather than keep a title that is not UTF-8.
+			titleDesc = strings.ToValidUTF8(titleDesc[:100], "") + "..."
 		}
 
 		items = append(items, RawItem{

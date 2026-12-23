@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -105,6 +106,7 @@ const jsonMIMEType = "application/json"
 // builds its input lines and cache keys with it too, so a prefetched request
 // can only differ from the live one if this function does.
 func newVertexRequest(prompt, system, responseMIME string) vertexRequest {
+	prompt, system = wireText(prompt), wireText(system)
 	req := vertexRequest{
 		Contents: []vertexContent{
 			{Role: "user", Parts: []vertexPart{{Text: prompt}}},
@@ -121,6 +123,18 @@ func newVertexRequest(prompt, system, responseMIME string) vertexRequest {
 		}
 	}
 	return req
+}
+
+// wireText returns text as the provider receives it. The JSON encoder writes
+// U+FFFD for every byte that is not UTF-8, and batch output echoes the text it
+// was sent. A request that kept the raw text would be filed under a key that
+// its own echo does not produce, so its paid answer would match nothing. Valid
+// text is returned as it is: its key does not change.
+func wireText(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	return string([]rune(text))
 }
 
 // GenerateStructured asks for a document of the given shape: Vertex constrains

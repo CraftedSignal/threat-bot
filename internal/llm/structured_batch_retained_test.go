@@ -13,28 +13,54 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
+// newRetainedBatch serves api and counts create POSTs. flushPending submits a
+// session whose job stays RUNNING and ends that phase at the first poll: polling
+// begins only after the create ACK has saved its exact job. The long maxWait is
+// a safety timeout that a correct run never reaches.
+func newRetainedBatch(t *testing.T, api *fakeBatchAPI) (*VertexBatch, *combinedMemoryStore, *atomic.Int32, func(context.Context, *StructuredBatch)) {
+	t.Helper()
+	posts := &atomic.Int32{}
+	var onPoll atomic.Pointer[context.CancelFunc]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
+			posts.Add(1)
+			// The shared fake is one job at a time; each newly submitted
+			// job must generate its own echoed output, not the first job's.
+			api.mu.Lock()
+			api.filesAfterJob = nil
+			api.mu.Unlock()
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/"+fakeJobName {
+			if cancel := onPoll.Swap(nil); cancel != nil {
+				(*cancel)()
+			}
+		}
+		api.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
+	batch := reviewTestBatch(server, store)
+	batch.maxWait = 30 * time.Second
+	flushPending := func(ctx context.Context, session *StructuredBatch) {
+		t.Helper()
+		phase, cancel := context.WithCancel(ctx)
+		defer cancel()
+		onPoll.Store(&cancel)
+		session.Flush(phase, nil)
+		if onPoll.Swap(nil) != nil {
+			t.Fatal("phase did not reach the acknowledged-job poll")
+		}
+	}
+	return batch, store, posts, flushPending
+}
+
 // Compatibility recovery may observe the old exact association, never buy a
 // replacement request. It uses the real normal batch protocol and cache codec.
 func TestRetainedStructuredRecoversWithoutCreatingOrFallingLive(t *testing.T) {
 	for _, kind := range []string{"existing", "missing", "manifest-only", "wrong-source", "wrong-model", "changed-prompt", "changed-schema", "changed-scope", "review", "canceled", "store-write-error"} {
 		t.Run(kind, func(t *testing.T) {
 			api := &fakeBatchAPI{states: []string{"JOB_STATE_RUNNING"}}
-			var posts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
-					posts.Add(1)
-					// The shared fake is one job at a time; each newly submitted
-					// job must generate its own echoed output, not the first job's.
-					api.mu.Lock()
-					api.filesAfterJob = nil
-					api.mu.Unlock()
-				}
-				api.ServeHTTP(w, r)
-			}))
-			defer server.Close()
-			store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
-			batch := reviewTestBatch(server, store)
-			batch.maxWait = 8 * time.Millisecond
+			batch, store, posts, flushPending := newRetainedBatch(t, api)
 			live := &structuredCacheClient{response: `{"answer":"online"}`}
 			client := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", store)
 			req := Request{Prompt: "retained", System: "system", JSON: true, Structured: true, Scope: "grounding:old/initial", Schema: MustSchemaOf[structuredBatchReply](), Metadata: CallMetadata{Stage: "grounding", SourceID: "source"}}
@@ -45,7 +71,7 @@ func TestRetainedStructuredRecoversWithoutCreatingOrFallingLive(t *testing.T) {
 			if err := client.GenerateStructured(ctx, req.Prompt, req.System, req.Schema, &out); !errors.As(err, &pending) {
 				t.Fatal(err)
 			}
-			session.Flush(ctx, nil)
+			flushPending(ctx, session)
 			if posts.Load() != 1 {
 				t.Fatalf("fixture posts=%d", posts.Load())
 			}
@@ -125,22 +151,7 @@ func TestRetainedStructuredSequenceCreatesOnlyProvenNewEvidenceChild(t *testing.
 	for _, kind := range []string{"new-child", "no-first-proof", "invalid-first-output", "wrong-source", "wrong-scope", "wrong-role", "changed-model", "closed", "no-session", "orphan-child", "creating-child", "canceled"} {
 		t.Run(kind, func(t *testing.T) {
 			api := &fakeBatchAPI{states: []string{"JOB_STATE_RUNNING"}}
-			var posts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
-					posts.Add(1)
-					// The shared fake is one job at a time; each newly submitted
-					// job must generate its own echoed output, not the first job's.
-					api.mu.Lock()
-					api.filesAfterJob = nil
-					api.mu.Unlock()
-				}
-				api.ServeHTTP(w, r)
-			}))
-			defer server.Close()
-			store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
-			batch := reviewTestBatch(server, store)
-			batch.maxWait = 8 * time.Millisecond
+			batch, store, posts, flushPending := newRetainedBatch(t, api)
 			live := &structuredCacheClient{response: `{"answer":"online"}`}
 			client := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", store)
 			schema := MustSchemaOf[structuredBatchReply]()
@@ -152,7 +163,7 @@ func TestRetainedStructuredSequenceCreatesOnlyProvenNewEvidenceChild(t *testing.
 			if err := client.GenerateStructured(ctx, "initial", "system", schema, &out); err == nil {
 				t.Fatal("initial not suspended")
 			}
-			session.Flush(ctx, nil)
+			flushPending(ctx, session)
 			if posts.Load() != 1 {
 				t.Fatalf("fixture initial posts=%d", posts.Load())
 			}
@@ -186,7 +197,7 @@ func TestRetainedStructuredSequenceCreatesOnlyProvenNewEvidenceChild(t *testing.
 				if err := client.GenerateStructured(childCtx, child.Prompt, child.System, schema, &out); err == nil {
 					t.Fatal("old child not pending")
 				}
-				childSession.Flush(childCtx, nil)
+				flushPending(childCtx, childSession)
 				delete(store.jobs, persistentRequestKey("gemini-test", child))
 				baseline = 2
 			}

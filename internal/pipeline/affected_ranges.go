@@ -734,7 +734,11 @@ func (v cnaAffectedVersion) render() (string, bool) {
 	if !exactProductVersion.MatchString(bound) {
 		return "", false
 	}
-	if open {
+	// Some CNAs (Chrome, Ivanti) state "prior to V" as a range that starts at
+	// V and ends before V. Read literally that is the empty set, and the
+	// checker rejected every brief that carried ">= V, < V". An entry marked
+	// affected states something, and its bound is all it states.
+	if open || op == "< " && from == bound {
 		return op + bound, true
 	}
 	return ">= " + from + ", " + op + bound, true

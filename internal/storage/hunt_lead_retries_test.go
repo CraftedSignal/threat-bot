@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -101,15 +102,16 @@ func TestHuntLeadRetryIsRecordedPerBuild(t *testing.T) {
 	window := 7 * 24 * time.Hour
 	retried := func(draft, build string) bool {
 		t.Helper()
-		ok, err := db.HuntLeadRetriedBy(draft, build)
+		retries, err := db.HuntLeadRetries(build)
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, ok := retries[draft]
 		return ok
 	}
 	record := func(draft, build string, at time.Time) {
 		t.Helper()
-		if err := db.RecordHuntLeadRetry(draft, build, at, at.Add(-window)); err != nil {
+		if err := db.RecordHuntLeadRetry(draft, build, true, at, at.Add(-window)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -135,5 +137,128 @@ func TestHuntLeadRetryIsRecordedPerBuild(t *testing.T) {
 	record("three", "build two", now.Add(8*24*time.Hour))
 	if !retried("two", "build two") || !retried("three", "build two") {
 		t.Fatal("a record inside the window was removed")
+	}
+}
+
+// A build asks again for a draft whose request got no answer, after a pause
+// and a bounded number of times. Ways its record can mislead it, each checked
+// here:
+//   - unanswered requests are not counted, so the build never stops asking;
+//   - the count of an earlier build is carried into a later one, which then
+//     has no tries of its own;
+//   - the count goes on after a request was answered;
+//   - the record keeps the time of the first request, so that a pause
+//     measured from it is over at once.
+func TestUnansweredHuntLeadRequestsAreCountedPerBuild(t *testing.T) {
+	db, err := Open(t.TempDir() + "/drafts.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	hours := func(n int) time.Time { return now.Add(time.Duration(n) * time.Hour) }
+	record := func(build string, answered bool, at time.Time) HuntLeadRetry {
+		t.Helper()
+		if err := db.RecordHuntLeadRetry("draft", build, answered, at, now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		retries, err := db.HuntLeadRetries(build)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry, ok := retries["draft"]
+		if !ok {
+			t.Fatalf("%s has no record of its request", build)
+		}
+		return retry
+	}
+	for request, step := range []struct {
+		build      string
+		answered   bool
+		unanswered int
+	}{
+		{"build one", false, 1},
+		{"build one", false, 2},
+		{"build one", false, 3},
+		{"build two", false, 1}, // a later build has tries of its own
+		{"build two", false, 2},
+		{"build two", true, 0}, // an answer ends the count
+		{"build two", false, 1},
+	} {
+		at := hours(2 * request)
+		if got := record(step.build, step.answered, at); got.Unanswered != step.unanswered || !got.AskedAt.Equal(at) {
+			t.Fatalf("request %d (%s, answered=%v): unanswered=%d at %v, want %d at %v", request, step.build, step.answered, got.Unanswered, got.AskedAt, step.unanswered, at)
+		}
+	}
+}
+
+// The first release of the retry record had no count of unanswered requests:
+// it recorded a request only when it was answered. Ways the upgrade of such a
+// database can go wrong, each checked here:
+//   - the table is left as that release created it, so every read and write of
+//     the record fails and no held draft is asked about again;
+//   - a record of that release reads as a request without an answer, and the
+//     build that was answered asks again;
+//   - the upgrade fails at the second start, and with it the bot.
+func TestHuntLeadRetriesOfTheFirstReleaseAreKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drafts.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	for _, statement := range []string{
+		`DROP TABLE hunt_lead_retries`,
+		`CREATE TABLE hunt_lead_retries (draft_id TEXT PRIMARY KEY, build TEXT NOT NULL, asked_at DATETIME NOT NULL)`,
+		`CREATE INDEX idx_hunt_lead_retries_asked_at ON hunt_lead_retries(asked_at)`,
+	} {
+		if _, err := db.db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if _, err := db.db.Exec(`INSERT INTO hunt_lead_retries (draft_id, build, asked_at) VALUES (?, ?, ?)`, "answered", "build one", asked); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for start := 1; start <= 2; start++ {
+		db, err = Open(path)
+		if err != nil {
+			t.Fatalf("start %d on the database of the first release: %v", start, err)
+		}
+		retries, err := db.HuntLeadRetries("build one")
+		if err != nil {
+			t.Fatalf("start %d: reading the records: %v", start, err)
+		}
+		if got, ok := retries["answered"]; !ok || got.Unanswered != 0 || !got.AskedAt.Equal(asked) {
+			t.Fatalf("start %d: the record of the first release reads as %+v (found=%v), want an answered request at %v", start, got, ok, asked)
+		}
+		if start == 2 {
+			break
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer db.Close()
+
+	// The upgraded table counts like a new one.
+	now := time.Now().UTC()
+	for request := 1; request <= 2; request++ {
+		if err := db.RecordHuntLeadRetry("unanswered", "build one", false, now, now.Add(-24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		retries, err := db.HuntLeadRetries("build one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := retries["unanswered"].Unanswered; got != request {
+			t.Fatalf("unanswered request %d is counted as %d", request, got)
+		}
+		if got, ok := retries["answered"]; !ok || got.Unanswered != 0 {
+			t.Fatalf("the record of the first release changed with another draft's request: %+v (found=%v)", got, ok)
+		}
 	}
 }

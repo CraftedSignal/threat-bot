@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -48,6 +49,10 @@ type UnbriefedCVEMonitor struct {
 	nextRun time.Time
 	running atomic.Bool
 	failing atomic.Bool
+	// runner and build are set by EnableReplay; without them nothing is
+	// replayed.
+	runner *scraper.Runner
+	build  string
 }
 
 func NewUnbriefedCVEMonitor(db *storage.DB, cfg config.UnbriefedCVEConfig, logger *slog.Logger) *UnbriefedCVEMonitor {
@@ -87,6 +92,9 @@ type UnbriefedCVE struct {
 	itemIDs       []string
 	publicExploit bool
 	heldDrafts    []string
+	// ids are all the case's items, quarantined the given-up ones among them,
+	// both in the order of itemIDs, which names only the first few.
+	ids, quarantined []string
 }
 
 func (c UnbriefedCVE) CVE() string { return c.cve }
@@ -280,7 +288,13 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	sort.Strings(c.sources)
 	c.items, c.age = len(ids), now.Sub(c.first)
 	c.states = stateCounts(counts)
-	c.itemIDs = pickItemIDs(ids, items, unbriefedCVEMaxItemIDs)
+	c.ids = pickItemIDs(ids, items, len(ids))
+	c.itemIDs = c.ids[:min(len(c.ids), unbriefedCVEMaxItemIDs)]
+	for _, id := range c.ids {
+		if items[id].state == storage.EvidenceQuarantined {
+			c.quarantined = append(c.quarantined, id)
+		}
+	}
 	// The newest first: a line names a few, and the draft a replay just made
 	// is the one the operator is looking for.
 	sort.Slice(held, func(i, j int) bool {
@@ -297,9 +311,10 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	return c, true, nil
 }
 
-// Check logs one error for each qualifying CVE that is newer than the
-// activation baseline and was not reported within the re-alert interval, at
-// most unbriefedCVEMaxPerCheck per call.
+// Check first replays the given-up items of each qualifying CVE that is newer
+// than the activation baseline, if EnableReplay was called. It then logs one
+// error for each such CVE that has no replay under way and was not reported
+// within the re-alert interval, at most unbriefedCVEMaxPerCheck per call.
 func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	if m == nil || !m.cfg.On() {
 		return nil
@@ -312,12 +327,22 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	cases = slices.DeleteFunc(cases, func(c UnbriefedCVE) bool { return c.first.Before(activated) })
+	// Every replay comes before any report: a CVE that shares an item with a
+	// later one must not be reported in the check that replays the item.
+	if err := m.replayGivenUp(ctx, cases, now); err != nil {
+		return err
+	}
 	reported := 0
 	for _, c := range cases {
 		if reported == unbriefedCVEMaxPerCheck {
 			break
 		}
-		if c.first.Before(activated) {
+		waiting, err := m.replayUnderWay(c, now)
+		if err != nil {
+			return err
+		}
+		if waiting {
 			continue
 		}
 		key := unbriefedCVEStatePrefix + c.cve

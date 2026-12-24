@@ -53,6 +53,7 @@ import (
 type unbriefedFixture struct {
 	t     *testing.T
 	db    *storage.DB
+	path  string
 	log   *bytes.Buffer
 	start time.Time
 	cfg   config.UnbriefedCVEConfig
@@ -69,12 +70,13 @@ func newUnbriefedFixture(t *testing.T) *unbriefedFixture {
 
 func newUnactivatedFixture(t *testing.T) *unbriefedFixture {
 	t.Helper()
-	db, err := storage.Open(t.TempDir() + "/bot.db")
+	path := t.TempDir() + "/bot.db"
+	db, err := storage.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return &unbriefedFixture{t: t, db: db, log: &bytes.Buffer{}, start: time.Now(), cfg: config.UnbriefedCVEConfig{}.WithDefaults()}
+	return &unbriefedFixture{t: t, db: db, path: path, log: &bytes.Buffer{}, start: time.Now(), cfg: config.UnbriefedCVEConfig{}.WithDefaults()}
 }
 
 func (f *unbriefedFixture) at(hours float64) time.Time {

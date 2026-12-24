@@ -127,7 +127,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 				continue
 			}
 			found[item.SourceID] = true
-			if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
+			if scraper.PublishedBefore(item, cutoff) {
 				plan.tooOld = append(plan.tooOld, item.SourceID)
 				continue
 			}
@@ -156,20 +156,19 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 func (plan *replayPlan) useKeptItem(id string, kept func(sourceID string) (string, bool, error), cutoff time.Time) error {
 	itemJSON, ok, err := kept(id)
 	var item scraper.RawItem
+	var tooOld bool
 	switch {
 	case err != nil:
 		err = fmt.Errorf("%s: reading the kept copy: %w", id, err)
 	case ok:
-		if decodeErr := json.Unmarshal([]byte(itemJSON), &item); decodeErr != nil {
-			err = fmt.Errorf("%s: decoding the kept copy: %w", id, decodeErr)
-		} else if item.SourceID != id {
-			err = fmt.Errorf("%s: the kept copy is of another item, %q", id, item.SourceID)
+		if item, tooOld, err = scraper.ReadKeptItem(itemJSON, id, cutoff); err != nil {
+			err = fmt.Errorf("%s: %w", id, err)
 		}
 	}
 	switch {
 	case err != nil || !ok:
 		plan.missing = append(plan.missing, id)
-	case !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff):
+	case tooOld:
 		plan.tooOld = append(plan.tooOld, id)
 	default:
 		plan.kept = append(plan.kept, item)

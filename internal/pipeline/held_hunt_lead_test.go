@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -39,13 +40,22 @@ import (
 //     twice;
 //   - storing the lead loses the note of the hold or a corroboration note,
 //     or leaves no note that the lead was generated;
-//   - an attempt that was not made, because paid work is deferred, is
-//     counted, and the draft loses its turn;
-//   - an attempt the model failed is not counted, and is repeated every
-//     cycle;
+//   - a request the model did not answer (paid work deferred, run stopping,
+//     provider unavailable) is counted, so an outage uses up the one attempt
+//     of every draft it meets;
+//   - an answer that was cut off or malformed is not counted, and the same
+//     request is repeated every cycle;
+//   - during an outage every cycle sends a request for every held draft;
+//   - one draft whose request is never answered keeps the others waiting;
+//   - a draft that changed while the model was asked loses the attempt of
+//     its build, or gets a lead written for the brief it no longer holds;
 //   - a draft is asked about although it stays held anyway: it has a second
 //     finding, it is older than the release window, another brief carries
 //     its CVE, or its source has an unfinished revision;
+//   - a draft with an update history is revised, and loses that history;
+//   - the evidence leaves out a fact the lead needs, carries what the
+//     pipeline wrote (scores, assessments, identifiers), or is cut where it
+//     matters when the brief is long;
 //   - a draft the publication contract refuses once it has a lead is
 //     revised, or is asked about again by the same build;
 //   - one cycle asks about more drafts than its batch, asks about the oldest
@@ -63,6 +73,7 @@ const (
 type heldLeadModel struct {
 	grounded bool     // the verdict of the hunt lead check
 	writeErr error    // what the hunt lead writer fails with, when set
+	failFor  string   // when set, writeErr is for the brief with this title only
 	checkErr error    // what the hunt lead check fails with, when set
 	onAsk    func()   // runs when the hunt lead writer is asked
 	asked    []string // the prompts given to the hunt lead writer
@@ -88,7 +99,7 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				if m.onAsk != nil {
 					m.onAsk()
 				}
-				if m.writeErr != nil {
+				if m.writeErr != nil && strings.Contains(prompt, "## Brief title\n"+m.failFor) {
 					return m.writeErr
 				}
 				out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
@@ -345,7 +356,11 @@ func TestHuntLeadIsNotAskedForADraftThatStaysHeld(t *testing.T) {
 	if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: "fixture:revising", Source: "fixture", Revision: "second", Payload: "{}"}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"plain", "aged", "refused", "covered", "revising"} {
+	add("updated", nil, time.Hour)
+	if err := db.RecordDraftUpdateWithPublication("updated", mustDraft(t, db, "updated").BriefYAML, storage.UpdateEvent{At: now, Level: "L1", Summary: "added a reference"}, "fixture:updated-later", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"plain", "aged", "refused", "covered", "revising", "updated"} {
 		onlyCoverage(name)
 	}
 
@@ -353,7 +368,7 @@ func TestHuntLeadIsNotAskedForADraftThatStaysHeld(t *testing.T) {
 		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
 			t.Fatal(err)
 		}
-		for name, want := range map[string]int{"plain": 1, "refused": 1, "aged": 0, "second": 0, "covered": 0, "revising": 0} {
+		for name, want := range map[string]int{"plain": 1, "refused": 1, "aged": 0, "second": 0, "covered": 0, "revising": 0, "updated": 0} {
 			if got := m.askedAbout(titles[name]); got != want {
 				t.Errorf("cycle %d: the model was asked %d times about %s, want %d", cycle, got, name, want)
 			}
@@ -362,7 +377,7 @@ func TestHuntLeadIsNotAskedForADraftThatStaysHeld(t *testing.T) {
 			t.Fatalf("cycle %d: %d requests, want 2", cycle, len(m.asked))
 		}
 	}
-	for name, want := range map[string]bool{"plain": true, "refused": false, "aged": false, "second": false, "covered": false, "revising": false} {
+	for name, want := range map[string]bool{"plain": true, "refused": false, "aged": false, "second": false, "covered": false, "revising": false, "updated": false} {
 		if got := strings.Contains(mustDraft(t, db, name).BriefYAML, heldLeadText); got != want {
 			t.Errorf("draft %s carries the generated lead=%v, want %v", name, got, want)
 		}
@@ -401,13 +416,168 @@ func TestHeldHuntLeadsAreAskedForInBatchesNewestFirst(t *testing.T) {
 			t.Fatalf("draft %d of %d (oldest first) was asked about %d times in the first cycle; the newest %d come first", i, len(titles), got, heldHuntLeadBatch)
 		}
 	}
-	if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
-		t.Fatal(err)
+	// The following cycles run later. The records of the first must hold.
+	for cycle := 1; cycle <= 2; cycle++ {
+		if err := p.retryHeldHuntLeads(context.Background(), now.Add(time.Duration(cycle)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for i, title := range titles {
 		if got := m.askedAbout(title); got != 1 {
-			t.Fatalf("draft %d was asked about %d times after two cycles, want 1", i, got)
+			t.Fatalf("draft %d was asked about %d times after three cycles, want 1", i, got)
 		}
+	}
+}
+
+// A request the model does not answer says nothing about the draft. During an
+// outage it must neither use up the attempt of the build nor be repeated for
+// every held draft in every cycle, and one draft whose request is never
+// answered must not keep the others waiting.
+func TestUnansweredHuntLeadRequestsEndTheCycleAndCountForNothing(t *testing.T) {
+	base, notes := heldForCoverage(t)
+	now := time.Now().UTC()
+	setup := func(t *testing.T, drafts int) (*Pipeline, *storage.DB, *heldLeadModel, []string) {
+		t.Helper()
+		db := mustOpenTestDB(t)
+		t.Cleanup(func() { db.Close() })
+		titles := make([]string, drafts)
+		for i := range titles {
+			name := fmt.Sprintf("n%02d", i)
+			briefYAML, title := heldLeadVariant(t, base, name)
+			titles[i] = title
+			if err := db.CreateDraft(&storage.Draft{ID: name, Status: storage.StatusPending, Source: "fixture", SourceIDs: `["fixture:` + name + `"]`, BriefYAML: briefYAML, ValidationNotes: notes, CreatedAt: now.Add(-time.Duration(drafts-i) * time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := &heldLeadModel{grounded: true}
+		return heldLeadPipeline(db, m, &gatedPublisher{}, "build one"), db, m, titles
+	}
+	cycle := func(t *testing.T, p *Pipeline) {
+		t.Helper()
+		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("an outage", func(t *testing.T) {
+		const drafts = heldHuntLeadUnansweredLimit + 2
+		p, db, m, titles := setup(t, drafts)
+		m.writeErr = &llm.HTTPError{StatusCode: 503}
+		cycle(t, p)
+		if len(m.asked) != heldHuntLeadUnansweredLimit {
+			t.Fatalf("a cycle sent %d requests during an outage, want it to end after %d", len(m.asked), heldHuntLeadUnansweredLimit)
+		}
+		m.writeErr = nil
+		cycle(t, p)
+		for i, title := range titles {
+			name := fmt.Sprintf("n%02d", i)
+			if !strings.Contains(mustDraft(t, db, name).BriefYAML, heldLeadText) {
+				t.Errorf("draft %s has no lead after the outage: its attempt was used up (asked %d times)", name, m.askedAbout(title))
+			}
+		}
+		if len(m.asked) != heldHuntLeadUnansweredLimit+drafts {
+			t.Fatalf("requests=%d, want the %d of the outage and one per draft after it", len(m.asked), heldHuntLeadUnansweredLimit)
+		}
+	})
+
+	t.Run("one draft whose request is never answered", func(t *testing.T) {
+		p, db, m, titles := setup(t, 3)
+		// The newest draft is asked about first.
+		m.writeErr, m.failFor = errors.New("empty response"), titles[2]
+		cycle(t, p)
+		cycle(t, p)
+		for i, want := range []int{1, 1, 2} {
+			if got := m.askedAbout(titles[i]); got != want {
+				t.Errorf("draft %d was asked about %d times in two cycles, want %d", i, got, want)
+			}
+		}
+		for i, want := range []bool{true, true, false} {
+			if got := strings.Contains(mustDraft(t, db, fmt.Sprintf("n%02d", i)).BriefYAML, heldLeadText); got != want {
+				t.Errorf("draft %d carries the generated lead=%v, want %v", i, got, want)
+			}
+		}
+	})
+}
+
+// The evidence for the lead of a held draft is what the model wrote about the
+// threat and the fact checker accepted, with the most telling parts first:
+// the writer reads a bounded text, and what the pipeline added is no finding.
+func TestHuntLeadEvidenceOfAHeldBriefIsItsFactCheckedText(t *testing.T) {
+	const brief = `id: brief-2026-12-24-widget
+slug: 2026-12-widget
+title: WidgetServer flaw exploited
+summary: Attackers exploit WidgetServer.
+severity: critical
+published_at: 2026-12-24T00:00:00Z
+content: |
+  ## Overview
+  The attackers drop a web shell named w.jsp.
+tags:
+  - widget-tag
+references:
+  - https://vendor.example/advisory-77
+threat_actor: ExampleGroup
+affected_vendors:
+  - WidgetCorp
+affected_products:
+  - WidgetServer Enterprise
+affected_os:
+  - Solaris
+cves:
+  - id: CVE-2026-0003
+    cvss: 9.8
+    cvss_vector: CVSS:3.1/AV:N
+    epss: 0.9731
+    epss_percentile: 0.9987
+    kev: true
+    kev_status: "true"
+iocs:
+  - type: ip
+    value: 192.0.2.44
+ttps:
+  - tactic_id: TA0003
+    technique_id: T1505
+    technique_name: Server Software Component
+    evidence: The attackers drop a web shell.
+action_plan:
+  immediate_actions:
+    - action: Remove w.jsp from the web root.
+      evidence: The attackers drop a web shell named w.jsp.
+priority: P1
+priority_score: 91
+priority_signals:
+  - kev-listed
+exploited: true
+has_poc: true
+exploitation_evidence:
+  status: confirmed
+source_assessment:
+  reliability: established
+`
+	evidence := briefHuntLeadEvidence(&storage.Draft{ID: "held", BriefYAML: brief})
+	if evidence.written != evidence.checked || evidence.url != "" || evidence.title != "WidgetServer flaw exploited" {
+		t.Fatalf("the lead is written from one text and checked against another, or carries an item URL: %+v", evidence)
+	}
+	for _, fact := range []string{"WidgetServer flaw exploited", "Attackers exploit WidgetServer.", "web shell named w.jsp", "ExampleGroup", "WidgetCorp", "WidgetServer Enterprise", "Solaris", "CVE-2026-0003", "192.0.2.44", "T1505", "Remove w.jsp from the web root."} {
+		if !strings.Contains(evidence.written, fact) {
+			t.Errorf("the evidence lacks %q:\n%s", fact, evidence.written)
+		}
+	}
+	for _, added := range []string{"9.8", "CVSS:3.1", "0.9731", "0.9987", "kev", "critical", "widget-tag", "vendor.example", "P1", "91", "confirmed", "established", "has_poc", "exploited:", "brief-2026-12-24-widget", "2026-12-widget", "published_at"} {
+		if strings.Contains(evidence.written, added) {
+			t.Errorf("the evidence carries %q, which the pipeline wrote or no lead needs:\n%s", added, evidence.written)
+		}
+	}
+	last := -1
+	for _, field := range []string{"title:", "summary:", "ttps:", "content:", "cves:", "iocs:", "action_plan:"} {
+		at := strings.Index(evidence.written, "\n"+field)
+		if field == "title:" {
+			at = strings.Index(evidence.written, field)
+		}
+		if at <= last {
+			t.Fatalf("%s is not where a cut of a long brief spares it:\n%s", field, evidence.written)
+		}
+		last = at
 	}
 }
 
@@ -458,14 +628,16 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 		}
 	})
 
-	for name, deferred := range map[string]func(*heldLeadModel){
-		"a deferred request is not counted": func(m *heldLeadModel) { m.writeErr = paidadmission.ErrDeferred },
-		"a deferred check is not counted":   func(m *heldLeadModel) { m.checkErr = paidadmission.ErrDeferred },
+	for name, unanswered := range map[string]func(*heldLeadModel){
+		"a deferred request is not counted":            func(m *heldLeadModel) { m.writeErr = paidadmission.ErrDeferred },
+		"a deferred check is not counted":              func(m *heldLeadModel) { m.checkErr = paidadmission.ErrDeferred },
+		"a request the provider failed is not counted": func(m *heldLeadModel) { m.writeErr = &llm.HTTPError{StatusCode: 503} },
+		"a check the provider refused is not counted":  func(m *heldLeadModel) { m.checkErr = &llm.RequestError{Err: errors.New("connection refused")} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			db, m := setup(t)
 			p := New(config(db, m))
-			deferred(m)
+			unanswered(m)
 			if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
 				t.Fatal(err)
 			}
@@ -478,6 +650,51 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 			}
 		})
 	}
+
+	for name, answered := range map[string]func(*heldLeadModel){
+		"an answer that was cut off or blocked is counted": func(m *heldLeadModel) { m.writeErr = &llm.FinishReasonError{Reason: "SAFETY"} },
+		"a malformed answer is counted":                    func(m *heldLeadModel) { m.writeErr = &llm.OutputError{Err: errors.New("empty answer")} },
+		"a malformed verdict is counted":                   func(m *heldLeadModel) { m.checkErr = &llm.OutputError{Err: errors.New("empty answer")} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, m := setup(t)
+			p := New(config(db, m))
+			answered(m)
+			for range 2 {
+				if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(m.asked) != 1 {
+				t.Fatalf("the same build repeated a request whose answer does not change: asked=%d, want 1", len(m.asked))
+			}
+		})
+	}
+
+	t.Run("a draft that changed while the model was asked is asked again", func(t *testing.T) {
+		db, m := setup(t)
+		p := New(config(db, m))
+		const corroboration = "Also reported by https://second.example/advisory"
+		m.onAsk = func() {
+			m.onAsk = nil
+			if err := db.AppendDraftReference("held", corroboration); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		if after := mustDraft(t, db, "held"); strings.Contains(after.BriefYAML, heldLeadText) || !strings.Contains(after.ValidationNotes, corroboration) {
+			t.Fatalf("a lead was written over a draft that changed meanwhile: %s", after.ValidationNotes)
+		}
+		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		after := mustDraft(t, db, "held")
+		if len(m.asked) != 2 || !strings.Contains(after.BriefYAML, heldLeadText) || !strings.Contains(after.ValidationNotes, corroboration) || !strings.Contains(after.ValidationNotes, huntLeadGeneratedNote) {
+			t.Fatalf("asked=%d notes=%s; want the changed draft asked about again and its lead stored beside the new note", len(m.asked), after.ValidationNotes)
+		}
+	})
 
 	t.Run("a request cut off by a stopping run is not counted", func(t *testing.T) {
 		db, m := setup(t)
@@ -497,20 +714,6 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 		}
 		if len(m.asked) != 2 || !strings.Contains(mustDraft(t, db, "held").BriefYAML, heldLeadText) {
 			t.Fatalf("asked=%d; want the request repeated by the next run of the same build and its lead stored", len(m.asked))
-		}
-	})
-
-	t.Run("a failed request is counted", func(t *testing.T) {
-		db, m := setup(t)
-		p := New(config(db, m))
-		m.writeErr = errors.New("model unavailable")
-		for range 2 {
-			if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if len(m.asked) != 1 {
-			t.Fatalf("the same build repeated a failed request: asked=%d, want 1", len(m.asked))
 		}
 	})
 
@@ -538,7 +741,7 @@ func TestHeldDraftIsNotReleasedWhileItsSourceHasAnUnfinishedRevision(t *testing.
 	p := New(Config{DB: db, Publisher: &gatedPublisher{}, AutoPublish: true, Logger: quietLogger()})
 	now := time.Now().UTC()
 	held := fmt.Sprintf(`["%sCVE brief requires a substantive recommendation"]`, storage.EditorialHoldNotePrefix)
-	for i, id := range []string{"revised", "finished", "unrelated"} {
+	for i, id := range []string{"revised", "revised-first", "finished", "unrelated"} {
 		briefYAML := strings.NewReplacer("brief-canonical-widget", "brief-"+id, "canonical-widget", id).Replace(recoveryBase) + recoveryNarrative
 		if issues := p.editorialIssues(briefYAML); len(issues) != 0 {
 			t.Fatalf("fixture meant to pass has findings: %v", issues)
@@ -551,10 +754,15 @@ func TestHeldDraftIsNotReleasedWhileItsSourceHasAnUnfinishedRevision(t *testing.
 	queue := func(sourceID, revision string) storage.IngestionCandidate {
 		return storage.IngestionCandidate{SourceID: sourceID, Source: "fixture", Revision: revision, Payload: "{}"}
 	}
-	if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{queue("fixture:revised", "second"), queue("fixture:finished", "first"), queue("fixture:another-item", "first")}); err != nil {
-		t.Fatal(err)
+	// The source of a real draft was seen at the revision the draft was made
+	// from. A later revision of it is queued for two of the drafts.
+	const title = "WidgetServer security advisory"
+	for _, sourceID := range []string{"fixture:revised", "fixture:first-of-revised-first", "fixture:finished"} {
+		if err := db.MarkSeenRevision(sourceID, "fixture", title, "first"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := db.MarkSeenRevision("fixture:finished", "fixture", "WidgetServer security advisory", "first"); err != nil {
+	if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{queue("fixture:revised", "second"), queue("fixture:first-of-revised-first", "second"), queue("fixture:finished", "first"), queue("fixture:another-item", "first")}); err != nil {
 		t.Fatal(err)
 	}
 	released := func() string {
@@ -575,11 +783,13 @@ func TestHeldDraftIsNotReleasedWhileItsSourceHasAnUnfinishedRevision(t *testing.
 	if got := released(); got != "finished,unrelated" {
 		t.Fatalf("released %q, want finished,unrelated: a draft whose source has an unfinished revision stays held, the others do not", got)
 	}
-	// The operator, or a replay, finishes the revision.
-	if err := db.MarkSeenRevision("fixture:revised", "fixture", "WidgetServer security advisory", "second"); err != nil {
-		t.Fatal(err)
+	// The operator, or a replay, finishes the revisions.
+	for _, sourceID := range []string{"fixture:revised", "fixture:first-of-revised-first"} {
+		if err := db.MarkSeenRevision(sourceID, "fixture", title, "second"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := released(); got != "finished,unrelated,revised" {
-		t.Fatalf("released %q, want the draft released once the revision of its source is finished", got)
+	if got := released(); got != "finished,unrelated,revised,revised-first" {
+		t.Fatalf("released %q, want the drafts released once the revisions of their sources are finished", got)
 	}
 }

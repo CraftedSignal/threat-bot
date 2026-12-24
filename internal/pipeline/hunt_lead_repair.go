@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
-	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"gopkg.in/yaml.v3"
 )
@@ -57,29 +56,28 @@ func itemHuntLeadEvidence(item scraper.RawItem) huntLeadEvidence {
 type huntLeadOutcome int
 
 const (
-	huntLeadAdded    huntLeadOutcome = iota // the brief carries a grounded lead now
-	huntLeadRejected                        // the brief needs no lead, or no usable, grounded lead came back
-	huntLeadNotAsked                        // the attempt was not made: paid work is deferred or the run is stopping
+	huntLeadAdded      huntLeadOutcome = iota // the brief carries a grounded lead now
+	huntLeadRejected                          // the brief needs no lead, or the model's answer gave no usable, grounded lead
+	huntLeadUnanswered                        // the model gave no answer: paid work is deferred, the run is stopping, or the provider failed
 )
 
-// huntLeadFailure tells an attempt that was not made from one that failed. The
-// difference matters to a caller that counts attempts.
-func huntLeadFailure(ctx context.Context, err error) huntLeadOutcome {
-	if errors.Is(err, paidadmission.ErrDeferred) || ctx.Err() != nil {
-		return huntLeadNotAsked
+// huntLeadFailure tells a model call that was answered badly from one that got
+// no answer. An answer that was cut off, blocked or malformed comes back the
+// same for the same request. Every other failure says nothing about the
+// request, which can succeed later. The difference matters to a caller that
+// counts attempts.
+func huntLeadFailure(err error) huntLeadOutcome {
+	var stopped *llm.FinishReasonError
+	var malformed *llm.OutputError
+	if errors.As(err, &stopped) || errors.As(err, &malformed) {
+		return huntLeadRejected
 	}
-	return huntLeadRejected
+	return huntLeadUnanswered
 }
 
-// repairMissingHuntLead makes one attempt to give a brief that names TTPs but
-// has no rule or hunt lead a hunt lead covering them. It reports whether the
-// brief was changed. Any failure leaves the brief as it was, so the caller
-// holds it for review as before; there is no second attempt.
-func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
-	repaired, outcome := p.writeHuntLead(ctx, itemHuntLeadEvidence(item), briefYAML)
-	return repaired, outcome == huntLeadAdded
-}
-
+// writeHuntLead makes one attempt to give a brief that names TTPs but has no
+// rule or hunt lead a hunt lead covering them, written from the evidence. Any
+// outcome but huntLeadAdded returns the brief as it was.
 func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (string, huntLeadOutcome) {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil || !lacksDetectionCoverage(brief) {
@@ -110,7 +108,7 @@ func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence,
 	var result huntLeadRepairResult
 	if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_repair"}), prompt, huntLeadRepairSystem, &result); err != nil {
 		p.logger.Info("hunt lead repair unavailable; holding brief for review", evidence.subject, "error", err)
-		return briefYAML, huntLeadFailure(ctx, err)
+		return briefYAML, huntLeadFailure(err)
 	}
 
 	var leads []any
@@ -160,16 +158,19 @@ func lacksDetectionCoverageYAML(briefYAML string) bool {
 	return lacksDetectionCoverage(brief)
 }
 
-// repairMissingHuntLeadGrounded is repairMissingHuntLead plus a grounding check
-// of the repaired brief against the same source. The lead, evidence and
-// data_needed text is model-written, so it must not clear the review hold
-// unless it is grounded. When the check fails or errors, the brief is returned
-// exactly as it was and is held for review.
+// repairMissingHuntLeadGrounded makes the one attempt a brief gets while it is
+// assembled: a hunt lead written from the item and checked against it. It
+// reports whether the brief was changed. Any failure leaves the brief as it
+// was, so the caller holds it for review.
 func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
 	repaired, outcome := p.writeGroundedHuntLead(ctx, itemHuntLeadEvidence(item), briefYAML)
 	return repaired, outcome == huntLeadAdded
 }
 
+// writeGroundedHuntLead is writeHuntLead plus a grounding check of the lead
+// against the same evidence. The lead, evidence and data_needed text is
+// model-written, so it must not clear the review hold unless it is grounded.
+// When the check fails or errors, the brief is returned exactly as it was.
 func (p *Pipeline) writeGroundedHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (string, huntLeadOutcome) {
 	repaired, outcome := p.writeHuntLead(ctx, evidence, briefYAML)
 	if outcome != huntLeadAdded {
@@ -183,7 +184,7 @@ func (p *Pipeline) writeGroundedHuntLead(ctx context.Context, evidence huntLeadE
 		}
 		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "error", err, "issues", issues)
 		if err != nil {
-			return briefYAML, huntLeadFailure(ctx, err)
+			return briefYAML, huntLeadFailure(err)
 		}
 		return briefYAML, huntLeadRejected
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -14,10 +15,17 @@ import (
 // costs a writer call and a check, made before the cycle's own items.
 const heldHuntLeadBatch = editorialReleaseBatch
 
+// heldHuntLeadUnansweredLimit ends the pass of a cycle after this many
+// requests the model did not answer. An outage then costs a few failed calls
+// per cycle and uses up no draft's attempt, and one draft whose request cannot
+// be answered does not keep the others waiting.
+const heldHuntLeadUnansweredLimit = 3
+
 // huntLeadEvidenceFields are the parts of a brief a hunt lead may be written
-// from: what the model wrote about the threat and the fact checker accepted.
-// The assessments, priorities and identifiers the pipeline adds are left out.
-var huntLeadEvidenceFields = []string{"title", "summary", "content", "threat_actor", "affected_vendors", "affected_products", "affected_os", "cves", "iocs", "ttps", "action_plan"}
+// from, the most telling first: what the model wrote about the threat and the
+// fact checker accepted. The assessments, priorities, scores and identifiers
+// the pipeline adds are left out.
+var huntLeadEvidenceFields = []string{"title", "summary", "ttps", "content", "threat_actor", "affected_vendors", "affected_products", "affected_os", "cves", "iocs", "action_plan"}
 
 // briefHuntLeadEvidence is the evidence for the hunt lead of a draft whose
 // source item is gone: the brief itself, as the fact checker accepted it. A
@@ -26,14 +34,14 @@ var huntLeadEvidenceFields = []string{"title", "summary", "content", "threat_act
 func briefHuntLeadEvidence(draft *storage.Draft) huntLeadEvidence {
 	var view map[string]any
 	_ = yaml.Unmarshal([]byte(groundingView(draft.BriefYAML, "")), &view)
-	facts := make(map[string]any, len(huntLeadEvidenceFields))
+	var text strings.Builder
 	for _, field := range huntLeadEvidenceFields {
 		if value, ok := view[field]; ok {
-			facts[field] = value
+			part, _ := yaml.Marshal(map[string]any{field: value})
+			text.Write(part)
 		}
 	}
-	text, _ := yaml.Marshal(facts)
-	return huntLeadEvidence{subject: slog.String("draft_id", draft.ID), title: publicationString(view["title"]), written: string(text), checked: string(text)}
+	return huntLeadEvidence{subject: slog.String("draft_id", draft.ID), title: publicationString(view["title"]), written: text.String(), checked: text.String()}
 }
 
 // retryHeldHuntLeads asks a model again for the hunt lead of recent drafts
@@ -47,10 +55,11 @@ func briefHuntLeadEvidence(draft *storage.Draft) huntLeadEvidence {
 //
 // Each build asks once per held draft, newest first. An answer the model
 // cache still holds costs nothing, so a build that changed neither the writer
-// nor the check repeats the last result for free. The lead is stored on the
-// draft and nothing is queued: the release of cleared holds reads the draft
-// in the next cycle and publishes it under its own rules. A draft that
-// release would leave to the operator is not asked about.
+// nor the check repeats the last result for free. A request the model did not
+// answer is not the attempt of its build: the next cycle makes it again. The
+// lead is stored on the draft and nothing is queued: the release of cleared
+// holds reads the draft in the next cycle and publishes it under its own
+// rules. A draft that release would leave to the operator is not asked about.
 func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error {
 	if !p.autoPublish || p.publisher == nil {
 		return nil
@@ -63,9 +72,9 @@ func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error 
 		}
 		held = append(held, draft)
 	}
-	asked, added := 0, 0
+	asked, added, unanswered := 0, 0, 0
 	for _, draft := range slices.Backward(held) {
-		if asked == heldHuntLeadBatch || p.paidAdmissionClosed() || ctx.Err() != nil {
+		if asked == heldHuntLeadBatch || unanswered == heldHuntLeadUnansweredLimit || p.paidAdmissionClosed() || ctx.Err() != nil {
 			break
 		}
 		notes, ok := addDraftNote(draft.ValidationNotes, huntLeadGeneratedNote)
@@ -78,16 +87,21 @@ func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error 
 			continue
 		}
 		repaired, outcome := p.writeGroundedHuntLead(ctx, briefHuntLeadEvidence(draft), draft.BriefYAML)
-		if outcome == huntLeadNotAsked {
-			break
+		if outcome == huntLeadUnanswered {
+			unanswered++
+			continue
 		}
 		asked++
 		if outcome == huntLeadAdded {
-			saved, err := p.storeHeldHuntLead(draft, repaired, notes)
-			if err != nil {
+			if issues := p.editorialIssues(repaired); len(issues) > 0 {
+				p.logger.Info("held draft stays held: with a hunt lead the checks find something else", "draft_id", draft.ID, "issues", issues)
+			} else if saved, err := p.db.ReviseHeldDraft(draft, repaired, notes); err != nil {
 				return err
-			}
-			if saved {
+			} else if !saved {
+				// The draft changed while the model was asked. The next cycle
+				// reads it as it is then.
+				continue
+			} else {
 				added++
 			}
 		}
@@ -95,8 +109,8 @@ func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error 
 			return err
 		}
 	}
-	if asked > 0 {
-		p.logger.Info("held drafts asked again for a hunt lead", "build", p.build, "asked", asked, "given_a_lead", added)
+	if asked > 0 || unanswered > 0 {
+		p.logger.Info("held drafts asked again for a hunt lead", "build", p.build, "asked", asked, "given_a_lead", added, "unanswered", unanswered)
 	}
 	return nil
 }
@@ -104,8 +118,13 @@ func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error 
 // huntLeadRetryDue reports whether this build still has to ask for the hunt
 // lead of a held draft: the missing lead is all the checks find in it, this
 // build has not asked before, and the release of cleared holds would not
-// leave the draft to the operator anyway.
+// leave the draft to the operator anyway. A draft that was updated since it
+// was created is left alone: the lead writer returns a brief without its
+// update history, and its brief may be public already.
 func (p *Pipeline) huntLeadRetryDue(draft *storage.Draft) (bool, error) {
+	if draft.UpdateCount > 0 {
+		return false, nil
+	}
 	if issues := p.editorialIssues(draft.BriefYAML); len(issues) != 1 || issues[0] != missingDetectionCoverageFinding {
 		return false, nil
 	}
@@ -114,15 +133,4 @@ func (p *Pipeline) huntLeadRetryDue(draft *storage.Draft) (bool, error) {
 	}
 	stays, err := p.staysWithOperator(draft)
 	return !stays, err
-}
-
-// storeHeldHuntLead stores a brief with its new hunt lead on the held draft,
-// and reports whether it did: not when the checks find something in that
-// brief, and not when the draft changed while the model was asked.
-func (p *Pipeline) storeHeldHuntLead(draft *storage.Draft, repaired, notes string) (bool, error) {
-	if issues := p.editorialIssues(repaired); len(issues) > 0 {
-		p.logger.Info("held draft stays held: with a hunt lead the checks find something else", "draft_id", draft.ID, "issues", issues)
-		return false, nil
-	}
-	return p.db.ReviseHeldDraft(draft, repaired, notes)
 }

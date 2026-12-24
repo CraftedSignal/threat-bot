@@ -47,9 +47,12 @@ item is gone by then, so the lead is written from the facts of the brief, as the
 fact checker accepted them, and checked against the same text. A lead that
 passes is stored on the draft with the note `hunt lead generated to cover
 source-supported TTPs`, and the release above publishes the draft in the next
-cycle. A request that was not made, because paid work is deferred or the run is
-stopping, does not count as the attempt of its build. A draft the release would
-leave with the operator is not asked about.
+cycle. A request the model did not answer, because paid work is deferred, the
+run is stopping or the provider failed, does not count as the attempt of its
+build, and three of them end the pass of that cycle. An answer that was cut off
+or malformed counts, as a lead the check refuses does. A draft the release would
+leave with the operator is not asked about, and neither is a draft that was
+updated since it was created.
 
 A queued first publication follows its draft: when an update that queues nothing
 itself changes a pending draft before the queue accepted it, the publication is

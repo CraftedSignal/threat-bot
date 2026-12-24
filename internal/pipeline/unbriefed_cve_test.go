@@ -24,6 +24,14 @@ package pipeline
 //  f. activation baseline: older evidence never alerts, newer does, survives restart
 //  g. eight qualifying CVEs -> five lines, then three
 //  h. the command lists what baseline and re-alert suppress, and writes nothing
+//  i. a stuck item and a pending draft younger than MinAge -> the alert names the draft:
+//     it is what the operator acts on, and "no held draft" sends them looking elsewhere.
+//     With more drafts than a line names, the newest are named. A young draft beside an
+//     old one does not hide that the old one makes the CVE stuck
+//  j. an operator replays a quarantined item -> it counts as queued while the replay
+//     waits, never as missing (the CVE keeps its sources), then by what happened since,
+//     not as quarantined for good; a second quarantine stores its own reason; the
+//     quarantine of every other item stays
 //
 // Time is moved by the check's clock, never by editing rows.
 
@@ -147,11 +155,16 @@ func (f *unbriefedFixture) reject(id, source, title string) {
 // draft stores a draft with the status listing cves and indexes it for each.
 func (f *unbriefedFixture) draft(id, status string, cves ...string) {
 	f.t.Helper()
+	f.draftAt(id, status, f.start, cves...)
+}
+
+func (f *unbriefedFixture) draftAt(id, status string, created time.Time, cves ...string) {
+	f.t.Helper()
 	list := ""
 	for _, c := range cves {
 		list += "  - " + c + "\n"
 	}
-	if err := f.db.CreateDraft(&storage.Draft{ID: id, Status: status, Source: "x", BriefYAML: "title: t\ncves:\n" + list, CreatedAt: f.start}); err != nil {
+	if err := f.db.CreateDraft(&storage.Draft{ID: id, Status: status, Source: "x", BriefYAML: "title: t\ncves:\n" + list, CreatedAt: created}); err != nil {
 		f.t.Fatal(err)
 	}
 	for _, c := range cves {
@@ -425,6 +438,93 @@ func TestUnbriefedCVE_HeldDraft(t *testing.T) { // e
 	f.draft("young", storage.StatusPending, testCVE)
 	if got := f.check(f.monitor(), 2); len(got) != 0 {
 		t.Fatalf("a young draft alerted: %v", got)
+	}
+}
+
+func TestUnbriefedCVE_NamesADraftYoungerThanMinAge(t *testing.T) { // i
+	f := newUnbriefedFixture(t)
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.quarantine("c1", "src-c", testCVE+" three", "")
+	f.draftAt("young", storage.StatusPending, f.at(6), testCVE)
+	got := f.check(f.monitor(), 7)
+	if len(got) != 1 || got[0]["held_drafts"] != "young" || got[0]["item_states"] != "quarantined=1 seen=2" {
+		t.Fatalf("the draft that waits for the operator is not named: %v", got)
+	}
+
+	f = newUnbriefedFixture(t) // more drafts than a line names: the newest are named
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.quarantine("c1", "src-c", testCVE+" three", "")
+	for _, id := range []string{"old1", "old2", "old3"} {
+		f.draft(id, storage.StatusPending, testCVE)
+	}
+	f.draftAt("young", storage.StatusPending, f.at(6), testCVE)
+	if got := f.check(f.monitor(), 7); len(got) != 1 || got[0]["held_drafts"] != "young,old1,old2" {
+		t.Fatalf("the newest draft fell off the list: %v", got)
+	}
+
+	f = newUnbriefedFixture(t) // every item finished: the old draft alone makes it stuck
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.reject("c1", "src-c", testCVE+" three")
+	f.draft("old", storage.StatusPending, testCVE)
+	f.draftAt("young", storage.StatusPending, f.at(6), testCVE)
+	if got := f.check(f.monitor(), 7); len(got) != 1 || got[0]["held_drafts"] != "young,old" {
+		t.Fatalf("a young draft beside an old one hid the stuck CVE: %v", got)
+	}
+}
+
+func TestUnbriefedCVE_ReplayResetsTheQuarantine(t *testing.T) { // j
+	f := newUnbriefedFixture(t)
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.quarantine("c1", "src-c", testCVE+" three", "")
+	f.quarantine("d1", "src-d", testCVE+" four", "") // keeps the CVE stuck throughout
+	f.quarantine("other", "src-c", "an item nobody replays", "")
+	m := f.monitor()
+	states := func(when string) string {
+		t.Helper()
+		got, err := m.Qualifying(context.Background(), f.at(7))
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s: want the CVE listed once, got %v %v", when, got, err)
+		}
+		line := got[0].String()
+		return line[strings.Index(line, "distinct_sources="):strings.Index(line, " source_item_ids=")]
+	}
+	if got := states("before the replay"); !strings.Contains(got, "distinct_sources=4 items=4") || !strings.HasSuffix(got, "item_states=quarantined=2 seen=2") {
+		t.Fatalf("before the replay: %s", got)
+	}
+
+	item, err := json.Marshal(scraper.RawItem{SourceID: "c1", Source: "src-c", Title: testCVE + " three"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QueueReplay("src-c", "c1", string(item)); err != nil {
+		t.Fatal(err)
+	}
+	if got := states("while the replay waits"); !strings.Contains(got, "distinct_sources=4 items=4") || !strings.HasSuffix(got, "item_states=queued=1 quarantined=1 seen=2") {
+		t.Fatalf("a replayed item is missing or still quarantined while its replay waits: %s", got)
+	}
+	if _, ok, err := f.db.PipelineQuarantineReason("other"); err != nil || !ok {
+		t.Fatalf("the replay of one item removed the quarantine of another: %v %v", ok, err)
+	}
+
+	// The replayed item finished without a brief. Its replay row stays until
+	// the replay source next polls, and must not keep it counted as queued.
+	f.reject("c1", "src-c", testCVE+" three")
+	if got := states("after the replay finished"); !strings.Contains(got, "distinct_sources=4 items=4") || !strings.HasSuffix(got, "item_states=quarantined=1 seen=3") {
+		t.Fatalf("an item that was replayed and finished does not count as finished: %s", got)
+	}
+
+	if err := f.db.QueueReplay("src-c", "c1", string(item)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QuarantinePipelineItem("c1", "src-c", testCVE+" three", "", "held again, for another reason"); err != nil {
+		t.Fatal(err)
+	}
+	if reason, ok, err := f.db.PipelineQuarantineReason("c1"); err != nil || !ok || reason != "held again, for another reason" {
+		t.Fatalf("the quarantine after a replay shows an earlier reason: %q %v %v", reason, ok, err)
 	}
 }
 

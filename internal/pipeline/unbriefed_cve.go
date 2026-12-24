@@ -244,7 +244,10 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	if err != nil {
 		return UnbriefedCVE{}, false, err
 	}
+	// Every draft that waits is named, because it is what the operator acts
+	// on. Only one that has waited MinAge makes the CVE stuck by itself.
 	var held []storage.IndexedDraft
+	stuck := false
 	for _, d := range drafts {
 		if !briefListsCVE(d.BriefYAML, cve) {
 			continue
@@ -252,12 +255,10 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 		if d.Status == storage.StatusApproved {
 			return UnbriefedCVE{}, false, nil
 		}
-		if now.Sub(d.CreatedAt) >= m.cfg.MinAge {
-			held = append(held, d)
-		}
+		held = append(held, d)
+		stuck = stuck || now.Sub(d.CreatedAt) >= m.cfg.MinAge
 	}
 	c := UnbriefedCVE{cve: cve}
-	stuck := len(held) > 0
 	counts := map[string]int{}
 	seenSource := map[string]bool{}
 	for i, id := range ids {
@@ -280,9 +281,11 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	c.items, c.age = len(ids), now.Sub(c.first)
 	c.states = stateCounts(counts)
 	c.itemIDs = pickItemIDs(ids, items, unbriefedCVEMaxItemIDs)
+	// The newest first: a line names a few, and the draft a replay just made
+	// is the one the operator is looking for.
 	sort.Slice(held, func(i, j int) bool {
 		if !held[i].CreatedAt.Equal(held[j].CreatedAt) {
-			return held[i].CreatedAt.Before(held[j].CreatedAt)
+			return held[i].CreatedAt.After(held[j].CreatedAt)
 		}
 		return held[i].ID < held[j].ID
 	})

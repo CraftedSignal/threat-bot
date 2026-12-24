@@ -40,13 +40,19 @@ import (
 //     twice;
 //   - storing the lead loses the note of the hold or a corroboration note,
 //     or leaves no note that the lead was generated;
-//   - a request the model did not answer (paid work deferred, run stopping,
-//     provider unavailable) is counted, so an outage uses up the one attempt
-//     of every draft it meets;
-//   - an answer that was cut off or malformed is not counted, and the same
-//     request is repeated every cycle;
+//   - a request that got no usable answer (paid work deferred, run stopping,
+//     provider unavailable, an answer that does not decode) is counted, so an
+//     outage uses up the one attempt of every draft it meets;
+//   - such a request is repeated in every cycle, so a draft whose request
+//     fails the same way every time is paid for all week;
+//   - it is repeated at once, so that a few short cycles of an outage use up
+//     the tries of a draft, or it is never repeated;
+//   - an answer the provider cut off or blocked is repeated, though the same
+//     request gets the same stop;
 //   - during an outage every cycle sends a request for every held draft;
-//   - one draft whose request is never answered keeps the others waiting;
+//   - drafts whose request is never answered keep the others waiting: they
+//     end the pass of every cycle before the drafts behind them are reached;
+//   - a restart forgets what went unanswered, or a later build inherits it;
 //   - a draft that changed while the model was asked loses the attempt of
 //     its build, or gets a lead written for the brief it no longer holds;
 //   - a draft is asked about although it stays held anyway: it has a second
@@ -73,7 +79,7 @@ const (
 type heldLeadModel struct {
 	grounded bool     // the verdict of the hunt lead check
 	writeErr error    // what the hunt lead writer fails with, when set
-	failFor  string   // when set, writeErr is for the brief with this title only
+	failFor  []string // when set, writeErr is for the briefs with these titles only
 	checkErr error    // what the hunt lead check fails with, when set
 	onAsk    func()   // runs when the hunt lead writer is asked
 	asked    []string // the prompts given to the hunt lead writer
@@ -99,7 +105,7 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				if m.onAsk != nil {
 					m.onAsk()
 				}
-				if m.writeErr != nil && strings.Contains(prompt, "## Brief title\n"+m.failFor) {
+				if m.fails(prompt) {
 					return m.writeErr
 				}
 				out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
@@ -121,6 +127,19 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 			return fmt.Errorf("unexpected JSON system: %s", system)
 		},
 	}
+}
+
+// fails reports whether the hunt lead writer fails for this prompt.
+func (m *heldLeadModel) fails(prompt string) bool {
+	if m.writeErr == nil || len(m.failFor) == 0 {
+		return m.writeErr != nil
+	}
+	for _, title := range m.failFor {
+		if strings.Contains(prompt, "## Brief title\n"+title+"\n") {
+			return true
+		}
+	}
+	return false
 }
 
 // askedAbout counts the hunt lead requests for the brief with this title.
@@ -429,19 +448,23 @@ func TestHeldHuntLeadsAreAskedForInBatchesNewestFirst(t *testing.T) {
 	}
 }
 
-// A request the model does not answer says nothing about the draft. During an
-// outage it must neither use up the attempt of the build nor be repeated for
-// every held draft in every cycle, and one draft whose request is never
-// answered must not keep the others waiting.
-func TestUnansweredHuntLeadRequestsEndTheCycleAndCountForNothing(t *testing.T) {
+// A request that got no usable answer says little about the draft: the
+// provider may be down, or the answer did not decode this once. It must not
+// use up the attempt of the build, and it must not be repeated without end or
+// at the cost of the other drafts either. The build leaves the draft alone
+// for a pause, asks again behind the drafts it has not asked about yet, and
+// stops after a few such requests in a row.
+func TestUnansweredHuntLeadRequestsArePacedAndBounded(t *testing.T) {
 	base, notes := heldForCoverage(t)
 	now := time.Now().UTC()
-	setup := func(t *testing.T, drafts int) (*Pipeline, *storage.DB, *heldLeadModel, []string) {
+	const pause = heldHuntLeadUnansweredPause
+	setup := func(t *testing.T, drafts int) (*storage.DB, *heldLeadModel, []string) {
 		t.Helper()
 		db := mustOpenTestDB(t)
 		t.Cleanup(func() { db.Close() })
 		titles := make([]string, drafts)
 		for i := range titles {
+			// The lowest numbers are the oldest drafts.
 			name := fmt.Sprintf("n%02d", i)
 			briefYAML, title := heldLeadVariant(t, base, name)
 			titles[i] = title
@@ -449,52 +472,107 @@ func TestUnansweredHuntLeadRequestsEndTheCycleAndCountForNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		m := &heldLeadModel{grounded: true}
-		return heldLeadPipeline(db, m, &gatedPublisher{}, "build one"), db, m, titles
+		return db, &heldLeadModel{grounded: true}, titles
 	}
-	cycle := func(t *testing.T, p *Pipeline) {
+	// Every cycle runs in a new pipeline: what a build knows about its
+	// requests has to survive a restart.
+	cycle := func(t *testing.T, db *storage.DB, m *heldLeadModel, build string, at time.Time) {
 		t.Helper()
-		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+		if err := heldLeadPipeline(db, m, &gatedPublisher{}, build).retryHeldHuntLeads(context.Background(), at); err != nil {
 			t.Fatal(err)
 		}
+	}
+	hasLead := func(t *testing.T, db *storage.DB, i int) bool {
+		t.Helper()
+		return strings.Contains(mustDraft(t, db, fmt.Sprintf("n%02d", i)).BriefYAML, heldLeadText)
 	}
 
 	t.Run("an outage", func(t *testing.T) {
 		const drafts = heldHuntLeadUnansweredLimit + 2
-		p, db, m, titles := setup(t, drafts)
+		db, m, titles := setup(t, drafts)
 		m.writeErr = &llm.HTTPError{StatusCode: 503}
-		cycle(t, p)
+		cycle(t, db, m, "build one", now)
 		if len(m.asked) != heldHuntLeadUnansweredLimit {
 			t.Fatalf("a cycle sent %d requests during an outage, want it to end after %d", len(m.asked), heldHuntLeadUnansweredLimit)
 		}
-		m.writeErr = nil
-		cycle(t, p)
+		// Short cycles follow. Each draft is tried once and none twice.
+		for minutes := 1; minutes <= 3; minutes++ {
+			cycle(t, db, m, "build one", now.Add(time.Duration(minutes)*time.Minute))
+		}
 		for i, title := range titles {
-			name := fmt.Sprintf("n%02d", i)
-			if !strings.Contains(mustDraft(t, db, name).BriefYAML, heldLeadText) {
-				t.Errorf("draft %s has no lead after the outage: its attempt was used up (asked %d times)", name, m.askedAbout(title))
+			if got := m.askedAbout(title); got != 1 {
+				t.Fatalf("draft %d was asked about %d times in four cycles of an outage, want once", i, got)
 			}
 		}
-		if len(m.asked) != heldHuntLeadUnansweredLimit+drafts {
-			t.Fatalf("requests=%d, want the %d of the outage and one per draft after it", len(m.asked), heldHuntLeadUnansweredLimit)
+		// The provider is back and the pause of every draft is over.
+		m.writeErr = nil
+		cycle(t, db, m, "build one", now.Add(pause+3*time.Minute))
+		for i := range titles {
+			if !hasLead(t, db, i) {
+				t.Errorf("draft %d has no lead after the outage: its attempt was used up", i)
+			}
+		}
+		if len(m.asked) != 2*drafts {
+			t.Fatalf("requests=%d, want one per draft during the outage and one after it", len(m.asked))
 		}
 	})
 
-	t.Run("one draft whose request is never answered", func(t *testing.T) {
-		p, db, m, titles := setup(t, 3)
-		// The newest draft is asked about first.
-		m.writeErr, m.failFor = errors.New("empty response"), titles[2]
-		cycle(t, p)
-		cycle(t, p)
-		for i, want := range []int{1, 1, 2} {
-			if got := m.askedAbout(titles[i]); got != want {
-				t.Errorf("draft %d was asked about %d times in two cycles, want %d", i, got, want)
+	t.Run("a draft that is never answered", func(t *testing.T) {
+		db, m, titles := setup(t, 3)
+		// The newest draft is asked about first, and the answer for it never
+		// decodes.
+		m.writeErr, m.failFor = errors.New("parsing LLM JSON response: unexpected end of JSON input"), titles[2:]
+		at := now
+		cycle(t, db, m, "build one", at)
+		if len(m.asked) != 3 || !hasLead(t, db, 0) || !hasLead(t, db, 1) || hasLead(t, db, 2) {
+			t.Fatalf("asked=%d; want the one request without an answer not to end the pass for the two drafts behind it", len(m.asked))
+		}
+		cycle(t, db, m, "build one", at.Add(pause-time.Minute))
+		if got := m.askedAbout(titles[2]); got != 1 {
+			t.Fatalf("the draft was asked about %d times within the pause, want 1", got)
+		}
+		for range heldHuntLeadUnansweredTries + 2 {
+			at = at.Add(pause)
+			cycle(t, db, m, "build one", at)
+		}
+		if got := m.askedAbout(titles[2]); got != heldHuntLeadUnansweredTries {
+			t.Fatalf("a request that fails the same way every time was made %d times by one build, want %d", got, heldHuntLeadUnansweredTries)
+		}
+		// A later build may have corrected the writer. It asks again, with
+		// tries of its own.
+		cycle(t, db, m, "build two", at)
+		cycle(t, db, m, "build two", at.Add(pause))
+		if got := m.askedAbout(titles[2]); got != heldHuntLeadUnansweredTries+2 {
+			t.Fatalf("requests=%d, want %d: a later build asks again and has its own tries", got, heldHuntLeadUnansweredTries+2)
+		}
+		if m.askedAbout(titles[0]) != 1 || m.askedAbout(titles[1]) != 1 {
+			t.Fatal("a draft that was answered was asked about again")
+		}
+	})
+
+	t.Run("drafts that are never answered do not keep the others waiting", func(t *testing.T) {
+		db, m, titles := setup(t, 6)
+		// The three newest drafts are asked about first, and the provider
+		// refuses their requests every time.
+		m.writeErr, m.failFor = &llm.HTTPError{StatusCode: 400}, titles[3:]
+		cycle(t, db, m, "build one", now)
+		if len(m.asked) != heldHuntLeadUnansweredLimit {
+			t.Fatalf("the first cycle sent %d requests, want it to end after %d without an answer", len(m.asked), heldHuntLeadUnansweredLimit)
+		}
+		// The next cycle runs when those three may be asked about again.
+		at := now.Add(pause)
+		cycle(t, db, m, "build one", at)
+		for i := range 3 {
+			if !hasLead(t, db, i) {
+				t.Fatalf("draft %d was not reached: the drafts that got no answer were asked about first again", i)
 			}
 		}
-		for i, want := range []bool{true, true, false} {
-			if got := strings.Contains(mustDraft(t, db, fmt.Sprintf("n%02d", i)).BriefYAML, heldLeadText); got != want {
-				t.Errorf("draft %d carries the generated lead=%v, want %v", i, got, want)
-			}
+		for range heldHuntLeadUnansweredTries + 2 {
+			at = at.Add(pause)
+			cycle(t, db, m, "build one", at)
+		}
+		if want := 3 + 3*heldHuntLeadUnansweredTries; len(m.asked) != want {
+			t.Fatalf("requests=%d, want %d: one for each draft that was answered and %d for each that never was", len(m.asked), want, heldHuntLeadUnansweredTries)
 		}
 	})
 }
@@ -629,44 +707,55 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 	})
 
 	for name, unanswered := range map[string]func(*heldLeadModel){
-		"a deferred request is not counted":            func(m *heldLeadModel) { m.writeErr = paidadmission.ErrDeferred },
-		"a deferred check is not counted":              func(m *heldLeadModel) { m.checkErr = paidadmission.ErrDeferred },
-		"a request the provider failed is not counted": func(m *heldLeadModel) { m.writeErr = &llm.HTTPError{StatusCode: 503} },
-		"a check the provider refused is not counted":  func(m *heldLeadModel) { m.checkErr = &llm.RequestError{Err: errors.New("connection refused")} },
+		"a deferred request":                      func(m *heldLeadModel) { m.writeErr = paidadmission.ErrDeferred },
+		"a deferred check":                        func(m *heldLeadModel) { m.checkErr = paidadmission.ErrDeferred },
+		"a request the provider failed":           func(m *heldLeadModel) { m.writeErr = &llm.HTTPError{StatusCode: 503} },
+		"a check that did not reach the provider": func(m *heldLeadModel) { m.checkErr = &llm.RequestError{Err: errors.New("connection refused")} },
+		// The writer's client reports an answer that does not decode with an
+		// untyped error, the check's client with a typed one.
+		"an answer that does not decode": func(m *heldLeadModel) {
+			m.writeErr = errors.New("parsing LLM JSON response: invalid character 'T' looking for beginning of value")
+		},
+		"a verdict that does not decode": func(m *heldLeadModel) { m.checkErr = &llm.OutputError{Err: errors.New("empty answer")} },
+		"an empty answer":                func(m *heldLeadModel) { m.writeErr = errors.New("empty response from Vertex AI") },
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+" is not the attempt of the build", func(t *testing.T) {
 			db, m := setup(t)
 			p := New(config(db, m))
 			unanswered(m)
-			if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
-				t.Fatal(err)
-			}
-			m.writeErr, m.checkErr = nil, nil
-			if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
-				t.Fatal(err)
-			}
-			if len(m.asked) != 2 || !strings.Contains(mustDraft(t, db, "held").BriefYAML, heldLeadText) {
-				t.Fatalf("asked=%d; want the request repeated by the same build and its lead stored", len(m.asked))
-			}
-		})
-	}
-
-	for name, answered := range map[string]func(*heldLeadModel){
-		"an answer that was cut off or blocked is counted": func(m *heldLeadModel) { m.writeErr = &llm.FinishReasonError{Reason: "SAFETY"} },
-		"a malformed answer is counted":                    func(m *heldLeadModel) { m.writeErr = &llm.OutputError{Err: errors.New("empty answer")} },
-		"a malformed verdict is counted":                   func(m *heldLeadModel) { m.checkErr = &llm.OutputError{Err: errors.New("empty answer")} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			db, m := setup(t)
-			p := New(config(db, m))
-			answered(m)
-			for range 2 {
-				if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+			for _, at := range []time.Time{now, now.Add(time.Minute)} {
+				if err := p.retryHeldHuntLeads(context.Background(), at); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if len(m.asked) != 1 {
-				t.Fatalf("the same build repeated a request whose answer does not change: asked=%d, want 1", len(m.asked))
+				t.Fatalf("asked=%d; want the request made once and not again within the pause", len(m.asked))
+			}
+			m.writeErr, m.checkErr = nil, nil
+			if err := p.retryHeldHuntLeads(context.Background(), now.Add(heldHuntLeadUnansweredPause)); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.asked) != 2 || !strings.Contains(mustDraft(t, db, "held").BriefYAML, heldLeadText) {
+				t.Fatalf("asked=%d; want the request repeated by the same build after the pause and its lead stored", len(m.asked))
+			}
+		})
+	}
+
+	for name, stopped := range map[string]func(*heldLeadModel){
+		"an answer the provider blocked": func(m *heldLeadModel) { m.writeErr = &llm.FinishReasonError{Reason: "SAFETY"} },
+		"a verdict the provider cut off": func(m *heldLeadModel) { m.checkErr = &llm.FinishReasonError{Reason: "MAX_TOKENS"} },
+	} {
+		t.Run(name+" is the attempt of the build", func(t *testing.T) {
+			db, m := setup(t)
+			p := New(config(db, m))
+			stopped(m)
+			for _, at := range []time.Time{now, now.Add(heldHuntLeadUnansweredPause), now.Add(2 * heldHuntLeadUnansweredPause)} {
+				if err := p.retryHeldHuntLeads(context.Background(), at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(m.asked) != 1 {
+				t.Fatalf("the same build repeated a request the provider stops every time: asked=%d, want 1", len(m.asked))
 			}
 		})
 	}
@@ -696,7 +785,7 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 		}
 	})
 
-	t.Run("a request cut off by a stopping run is not counted", func(t *testing.T) {
+	t.Run("a request cut off by a stopping run is not the attempt of the build", func(t *testing.T) {
 		db, m := setup(t)
 		p := New(config(db, m))
 		stopping, stop := context.WithCancel(context.Background())
@@ -705,11 +794,12 @@ func TestHeldHuntLeadWaitsForPaidWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The run that is stopping asks nothing more.
-		if err := p.retryHeldHuntLeads(stopping, now); err != nil || len(m.asked) != 1 {
+		later := now.Add(heldHuntLeadUnansweredPause)
+		if err := p.retryHeldHuntLeads(stopping, later); err != nil || len(m.asked) != 1 {
 			t.Fatalf("err=%v asked=%d; want no request from a run that is stopping", err, len(m.asked))
 		}
 		m.onAsk, m.writeErr = nil, nil
-		if err := p.retryHeldHuntLeads(context.Background(), now); err != nil {
+		if err := p.retryHeldHuntLeads(context.Background(), later); err != nil {
 			t.Fatal(err)
 		}
 		if len(m.asked) != 2 || !strings.Contains(mustDraft(t, db, "held").BriefYAML, heldLeadText) {

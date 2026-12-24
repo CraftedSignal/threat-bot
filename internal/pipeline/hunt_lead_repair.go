@@ -58,18 +58,20 @@ type huntLeadOutcome int
 const (
 	huntLeadAdded      huntLeadOutcome = iota // the brief carries a grounded lead now
 	huntLeadRejected                          // the brief needs no lead, or the model's answer gave no usable, grounded lead
-	huntLeadUnanswered                        // the model gave no answer: paid work is deferred, the run is stopping, or the provider failed
+	huntLeadUnanswered                        // no usable answer: paid work is deferred, the run is stopping, the provider failed, or the answer does not decode
 )
 
-// huntLeadFailure tells a model call that was answered badly from one that got
-// no answer. An answer that was cut off, blocked or malformed comes back the
-// same for the same request. Every other failure says nothing about the
-// request, which can succeed later. The difference matters to a caller that
-// counts attempts.
+// huntLeadFailure tells a model call the provider stopped from one that got no
+// usable answer. An answer that was cut off or blocked comes back the same for
+// the same request. Any other failure can pass: the provider was unavailable,
+// paid work was deferred, or the answer did not decode, which the next answer
+// to the same request may. The clients report an undecodable answer with a
+// typed error from one call and an untyped one from another, so it is not
+// told apart here. The difference matters to a caller that counts attempts,
+// and that caller has to bound the requests it repeats.
 func huntLeadFailure(err error) huntLeadOutcome {
 	var stopped *llm.FinishReasonError
-	var malformed *llm.OutputError
-	if errors.As(err, &stopped) || errors.As(err, &malformed) {
+	if errors.As(err, &stopped) {
 		return huntLeadRejected
 	}
 	return huntLeadUnanswered

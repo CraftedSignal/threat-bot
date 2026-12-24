@@ -164,6 +164,12 @@ func completeSeenRevision(tx *sql.Tx, id, source, title, revision string, eviden
 	if _, err := tx.Exec("DELETE FROM processing_checkpoints WHERE source_id=?", id); err != nil {
 		return err
 	}
+	// A different revision of the item was processed, so a copy kept with an
+	// earlier quarantine is stale. The give-up path marks the quarantined
+	// revision itself seen right after the quarantine, and that copy stays.
+	if _, err := tx.Exec("DELETE FROM quarantined_items WHERE source_id=? AND revision<>?", id, revision); err != nil {
+		return err
+	}
 	return nil
 }
 

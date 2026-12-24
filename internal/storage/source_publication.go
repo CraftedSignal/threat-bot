@@ -78,6 +78,7 @@ func (d *DB) HoldPublicationIntent(id, payload, reason string) error {
 	if err != nil {
 		return err
 	}
+	// No item copy is kept: this record is keyed by a draft, not a source item.
 	if _, err = tx.Exec(`INSERT INTO pipeline_quarantine(source_id,source,title,raw_output,error_message,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET raw_output=excluded.raw_output,error_message=excluded.error_message,created_at=excluded.created_at`, "publication:"+id, source, title, payload, "publication requires editorial review: "+reason, time.Now().UTC()); err != nil {
 		return err
 	}

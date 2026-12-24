@@ -134,7 +134,10 @@ func (d *DB) ReseedSource(source string, since time.Time, sourceID string) (int6
 }
 
 // QueueReplay stores a source item for the replay source to re-emit and clears
-// its seen state, so the pipeline processes it again.
+// its seen state, so the pipeline processes it again. Its quarantine goes too:
+// that record describes the run the operator is replacing. Left in place, it
+// kept the item counted as quarantined after the replay had finished, and a
+// second quarantine could not store its own reason.
 func (d *DB) QueueReplay(source, sourceID, itemJSON string) error {
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -148,6 +151,9 @@ func (d *DB) QueueReplay(source, sourceID, itemJSON string) error {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM grounding_attempts WHERE source_id = ?", sourceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM pipeline_quarantine WHERE source_id = ?", sourceID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(

@@ -24,6 +24,11 @@ package pipeline
 //  f. activation baseline: older evidence never alerts, newer does, survives restart
 //  g. eight qualifying CVEs -> five lines, then three
 //  h. the command lists what baseline and re-alert suppress, and writes nothing
+//  i. a stuck item and a pending draft younger than MinAge -> the alert names the draft:
+//     it is what the operator acts on, and "no held draft" sends them looking elsewhere
+//  j. an operator replays a quarantined item -> it counts by what happened since, not as
+//     quarantined for good; a second quarantine stores its own reason; the quarantine of
+//     every other item stays
 //
 // Time is moved by the check's clock, never by editing rows.
 
@@ -147,11 +152,16 @@ func (f *unbriefedFixture) reject(id, source, title string) {
 // draft stores a draft with the status listing cves and indexes it for each.
 func (f *unbriefedFixture) draft(id, status string, cves ...string) {
 	f.t.Helper()
+	f.draftAt(id, status, f.start, cves...)
+}
+
+func (f *unbriefedFixture) draftAt(id, status string, created time.Time, cves ...string) {
+	f.t.Helper()
 	list := ""
 	for _, c := range cves {
 		list += "  - " + c + "\n"
 	}
-	if err := f.db.CreateDraft(&storage.Draft{ID: id, Status: status, Source: "x", BriefYAML: "title: t\ncves:\n" + list, CreatedAt: f.start}); err != nil {
+	if err := f.db.CreateDraft(&storage.Draft{ID: id, Status: status, Source: "x", BriefYAML: "title: t\ncves:\n" + list, CreatedAt: created}); err != nil {
 		f.t.Fatal(err)
 	}
 	for _, c := range cves {
@@ -425,6 +435,49 @@ func TestUnbriefedCVE_HeldDraft(t *testing.T) { // e
 	f.draft("young", storage.StatusPending, testCVE)
 	if got := f.check(f.monitor(), 2); len(got) != 0 {
 		t.Fatalf("a young draft alerted: %v", got)
+	}
+}
+
+func TestUnbriefedCVE_NamesADraftYoungerThanMinAge(t *testing.T) { // i
+	f := newUnbriefedFixture(t)
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.quarantine("c1", "src-c", testCVE+" three", "")
+	f.draftAt("young", storage.StatusPending, f.at(6), testCVE)
+	got := f.check(f.monitor(), 7)
+	if len(got) != 1 || got[0]["held_drafts"] != "young" || got[0]["item_states"] != "quarantined=1 seen=2" {
+		t.Fatalf("the draft that waits for the operator is not named: %v", got)
+	}
+}
+
+func TestUnbriefedCVE_ReplayResetsTheQuarantine(t *testing.T) { // j
+	f := newUnbriefedFixture(t)
+	f.reject("a1", "src-a", testCVE+" one")
+	f.reject("b1", "src-b", testCVE+" two")
+	f.quarantine("c1", "src-c", testCVE+" three", "")
+	f.quarantine("other", "src-c", "an item nobody replays", "")
+	m := f.monitor()
+	if got := f.check(m, 7); len(got) != 1 || got[0]["item_states"] != "quarantined=1 seen=2" {
+		t.Fatalf("the quarantined item did not alert: %v", got)
+	}
+	if err := f.db.QueueReplay("src-c", "c1", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := f.db.PipelineQuarantineReason("other"); err != nil || !ok {
+		t.Fatalf("the replay of one item removed the quarantine of another: %v %v", ok, err)
+	}
+	f.reject("c1", "src-c", testCVE+" three") // the replayed item finished without a brief
+	if got := f.check(m, 7+2*f.cfg.RealertInterval.Hours()); len(got) != 0 {
+		t.Fatalf("an item that was replayed and finished still counts as quarantined: %v", got)
+	}
+	if err := f.db.QueueReplay("src-c", "c1", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QuarantinePipelineItem("c1", "src-c", testCVE+" three", "", "held again, for another reason"); err != nil {
+		t.Fatal(err)
+	}
+	if reason, ok, err := f.db.PipelineQuarantineReason("c1"); err != nil || !ok || reason != "held again, for another reason" {
+		t.Fatalf("the quarantine after a replay shows an earlier reason: %q %v %v", reason, ok, err)
 	}
 }
 

@@ -244,7 +244,10 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	if err != nil {
 		return UnbriefedCVE{}, false, err
 	}
+	// Every draft that waits is named, because it is what the operator acts
+	// on. Only one that has waited MinAge makes the CVE stuck by itself.
 	var held []storage.IndexedDraft
+	stuck := false
 	for _, d := range drafts {
 		if !briefListsCVE(d.BriefYAML, cve) {
 			continue
@@ -252,12 +255,10 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 		if d.Status == storage.StatusApproved {
 			return UnbriefedCVE{}, false, nil
 		}
-		if now.Sub(d.CreatedAt) >= m.cfg.MinAge {
-			held = append(held, d)
-		}
+		held = append(held, d)
+		stuck = stuck || now.Sub(d.CreatedAt) >= m.cfg.MinAge
 	}
 	c := UnbriefedCVE{cve: cve}
-	stuck := len(held) > 0
 	counts := map[string]int{}
 	seenSource := map[string]bool{}
 	for i, id := range ids {

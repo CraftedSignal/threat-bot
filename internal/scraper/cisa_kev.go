@@ -10,6 +10,12 @@ import (
 
 const cisaKEVURL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 
+// KEVCatalogURL is the public page of the catalog, which a brief cites as the
+// evidence of exploitation for a listed CVE. Every item names it: a brief may
+// only attribute a claim to a URL its source contains, and an item that left
+// the page out had its brief rejected for citing the catalog it came from.
+const KEVCatalogURL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+
 // KEVAdmissionStatement is CISA's criterion for listing a CVE in KEV.
 const KEVAdmissionStatement = "CISA adds a CVE to this catalog only when there is reliable evidence that it has been exploited in the wild, which includes attempted as well as successful exploitation."
 
@@ -107,8 +113,8 @@ func kevItems(catalog *kevCatalog, since time.Time) []RawItem {
 		// The catalog's admission criterion is the exploitation evidence. The
 		// item states it, or no checker could ground exploitation against it.
 		content := fmt.Sprintf(
-			"CVE: %s\nCatalog: CISA Known Exploited Vulnerabilities (KEV), added %s. %s\nVendor: %s\nProduct: %s\nVulnerability: %s\nDescription: %s\nAction: %s\nDue Date: %s\nRansomware Use: %s\nNotes: %s",
-			vuln.CVEID, vuln.DateAdded, KEVAdmissionStatement, vuln.VendorProject, vuln.Product, vuln.VulnerabilityName,
+			"CVE: %s\nCatalog: CISA Known Exploited Vulnerabilities (KEV), %s, added %s. %s\nVendor: %s\nProduct: %s\nVulnerability: %s\nDescription: %s\nAction: %s\nDue Date: %s\nRansomware Use: %s\nNotes: %s",
+			vuln.CVEID, KEVCatalogURL, vuln.DateAdded, KEVAdmissionStatement, vuln.VendorProject, vuln.Product, vuln.VulnerabilityName,
 			vuln.ShortDescription, vuln.RequiredAction, vuln.DueDate,
 			vuln.KnownRansomwareCampaignUse, vuln.Notes,
 		)

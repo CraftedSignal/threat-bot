@@ -202,13 +202,64 @@ func unresolvedPrimaryScopeGuidance(primary primaryRecordFacts) string {
 	return "Applicability range limitation (machine-derived; not a claim of fixed versions). Apply each line only to a brief product that matches the product named on that line; never transfer it to another product:\n" + strings.Join(gaps, "\n") + "\n"
 }
 
+// The sentences of a machine-written scope gap. The first is what the public
+// feed's recommendation check reads; the last says what the bounds mean for a
+// fixed release, and has to agree with releaseBoundRemediationGuidance.
+const (
+	scopeGapUnmapped       = "The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance."
+	scopeGapNoFix          = "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE."
+	scopeGapNoFixLegacy    = "Do not infer a fixed release from this record."
+	scopeGapFixed          = "The record's exclusive upper bound names the fixed release: "
+	scopeGapReasonFallback = "status or bounds that require interpretation"
+	scopeGapReasonLabels   = "release labels that are not plain version numbers"
+)
+
+// scopeGapLine is the machine-written gap of one CVE and product, with the
+// wordings earlier releases wrote for the same scope. A retained brief can
+// still carry one of those, and it would contradict the current one.
+type scopeGapLine struct {
+	text       string
+	superseded []string
+}
+
 func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) []string {
+	lines := primaryScopeGapLines(primary, products)
+	gaps := make([]string, len(lines))
+	for i, line := range lines {
+		gaps[i] = line.text
+	}
+	return gaps
+}
+
+// namesOneBriefProduct reports whether a record product is one product of the
+// brief: the one that has its name, or else the only one a looser match
+// finds. The members of a product line contain each other's names ("Widget",
+// "Widget Advanced"); counted as rivals, none of them got its scope gap.
+func namesOneBriefProduct(products []string, name string) bool {
+	key := scopeProductKey(name)
+	matches := 0
+	for _, target := range products {
+		if scopeProductKey(target) == key {
+			return true
+		}
+		if productMatchesRangeName(target, name) {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scopeGapLine {
 	if primary.Truncated {
 		return nil
 	}
 	type scopeGap struct {
 		cve, product string
 		reasons      map[string]bool
+		// fixed holds the releases the release-bound rule derives from the
+		// scope's entries; undetermined marks an entry it derives none from.
+		fixed        []string
+		undetermined bool
 	}
 	byScope := map[string]*scopeGap{}
 	for _, fact := range primary.Included {
@@ -226,16 +277,8 @@ func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) [
 		if product == "" {
 			product = strings.TrimSpace(entry.Product)
 		}
-		if len(products) > 0 {
-			matches := 0
-			for _, target := range products {
-				if productMatchesRangeName(target, product) {
-					matches++
-				}
-			}
-			if matches != 1 {
-				continue
-			}
+		if len(products) > 0 && !namesOneBriefProduct(products, product) {
+			continue
 		}
 		key := strings.ToUpper(fact.CVEID) + "\x00" + scopeProductKey(product)
 		if fact.CVEID == "" || product == "" {
@@ -257,13 +300,22 @@ func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) [
 		if strings.EqualFold(strings.TrimSpace(entry.DefaultStatus), "affected") {
 			gap.reasons["defaultStatus=affected with version exceptions"] = true
 		}
+		fixes := derivedReleaseFixes(entry, fact, primary)
+		if len(fixes) == 0 {
+			gap.undetermined = true
+		}
+		for _, fix := range fixes {
+			if !slices.Contains(gap.fixed, fix.Fixed) {
+				gap.fixed = append(gap.fixed, fix.Fixed)
+			}
+		}
 	}
 	keys := make([]string, 0, len(byScope))
 	for key := range byScope {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	gaps := make([]string, 0, len(keys))
+	gaps := make([]scopeGapLine, 0, len(keys))
 	for _, key := range keys {
 		gap := byScope[key]
 		reasons := make([]string, 0, len(gap.reasons))
@@ -272,9 +324,19 @@ func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) [
 		}
 		slices.Sort(reasons)
 		if len(reasons) == 0 {
-			reasons = []string{"status or bounds that require interpretation"}
+			reasons = []string{scopeGapReasonFallback}
 		}
-		gaps = append(gaps, gap.cve+" / "+gap.product+": "+strings.Join(reasons, ", ")+". The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance. Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE.")
+		scope := gap.cve + " / " + gap.product + ": "
+		noFix := scope + strings.Join(reasons, ", ") + ". " + scopeGapUnmapped + " "
+		line := scopeGapLine{text: noFix + scopeGapNoFix, superseded: []string{noFix + scopeGapNoFixLegacy}}
+		// Every entry of the scope derives its fixed release, so the bounds
+		// are release labels and telling a reader not to infer a fix from
+		// them would contradict the fix the same evidence lists.
+		if len(gap.fixed) > 0 && !gap.undetermined {
+			line.superseded = append(line.superseded, line.text)
+			line.text = scope + scopeGapReasonLabels + ". " + scopeGapUnmapped + " " + scopeGapFixed + strings.Join(gap.fixed, "; ") + "."
+		}
+		gaps = append(gaps, line)
 	}
 	return gaps
 }
@@ -287,7 +349,7 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 	if len(products) == 0 {
 		return false
 	}
-	gaps := unresolvedPrimaryScopeGaps(primary, products)
+	gaps := primaryScopeGapLines(primary, products)
 	if len(gaps) == 0 {
 		return false
 	}
@@ -298,27 +360,29 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 	}
 	prior := nonEmptyTrimmed(yamlStringList(assessment["gaps"]))
 	before := append([]string(nil), prior...)
-	for _, gap := range gaps {
+	for _, line := range gaps {
 		// Validation normalizes generated prose before every resumed check.
 		// Use that same spelling here, otherwise a source product containing
 		// an en dash buys a new gap and batch request on every poll.
-		gap = normalizePublicProse(gap)
-		// Replace only the exact machine-generated legacy wording for this
-		// scope. Retained candidates may already contain it, and retaining it
+		gap := normalizePublicProse(line.text)
+		// Replace only the exact machine-generated earlier wordings for this
+		// scope. Retained candidates may already contain one, and retaining it
 		// would continue to contradict an explicitly sourced solution.
-		legacy := strings.Replace(gap, "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE.", "Do not infer a fixed release from this record.", 1)
+		replaced := map[string]bool{gap: true}
+		for _, earlier := range line.superseded {
+			replaced[normalizePublicProse(earlier)] = true
+		}
 		kept := make([]string, 0, len(prior)+1)
 		found := false
-		for _, line := range prior {
-			normalized := normalizePublicProse(line)
-			if normalized == gap || normalized == legacy {
+		for _, recorded := range prior {
+			if replaced[normalizePublicProse(recorded)] {
 				if !found {
 					kept = append(kept, gap)
 					found = true
 				}
 				continue
 			}
-			kept = append(kept, line)
+			kept = append(kept, recorded)
 		}
 		if !found {
 			kept = append(kept, gap)
@@ -695,6 +759,16 @@ func unaffectedAreExclusivePythonEndpoints(affected, unaffected []cnaAffectedVer
 }
 
 func (v cnaAffectedVersion) render() (string, bool) {
+	return v.renderBound(exactProductVersion.MatchString)
+}
+
+// unspecifiedLowerBound is how records converted from CVE JSON 4 state a
+// range with no lower bound: "< X" became version "unspecified", lessThan X.
+const unspecifiedLowerBound = "unspecified"
+
+// renderBound is render with the caller's test for an upper bound. Only the
+// range renderer's own test yields text a product entry can carry.
+func (v cnaAffectedVersion) renderBound(validBound func(string) bool) (string, bool) {
 	if !strings.EqualFold(strings.TrimSpace(v.Status), "affected") || strings.EqualFold(strings.TrimSpace(v.VersionType), "git") {
 		return "", false
 	}
@@ -703,7 +777,7 @@ func (v cnaAffectedVersion) render() (string, bool) {
 	}
 	from := strings.TrimSpace(v.Version)
 	below, through := strings.TrimSpace(v.LessThan), strings.TrimSpace(v.LessThanOrEqual)
-	open := from == "0"
+	open := from == "0" || strings.EqualFold(from, unspecifiedLowerBound)
 	if !open && !exactProductVersion.MatchString(from) {
 		return "", false
 	}
@@ -731,7 +805,7 @@ func (v cnaAffectedVersion) render() (string, bool) {
 	default:
 		return "= " + from, true
 	}
-	if !exactProductVersion.MatchString(bound) {
+	if !validBound(bound) {
 		return "", false
 	}
 	// Some CNAs (Chrome, Ivanti) state "prior to V" as a range that starts at

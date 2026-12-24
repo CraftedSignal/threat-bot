@@ -1019,7 +1019,7 @@ func EnrichBriefWithCVEs(briefYAML string, cves []BundleCVE) string {
 		doc["exploited"] = true
 		evidence := map[string]interface{}{
 			"status":     "confirmed_active",
-			"source_url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+			"source_url": kevCatalogURL,
 			"confidence": "high",
 		}
 		if publishedAt := strings.TrimSpace(fmt.Sprint(doc["published_at"])); publishedAt != "" && publishedAt != "<nil>" {

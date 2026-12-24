@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,16 @@ func TestCISAKEV_Poll(t *testing.T) {
 	}
 	if items[0].Source != "cisa-kev" {
 		t.Errorf("expected source 'cisa-kev', got %q", items[0].Source)
+	}
+}
+
+// A brief may attribute exploitation only to a URL its source contains. The
+// catalog page is that URL for a KEV listing, so the item has to name it, as a
+// token of its own that a URL comparison finds.
+func TestKEVItemNamesItsCatalogPage(t *testing.T) {
+	items := kevItems(&kevCatalog{Vulnerabilities: []kevVulnerability{{CVEID: "CVE-2099-5004", VendorProject: "Example", Product: "Widget", DateAdded: "2099-01-02"}}}, time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))
+	if len(items) != 1 || !strings.Contains(items[0].Content, " "+KEVCatalogURL+", ") {
+		t.Fatalf("KEV item does not name its catalog page: %+v", items)
 	}
 }
 

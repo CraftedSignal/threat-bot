@@ -22,7 +22,8 @@ import (
 //     no fixed release, so the evidence said "do not infer a fixed release" and
 //     "remediation unknown" next to a rule that makes the label the fix;
 //   - a lower bound of "unspecified", the CVE 4 conversion of "<", was not read
-//     as open, with the same result;
+//     as open, with the same result, and so was a bound one CNA ends with "or
+//     later";
 //   - a retained brief kept the old gap wording beside the new one;
 //   - a KEV item never named the catalog page, so the brief that attributed
 //     exploitation to the catalog was rejected for an attribution its source
@@ -30,21 +31,32 @@ import (
 //
 // And the ways a fix for those could go wrong:
 //
-//   - a bound that is prose ("6.2.0.0 or later"), a URL, a commit, a wildcard
-//     or inclusive becomes a fixed release in a published brief;
+//   - a bound that is a description ("6.2.0 onwards", "2.0 inclusive", "5.0
+//     no fix"), a list, a URL, a commit, a wildcard or inclusive becomes a
+//     fixed release in a published brief;
 //   - an entry with an unaffected row, a status change or versions affected by
 //     default derives a fix through the label;
 //   - one branch's label hides that another branch has no fixed release;
+//   - rows that lost their lower bounds are read as one range each;
 //   - a record product that only loosely matches two brief products is given
 //     to one of them;
 //   - the scope gap stops excusing the range on a product entry, or starts
-//     excusing a missing fixed release.
+//     excusing a missing fixed release;
+//   - a gap line stays after its record maps to ranges, two lines speak for
+//     one scope, or a line somebody else wrote is removed.
+//
+// The bounds are the shapes CVE records use (a week of the public CVE list,
+// December 2026) on invented products.
 const (
-	productLineBase    = `"defaultStatus":"affected","versions":[{"version":"9.3.2","status":"unaffected"},{"version":"9.0.12","status":"unaffected"}]}`
-	labelledBound      = `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"0","lessThan":"2031.4.1 HF5","status":"affected","versionType":"custom"}]}`
-	proseBound         = `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"0","lessThan":"6.2.0.0 or later","status":"affected","versionType":"semver"}]}`
-	labelledGapWording = "names the fixed release: 2031.4.1 HF5."
-	noFixGapWording    = "Do not infer a fixed release from these bounds"
+	productLineBase = `"defaultStatus":"affected","versions":[{"version":"9.3.2","status":"unaffected"},{"version":"9.0.12","status":"unaffected"}]}`
+	labelledBound   = `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"0","lessThan":"2031.4.1 HF5","status":"affected","versionType":"custom"}]}`
+	orLaterBound    = `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"0","lessThan":"6.2.0.0 or later","status":"affected","versionType":"semver"}]}`
+	proseBound      = `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"0","lessThan":"6.2.0 onwards","status":"affected","versionType":"custom"}]}`
+	openBound       = `{"product":"Gadget Central","versions":[{"version":"unspecified","lessThan":"2.0.0","status":"affected","versionType":"custom"}]}`
+	unmappedGap     = "The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance."
+	noFixGap        = "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE."
+	labelGap        = "CVE-2099-5002 / Gadget Central: exclusive bounds that name a release but are not plain version numbers. " + unmappedGap
+	earlierGap      = "CVE-2099-5002 / Gadget Central: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
 )
 
 func productLineFacts(id string, names ...string) primaryRecordFacts {
@@ -116,27 +128,70 @@ func TestReleaseLabelBoundsDeriveTheFixedRelease(t *testing.T) {
 	entry := func(defaultStatus, versions string) string {
 		return `{"product":"Gadget Central","defaultStatus":"` + defaultStatus + `","versions":[` + versions + `]}`
 	}
+	// below is an affected row with no lower bound that ends before bound.
+	below := func(bound string) string {
+		return entry("unaffected", `{"version":"0","lessThan":"`+bound+`","status":"affected","versionType":"custom"}`)
+	}
+	before := func(label string) []releaseBoundFix {
+		return []releaseBoundFix{{Fixed: label, Range: "before " + label}}
+	}
 	for name, tc := range map[string]struct {
 		entry string
 		want  []releaseBoundFix
 	}{
-		"hotfix label": {labelledBound, []releaseBoundFix{{Fixed: "2031.4.1 HF5", Range: "before 2031.4.1 HF5"}}},
-		"patch label with a lower bound": {entry("unaffected", `{"version":"9.0.0","lessThan":"9.0.0 Patch 41","status":"affected"}`),
-			[]releaseBoundFix{{Fixed: "9.0.0 Patch 41", Range: "from 9.0.0, before 9.0.0 Patch 41"}}},
-		"one label per branch": {entry("unaffected", `{"version":"8.0","lessThan":"8.5 SP2","status":"affected"},{"version":"9.0","lessThan":"9.1.3","status":"affected"}`),
+		"hotfix label":                       {labelledBound, before("2031.4.1 HF5")},
+		"release with a dotted number":       {below("V11 R2.14"), before("V11 R2.14")},
+		"label with its version in brackets": {below("10.3 HF1 (10.3.0.105)"), before("10.3 HF1 (10.3.0.105)")},
+		"version with its build in brackets": {below("10.3 (10.3.0.18)"), before("10.3 (10.3.0.18)")},
+		"build label":                        {below("1.5.0 Build 261118"), before("1.5.0 Build 261118")},
+		"build and release label":            {below("1.3.1 Build 261021 Rel.160720"), before("1.3.1 Build 261021 Rel.160720")},
+		"security update label":              {below("2022 SU6"), before("2022 SU6")},
+		"update label with a letter": {entry("unaffected", `{"version":"8.0","lessThan":"8.0 U3n","status":"affected"}`),
+			[]releaseBoundFix{{Fixed: "8.0 U3n", Range: "from 8.0, before 8.0 U3n"}}},
+		"two qualifiers, one branch with a lower bound": {entry("unaffected", `{"version":"0","lessThan":"9.8 SP3 FP2 (9.8.3.203)","status":"affected"},{"version":"10","lessThan":"10.2 SP1 FP2 (10.2.1.205)","status":"affected"}`),
+			[]releaseBoundFix{{Fixed: "9.8 SP3 FP2 (9.8.3.203)", Range: "before 9.8 SP3 FP2 (9.8.3.203)"}, {Fixed: "10.2 SP1 FP2 (10.2.1.205)", Range: "from 10, before 10.2 SP1 FP2 (10.2.1.205)"}}},
+		"a label and a plain bound": {entry("unaffected", `{"version":"8.0","lessThan":"8.5 SP2","status":"affected"},{"version":"9.0","lessThan":"9.1.3","status":"affected"}`),
 			[]releaseBoundFix{{Fixed: "8.5 SP2", Range: "from 8.0, before 8.5 SP2"}, {Fixed: "9.1.3", Range: "from 9.0, before 9.1.3"}}},
-		"unspecified lower bound":        {entry("", `{"version":"unspecified","lessThan":"2.0.0","status":"affected","versionType":"custom"}`), []releaseBoundFix{{Fixed: "2.0.0", Range: "< 2.0.0"}}},
-		"unspecified, inclusive":         {entry("", `{"version":"unspecified","lessThanOrEqual":"2.0.0","status":"affected"}`), nil},
-		"unspecified, no upper bound":    {entry("", `{"version":"unspecified","status":"affected"}`), nil},
-		"prose bound":                    {proseBound, nil},
-		"URL bound":                      {entry("", `{"version":"16.0.1","lessThan":"https://example.com/releases","status":"affected"}`), nil},
-		"wildcard pattern":               {entry("", `{"version":"0","lessThan":"2.* HF5","status":"affected"}`), nil},
-		"commit bound":                   {entry("", `{"version":"0","lessThan":"0fab93d241cf HF5","status":"affected","versionType":"git"}`), nil},
-		"inclusive label":                {entry("unaffected", `{"version":"0","lessThanOrEqual":"2031.4.1 HF5","status":"affected"}`), nil},
-		"label beside an inclusive row":  {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"2032.1","lessThanOrEqual":"2032.2","status":"affected"}`), nil},
-		"label beside an unaffected row": {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"2031.4.1 HF5","status":"unaffected"}`), nil},
-		"label with a status change":     {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected","changes":[{"at":"2031.3","status":"unaffected"}]}`), nil},
-		"label, affected by default":     {entry("affected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"}`), nil},
+		"unspecified lower bound":  {entry("", `{"version":"unspecified","lessThan":"2.0.0","status":"affected","versionType":"custom"}`), []releaseBoundFix{{Fixed: "2.0.0", Range: "< 2.0.0"}}},
+		"or later after a version": {orLaterBound, []releaseBoundFix{{Fixed: "6.2.0.0", Range: "before 6.2.0.0"}}},
+		"or later after two spaces": {entry("unaffected", `{"version":"0","lessThan":"5.38.00.14  or later","status":"affected","versionType":"semver"}`),
+			[]releaseBoundFix{{Fixed: "5.38.00.14", Range: "before 5.38.00.14"}}},
+
+		// A word that stands by itself describes the bound; it names no release.
+		"onwards":                     {proseBound, nil},
+		"inclusive":                   {below("2.0 inclusive"), nil},
+		"including":                   {below("2.0 including"), nil},
+		"no fix":                      {below("5.0 no fix"), nil},
+		"not fixed":                   {below("5.0 not fixed"), nil},
+		"end of life":                 {below("5.0 EOL"), nil},
+		"except":                      {below("5.0 except 4"), nil},
+		"a date":                      {below("12 January 2024"), nil},
+		"a number by itself":          {below("5.0 2024"), nil},
+		"patch as a word":             {below("9.0.0 Patch 41"), nil},
+		"an update's name":            {below("2022 SU6 November Security Update"), nil},
+		"a list":                      {below("3.12.3, 3.15.0"), nil},
+		"two versions":                {below("2.0.50727.8990 AND 4.7.4152.0"), nil},
+		"a branch pattern":            {below("1.6.*"), nil},
+		"a label in brackets only":    {below("(10.3.0.105)"), nil},
+		"or later after a label":      {below("10.3 HF1 or later"), nil},
+		"or later and more":           {below("6.2.0.0 or later versions"), nil},
+		"or later with a lower bound": {entry("unaffected", `{"version":"5.0","lessThan":"5.0 or later","status":"affected"}`), nil},
+		"or later, inclusive":         {entry("unaffected", `{"version":"0","lessThanOrEqual":"6.2.0.0 or later","status":"affected"}`), nil},
+
+		"unspecified, inclusive":              {entry("", `{"version":"unspecified","lessThanOrEqual":"2.0.0","status":"affected"}`), nil},
+		"unspecified, no upper bound":         {entry("", `{"version":"unspecified","status":"affected"}`), nil},
+		"rows that lost their lower bounds":   {entry("", `{"version":"unspecified","lessThan":"8.1.20","status":"affected"},{"version":"unspecified","lessThan":"9.0.14","status":"affected"}`), nil},
+		"labels that lost their lower bounds": {entry("", `{"version":"unspecified","lessThan":"8.1 HF2","status":"affected"},{"version":"unspecified","lessThan":"9.0 HF1","status":"affected"}`), nil},
+		"URL bound":                           {entry("", `{"version":"16.0.1","lessThan":"https://example.com/releases","status":"affected"}`), nil},
+		"wildcard pattern":                    {entry("", `{"version":"0","lessThan":"2.* HF5","status":"affected"}`), nil},
+		"commit bound":                        {entry("", `{"version":"0","lessThan":"0fab93d241cf HF5","status":"affected","versionType":"git"}`), nil},
+		"inclusive label":                     {entry("unaffected", `{"version":"0","lessThanOrEqual":"2031.4.1 HF5","status":"affected"}`), nil},
+		"label beside an inclusive row":       {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"2032.1","lessThanOrEqual":"2032.2","status":"affected"}`), nil},
+		"label beside an unaffected row":      {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"2031.4.1 HF5","status":"unaffected"}`), nil},
+		"label beside a commit row":           {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"0fab93d241cf","lessThan":"1c2d3e4f5a6b","status":"affected","versionType":"git"}`), nil},
+		"label beside a status change":        {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"},{"version":"3.0","lessThan":"3.5","status":"affected","changes":[{"at":"3.2","status":"unaffected"}]}`), nil},
+		"label with a status change":          {entry("unaffected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected","changes":[{"at":"2031.3","status":"unaffected"}]}`), nil},
+		"label, affected by default":          {entry("affected", `{"version":"0","lessThan":"2031.4.1 HF5","status":"affected"}`), nil},
 	} {
 		var parsed cnaAffectedEntry
 		if err := json.Unmarshal([]byte(tc.entry), &parsed); err != nil {
@@ -147,15 +202,18 @@ func TestReleaseLabelBoundsDeriveTheFixedRelease(t *testing.T) {
 		}
 	}
 
-	// The label is a fixed release, not a range the product entry can carry.
-	facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact("CVE-2099-5002", "Gadget Central", labelledBound)}}
-	brief := injectAffectedRanges("affected_products: [Gadget Central]\n", scraper.RawItem{Source: "nvd"}, facts)
-	if got := renderedProducts(t, brief); !slices.Equal(got, []string{"Gadget Central"}) {
-		t.Fatalf("a release label was rendered into the product entry: %q", got)
-	}
-	open := primaryRecordFacts{Included: []cnaSourceFact{affectedFact("CVE-2099-5003", "Gadget Central", `{"product":"Gadget Central","versions":[{"version":"unspecified","lessThan":"2.0.0","status":"affected","versionType":"custom"}]}`)}}
-	if got := renderedProducts(t, injectAffectedRanges("affected_products: [Gadget Central]\n", scraper.RawItem{Source: "nvd"}, open)); !slices.Equal(got, []string{"Gadget Central (< 2.0.0)"}) {
-		t.Fatalf("an unspecified lower bound was not read as open: %q", got)
+	// What a product entry carries: a range in the feed's grammar, or nothing.
+	for name, tc := range map[string]struct{ entry, want string }{
+		"a release label is not a range":                   {labelledBound, "Gadget Central"},
+		"an unspecified lower bound is open":               {openBound, "Gadget Central (< 2.0.0)"},
+		"or later is not a range either":                   {orLaterBound, "Gadget Central"},
+		"a description is not a range":                     {proseBound, "Gadget Central"},
+		"rows that lost their lower bounds are not ranges": {entry("", `{"version":"unspecified","lessThan":"8.1.20","status":"affected"},{"version":"unspecified","lessThan":"9.0.14","status":"affected"}`), "Gadget Central"},
+	} {
+		facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact("CVE-2099-5002", "Gadget Central", tc.entry)}}
+		if got := renderedProducts(t, injectAffectedRanges("affected_products: [Gadget Central]\n", scraper.RawItem{Source: "nvd"}, facts)); !slices.Equal(got, []string{tc.want}) {
+			t.Errorf("%s: product entries %q want %q", name, got, tc.want)
+		}
 	}
 }
 
@@ -178,46 +236,103 @@ func TestEvidenceAboutAReleaseLabelAgreesWithItself(t *testing.T) {
 	evidence := labelledRecordEvidence(t, id, labelledBound)
 	for _, want := range []string{
 		"- " + id + " / Gadget Central: fixed release 2031.4.1 HF5 (affected before 2031.4.1 HF5)",
-		id + " / Gadget Central: release labels that are not plain version numbers.",
-		labelledGapWording,
+		// The limitation is about the range, and ends there.
+		"- " + labelGap + "\n",
 		"fixed releases are only those derived from exclusive affected bounds",
 	} {
 		if !strings.Contains(evidence, want) {
 			t.Errorf("evidence lacks %q:\n%s", want, evidence)
 		}
 	}
-	for _, contradiction := range []string{noFixGapWording, "usable remediation is not present"} {
+	for _, contradiction := range []string{"Do not infer a fixed release", "usable remediation is not present"} {
 		if strings.Contains(evidence, contradiction) {
 			t.Errorf("evidence contradicts its derived fix with %q:\n%s", contradiction, evidence)
 		}
 	}
 
-	prose := labelledRecordEvidence(t, id, proseBound)
-	if strings.Contains(prose, "fixed release 6.2.0.0") || strings.Contains(prose, "names the fixed release") {
-		t.Fatalf("a bound that is prose derived a fixed release:\n%s", prose)
+	// "or later" after a version names that version as the fixed release, and
+	// the range stays out of the product entry.
+	orLater := labelledRecordEvidence(t, id, orLaterBound)
+	for _, want := range []string{"- " + id + " / Gadget Central: fixed release 6.2.0.0 (affected before 6.2.0.0)", "- " + labelGap + "\n"} {
+		if !strings.Contains(orLater, want) {
+			t.Errorf("evidence of an or-later bound lacks %q:\n%s", want, orLater)
+		}
 	}
-	if !strings.Contains(prose, noFixGapWording) || !strings.Contains(prose, "usable remediation is not present") {
-		t.Fatalf("a bound that is prose lost its limitation:\n%s", prose)
+	for _, contradiction := range []string{"Do not infer a fixed release", "usable remediation is not present"} {
+		if strings.Contains(orLater, contradiction) {
+			t.Errorf("evidence contradicts the fix of an or-later bound with %q:\n%s", contradiction, orLater)
+		}
+	}
+
+	prose := labelledRecordEvidence(t, id, proseBound)
+	if strings.Contains(prose, "fixed release 6.2.0") {
+		t.Fatalf("a bound that is a description derived a fixed release:\n%s", prose)
+	}
+	if !strings.Contains(prose, noFixGap) || !strings.Contains(prose, "usable remediation is not present") {
+		t.Fatalf("a bound that is a description lost its limitation:\n%s", prose)
 	}
 }
 
-func TestScopeGapOfAReleaseLabelReplacesItsEarlierWording(t *testing.T) {
+// One product of a record can have an entry whose label is its fixed release
+// and another whose bound states none. The limitation then keeps its warning:
+// the listed fix belongs to its own range only.
+func TestScopeGapKeepsItsWarningWhenOneEntryStatesNoFix(t *testing.T) {
 	const id = "CVE-2099-5002"
-	facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", labelledBound)}}
-	earlier := id + " / Gadget Central: status or bounds that require interpretation. The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance. Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE."
-	oldest := strings.Replace(earlier, "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE.", "Do not infer a fixed release from this record.", 1)
-	for name, retained := range map[string]string{"earlier": earlier, "oldest": oldest} {
-		raw, err := yaml.Marshal(map[string]any{"affected_products": []string{"Gadget Central"}, "source_assessment": map[string]any{"gaps": []string{retained, "Separate vendor limitation"}}})
+	facts := primaryRecordFacts{Included: []cnaSourceFact{
+		affectedFact(id, "Gadget Central", labelledBound),
+		affectedFact(id, "Gadget Central", `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"3.0","lessThanOrEqual":"3.5 HF1","status":"affected","versionType":"custom"}]}`),
+	}}
+	gaps := unresolvedPrimaryScopeGaps(facts, []string{"Gadget Central"})
+	if len(gaps) != 1 || gaps[0] != earlierGap {
+		t.Fatalf("a product with an entry that states no fix must keep the warning: %q", gaps)
+	}
+	if guidance := releaseBoundRemediationGuidance(facts); !strings.Contains(guidance, "fixed release 2031.4.1 HF5 (affected before 2031.4.1 HF5)") || strings.Contains(guidance, "3.5 HF1") {
+		t.Fatalf("the fix must be listed for its own range only:\n%s", guidance)
+	}
+}
+
+// The pipeline writes one line per CVE and product, and that line says what
+// the record says now.
+func TestMachineScopeGapSaysWhatTheRecordSaysNow(t *testing.T) {
+	const (
+		id       = "CVE-2099-5002"
+		separate = "Separate vendor limitation"
+		// Somebody else's words about the same scope, and the pipeline's own
+		// about a record this run did not read.
+		foreign  = id + " / Gadget Central: the vendor has not confirmed the affected builds."
+		otherCVE = "CVE-2099-5999 / Gadget Central: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
+	)
+	oldest := strings.Replace(earlierGap, noFixGap, "Do not infer a fixed release from this record.", 1)
+	inject := func(t *testing.T, entry string, gaps ...string) []string {
+		t.Helper()
+		facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", entry)}}
+		raw, err := yaml.Marshal(map[string]any{"affected_products": []string{"Gadget Central"}, "source_assessment": map[string]any{"gaps": gaps}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		updated := injectAffectedRanges(string(raw), scraper.RawItem{Source: "nvd"}, facts)
-		gaps := recordedGaps(t, updated)
-		if len(gaps) != 2 || !strings.Contains(gaps[0], labelledGapWording) || gaps[1] != "Separate vendor limitation" || strings.Contains(strings.Join(gaps, "\n"), "Do not infer") {
-			t.Fatalf("%s wording was not replaced in place: %q", name, gaps)
-		}
 		if twice := injectAffectedRanges(updated, scraper.RawItem{Source: "nvd"}, facts); twice != updated {
-			t.Fatalf("%s: replacing the gap is not idempotent", name)
+			t.Fatalf("writing the gap is not idempotent:\n%s\n---\n%s", updated, twice)
+		}
+		return recordedGaps(t, updated)
+	}
+	for name, tc := range map[string]struct {
+		entry string
+		gaps  []string
+		want  []string
+	}{
+		"earlier wording is replaced in place":              {labelledBound, []string{earlierGap, separate}, []string{labelGap, separate}},
+		"oldest wording is replaced in place":               {labelledBound, []string{separate, oldest}, []string{separate, labelGap}},
+		"several wordings become one line":                  {labelledBound, []string{earlierGap, separate, oldest, labelGap}, []string{labelGap, separate}},
+		"a new gap goes last":                               {labelledBound, []string{separate}, []string{separate, labelGap}},
+		"a record that maps now loses its line":             {openBound, []string{earlierGap, separate}, []string{separate}},
+		"and every wording of it":                           {openBound, []string{oldest, separate, earlierGap}, []string{separate}},
+		"another author's line stays":                       {openBound, []string{foreign, separate}, []string{foreign, separate}},
+		"another record's line stays":                       {openBound, []string{otherCVE, earlierGap}, []string{otherCVE}},
+		"another author's line stays beside the pipeline's": {labelledBound, []string{foreign}, []string{foreign, labelGap}},
+	} {
+		if got := inject(t, tc.entry, tc.gaps...); !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, tc.want)
 		}
 	}
 }

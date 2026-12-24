@@ -796,7 +796,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 	}
 	if repairedYAML, ok := p.repairMissingHuntLeadGrounded(ctx, item, cleanedYAML); ok {
 		cleanedYAML = repairedYAML
-		validationNotes = append(validationNotes, "hunt lead generated to cover source-supported TTPs")
+		validationNotes = append(validationNotes, huntLeadGeneratedNote)
 	}
 	reviewIssues := p.editorialIssues(cleanedYAML)
 	for _, issue := range reviewIssues {

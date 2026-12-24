@@ -30,6 +30,24 @@ func (d *DB) HeldDraftsSince(since time.Time) iter.Seq2[*Draft, error] {
 	)
 }
 
+// heldDraftUnchangedSQL matches the exact held draft that was read: pending,
+// never decided, with the brief and the notes it was read with.
+const heldDraftUnchangedSQL = `id = ? AND status = ? AND reviewed_at IS NULL AND brief_yaml = ? AND COALESCE(validation_notes, '') = ?`
+
+// ReviseHeldDraft replaces the brief and the notes of the exact held draft
+// and queues nothing: the draft stays held until the release of cleared holds
+// reads it. It reports false and writes nothing when the draft changed, was
+// decided or was released since it was read.
+func (d *DB) ReviseHeldDraft(draft *Draft, briefYAML, notes string) (bool, error) {
+	result, err := d.db.Exec(`UPDATE drafts SET brief_yaml = ?, correlation = NULL, validation_notes = ? WHERE `+heldDraftUnchangedSQL,
+		briefYAML, notes, draft.ID, StatusPending, draft.BriefYAML, draft.ValidationNotes)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 // ReleaseHeldDraft replaces the notes of the exact held draft and queues its
 // first publication with the subscriber notice, in one transaction. It reports
 // false and writes nothing when the draft changed, was decided or was released
@@ -40,7 +58,7 @@ func (d *DB) ReleaseHeldDraft(draft *Draft, notes string) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := tx.Exec(`UPDATE drafts SET validation_notes = ? WHERE id = ? AND status = ? AND reviewed_at IS NULL AND brief_yaml = ? AND COALESCE(validation_notes, '') = ?`,
+	result, err := tx.Exec(`UPDATE drafts SET validation_notes = ? WHERE `+heldDraftUnchangedSQL,
 		notes, draft.ID, StatusPending, draft.BriefYAML, draft.ValidationNotes)
 	if err != nil {
 		return false, err

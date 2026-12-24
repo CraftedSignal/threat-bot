@@ -317,6 +317,7 @@ func migrate(db *sql.DB) error {
 	if err := migrateUnbriefedCVE(db); err != nil {
 		return err
 	}
+
 	if err := migrateQuarantinedItems(db); err != nil {
 		return err
 	}

@@ -32,8 +32,8 @@ oldest first and at most one flush batch per cycle; the note becomes
 therefore releases its drafts without a manual approval. An older draft, a draft
 an operator corrected with `drafts correct-pending`, a draft that was approved
 before, and a draft whose CVE another brief already carries (an approved one,
-or a pending one that is not held) stay with the operator; of two held drafts
-about one CVE the older is released.
+or a pending one that is public or about to be) stay with the operator; of two
+drafts about one CVE that are only held, the older is released.
 
 A queued first publication follows its draft: when an update that queues nothing
 itself changes a pending draft before the queue accepted it, the publication is

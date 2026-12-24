@@ -44,7 +44,10 @@ func (p *gatedPublisher) PublishDraft(s, id, claim string) error {
 //   - a corroboration note appended to the notes keeps the draft held, or is
 //     lost by the release;
 //   - two held drafts about one CVE are both published, in one cycle or in
-//     the next, while the first still waits for its feed commit.
+//     the next, while the first still waits for its feed commit;
+//   - a second brief is published for a CVE whose brief is public although
+//     its draft is pending and held: a published brief whose update was
+//     refused, or a held draft a later source merge made public.
 func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
@@ -90,6 +93,38 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	indexCVE := func(cve string, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			if err := db.IndexContent(&storage.ContentIndexEntry{CVEID: cve, DraftID: id, SourceID: "fixture:" + id, Source: "fixture"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A published brief whose update was refused is pending and held again.
+	const refusedUpdateCVE = "CVE-2026-0004"
+	wasPublished := clean("was-published") + "cves:\n  - id: " + refusedUpdateCVE + "\n"
+	add("was-published", wasPublished, "", 6*time.Hour)
+	if err := db.UpdateDraftStatus("was-published", storage.StatusApproved, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateDraftYAMLWithPublication("was-published", wasPublished, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.HoldPublicationIntent("was-published", wasPublished, finding); err != nil {
+		t.Fatal(err)
+	}
+	add("second-of-published", clean("second-of-published")+"cves:\n  - id: "+refusedUpdateCVE+"\n", held, 5*time.Hour)
+	indexCVE(refusedUpdateCVE, "was-published", "second-of-published")
+	// A later source merge made the newer of two held drafts public.
+	const mergedCVE = "CVE-2026-0005"
+	mergedPublic := clean("merged-public") + "cves:\n  - id: " + mergedCVE + "\n"
+	add("merged-public", mergedPublic, held, 90*time.Minute)
+	if err := db.RecordDraftUpdateWithPublication("merged-public", mergedPublic, storage.UpdateEvent{At: now, Level: "L1", Summary: "added a reference"}, "fixture:later", false); err != nil {
+		t.Fatal(err)
+	}
+	add("older-of-merged", clean("older-of-merged")+"cves:\n  - id: "+mergedCVE+"\n", held, 4*time.Hour)
+	indexCVE(mergedCVE, "merged-public", "older-of-merged")
 	const twinCVE = "CVE-2026-0003"
 	for id, age := range map[string]time.Duration{"twin-older": 3 * time.Hour, "twin-newer": 2 * time.Hour} {
 		add(id, clean(id)+"cves:\n  - id: "+twinCVE+"\n", held, age)
@@ -114,8 +149,8 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 		if err := p.releaseClearedEditorialHolds(now); err != nil {
 			t.Fatal(err)
 		}
-		if got := intentIDs(); got != "twin-older,cleared,corroborated" {
-			t.Fatalf("cycle %d queued %q, want only the three cleared drafts", cycle, got)
+		if got := intentIDs(); got != "twin-older,merged-public,cleared,corroborated" {
+			t.Fatalf("cycle %d queued %q, want only the cleared drafts", cycle, got)
 		}
 	}
 	draft, err := db.GetDraft("cleared")
@@ -129,7 +164,7 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	if d, err := db.GetDraft("corroborated"); err != nil || d.ValidationNotes != wantNotes+corroboration {
 		t.Fatalf("corroborated draft notes: %+v %v", d, err)
 	}
-	for _, id := range []string{"too-old", "still-held", "contract", "covered", "twin-newer"} {
+	for _, id := range []string{"too-old", "still-held", "contract", "covered", "twin-newer", "second-of-published", "older-of-merged"} {
 		if d, err := db.GetDraft(id); err != nil || d.ValidationNotes != held {
 			t.Fatalf("%s changed: %+v %v", id, d, err)
 		}
@@ -137,7 +172,7 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	if err := p.recoverPublicationIntents(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(pub.queued, ",") != "twin-older,cleared,corroborated" || intentIDs() != "" {
+	if strings.Join(pub.queued, ",") != "twin-older,merged-public,cleared,corroborated" || intentIDs() != "" {
 		t.Fatalf("published %v, intents left %q", pub.queued, intentIDs())
 	}
 	// The older twin is queued and waits for its feed commit: the newer one
@@ -191,12 +226,14 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 //   - the stale content is published instead of the current content;
 //   - current content the gate refuses is published, or is left without a
 //     hold an operator and the release can see;
-//   - a superseded update of an approved brief is published a second time.
+//   - a superseded update of an approved brief is published a second time;
+//   - the content that is published carries no subscriber notice.
 func TestSupersededFirstPublicationFollowsTheDraft(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	pub := &gatedPublisher{refuse: "RefusedWidget"}
 	p := New(Config{DB: db, Publisher: pub, AutoPublish: true, Logger: quietLogger()})
+	db.ConfigureNoticeCapture("fixture-authority")
 	first := func(id, queued, current string) {
 		t.Helper()
 		if err := db.CreateDraftWithPublication(&storage.Draft{ID: id, Status: storage.StatusPending, Source: "fixture", BriefYAML: queued, CreatedAt: time.Now()}, ""); err != nil {
@@ -225,6 +262,9 @@ func TestSupersededFirstPublicationFollowsTheDraft(t *testing.T) {
 	}
 	if intents, err := db.ListPublicationIntents(); err != nil || len(intents) != 0 {
 		t.Fatalf("intents left: %+v %v", intents, err)
+	}
+	if notices, err := db.NoticeIntentsForRevision("follows", "current snapshot"); err != nil || len(notices) != 1 {
+		t.Fatalf("subscriber notice for the content that was published: %+v %v", notices, err)
 	}
 	refused, err := db.GetDraft("refused")
 	if err != nil || refused.Status != storage.StatusPending || !strings.Contains(refused.ValidationNotes, `"`+storage.EditorialHoldNotePrefix) {

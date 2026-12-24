@@ -114,10 +114,12 @@ func hasEditorialHold(notes string) bool {
 }
 
 // coveredByAnotherBrief reports whether another brief already carries a CVE
-// of the held draft: an approved one, or a pending one that is not held, which
-// is in flight or was released and waits for its feed commit. Releasing the
-// draft would publish a second brief about the same vulnerability, so it
-// stays held. Of two held drafts about one CVE the older is released.
+// of the held draft, so that releasing the draft would publish a second brief
+// about the same vulnerability. An approved draft covers its CVEs, and so
+// does a pending one whose brief is public or about to be: it was approved
+// before, a later source merge published it, or it is not held (in flight,
+// or released and waiting for its feed commit). Of two drafts that are only
+// held, the older is released.
 func (p *Pipeline) coveredByAnotherBrief(draft *storage.Draft) (bool, error) {
 	for cve := range briefCVEIDs(parseBriefFrontmatter(draft.BriefYAML)) {
 		indexed, err := p.db.NonRejectedDraftsIndexedForCVE(cve)
@@ -135,7 +137,7 @@ func (p *Pipeline) coveredByAnotherBrief(draft *storage.Draft) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if pending != nil && !hasEditorialHold(pending.ValidationNotes) {
+			if pending != nil && (pending.ReviewedAt != nil || pending.UpdateCount > 0 || !hasEditorialHold(pending.ValidationNotes)) {
 				return true, nil
 			}
 		}

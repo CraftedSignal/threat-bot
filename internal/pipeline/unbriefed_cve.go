@@ -281,9 +281,11 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	c.items, c.age = len(ids), now.Sub(c.first)
 	c.states = stateCounts(counts)
 	c.itemIDs = pickItemIDs(ids, items, unbriefedCVEMaxItemIDs)
+	// The newest first: a line names a few, and the draft a replay just made
+	// is the one the operator is looking for.
 	sort.Slice(held, func(i, j int) bool {
 		if !held[i].CreatedAt.Equal(held[j].CreatedAt) {
-			return held[i].CreatedAt.Before(held[j].CreatedAt)
+			return held[i].CreatedAt.After(held[j].CreatedAt)
 		}
 		return held[i].ID < held[j].ID
 	})

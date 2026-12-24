@@ -50,12 +50,16 @@ const (
  LEFT JOIN processing_checkpoints k ON k.source_id=c.source_id
  WHERE c.queued_at>=? AND NOT EXISTS (SELECT 1 FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=c.source_id AND r.revision=c.revision)
  ORDER BY c.queued_at DESC LIMIT ?`
+	// evidenceReplaySQL lists the items an operator queued for replay that the
+	// replay source has not handed back yet. A replay clears the item's other
+	// rows, so without this the item would be missing until it is fetched again.
+	evidenceReplaySQL     = `SELECT source_id,source,queued_at,item_json FROM replay_items WHERE queued_at>=? ORDER BY queued_at DESC LIMIT ?`
 	evidenceQuarantineSQL = `SELECT source_id,source,created_at,IFNULL(title,''),raw_output FROM pipeline_quarantine WHERE created_at>=? ORDER BY created_at DESC LIMIT ?`
 	evidenceSeenSQL       = `SELECT source_id,source,seen_at,IFNULL(title,'') FROM seen_items WHERE seen_at>=? ORDER BY seen_at DESC LIMIT ?`
 	indexedDraftsSQL      = `SELECT DISTINCT dr.id,dr.status,dr.created_at,dr.brief_yaml FROM content_index c JOIN drafts dr ON dr.id=c.draft_id WHERE c.cve_id=? AND dr.status<>? ORDER BY dr.status,dr.created_at,dr.id LIMIT ?`
 )
 
-// StreamCVEEvidence hands fn every item queued, quarantined or finished since
+// StreamCVEEvidence hands fn every item queued, replayed, quarantined or finished since
 // the given time, one row at a time, so no payload outlives its callback. An
 // item may arrive once per table it is in. fn must not use the database.
 func (d *DB) StreamCVEEvidence(since time.Time, fn func(EvidenceRow) error) error {
@@ -79,6 +83,16 @@ func (d *DB) StreamCVEEvidence(since time.Time, fn func(EvidenceRow) error) erro
 	})
 	if err != nil {
 		return fmt.Errorf("reading queued items: %w", err)
+	}
+	err = d.streamRows(evidenceReplaySQL, []any{since, evidenceQueuedLimit}, func(rows *sql.Rows) error {
+		r := EvidenceRow{State: EvidenceQueued}
+		if err := rows.Scan(&r.SourceID, &r.Source, &r.At, &r.Body); err != nil {
+			return err
+		}
+		return fn(r)
+	})
+	if err != nil {
+		return fmt.Errorf("reading replayed items: %w", err)
 	}
 	err = d.streamRows(evidenceQuarantineSQL, []any{since, evidenceQuarantineLimit}, func(rows *sql.Rows) error {
 		r := EvidenceRow{State: EvidenceQuarantined}

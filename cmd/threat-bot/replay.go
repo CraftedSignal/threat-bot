@@ -160,9 +160,19 @@ func runSourcesReplay(args []string) {
 				fmt.Fprintf(os.Stderr, "error encoding %s: %v\n", item.SourceID, err)
 				os.Exit(1)
 			}
+			// The replay removes the item's quarantine record. Its reason is
+			// printed first, so the operator's transcript keeps it.
+			reason, held, err := db.PipelineQuarantineReason(item.SourceID)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error reading the quarantine of %s: %v\n", item.SourceID, err)
+				os.Exit(1)
+			}
 			if err := db.QueueReplay(item.Source, item.SourceID, string(itemJSON)); err != nil {
 				fmt.Fprintf(os.Stderr, "error queueing %s: %v\n", item.SourceID, err)
 				os.Exit(1)
+			}
+			if held {
+				fmt.Printf("cleared the quarantine of %s: %s\n", item.SourceID, strings.Join(strings.Fields(reason), " "))
 			}
 		}
 	}

@@ -434,6 +434,16 @@ func TestScopeGapExcusesTheRangeNotTheFixedRelease(t *testing.T) {
 			t.Errorf("%s: exempt=%v want %v", field, exempt, wantExempt)
 		}
 	}
+
+	// A line still recorded for a record that maps now excuses nothing: the
+	// range it would excuse is one the record states.
+	mapped := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", `{"product":"Gadget Central","versions":[{"version":"0","lessThanOrEqual":"2.0","status":"affected"}]}`)}}
+	stale := map[string]any{"affected_products": []any{"Gadget Central"}, "source_assessment": map[string]any{"gaps": []any{earlierGap}}}
+	quote, _ = json.Marshal(mapped.Included[0])
+	issue := groundingIssue{Kind: groundingKindMaterialOmission, Field: "affected_products", Subject: "Gadget Central", SourceQuote: string(quote), Reason: "The brief lists Gadget Central without the affected versions the record states."}
+	if _, exempt := primaryScopeGapRecorded(issue, primarySource(mapped), stale); exempt {
+		t.Fatal("a line left from before the record mapped excused a range the record states")
+	}
 }
 
 // The URL the pipeline writes for a KEV-listed CVE is the one a KEV item

@@ -72,6 +72,12 @@ func normalizeCVEID(raw string) string {
 	return id
 }
 
+// briefListsCVE reports whether the brief's own CVE list names cve. A draft
+// the content index ties to a CVE may have stopped listing it.
+func briefListsCVE(briefYAML, cve string) bool {
+	return briefCVEIDs(parseBriefFrontmatter(briefYAML))[cve]
+}
+
 // briefCVEIDs returns the CVE IDs a brief lists. Briefs list CVEs as plain IDs
 // or as objects with an id field.
 func briefCVEIDs(fm map[string]any) map[string]bool {

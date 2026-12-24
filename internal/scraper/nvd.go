@@ -1,6 +1,7 @@
 package scraper
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -430,7 +432,9 @@ func (n *NVD) fetchPageMode(ctx context.Context, url string, includeCorrections 
 
 		titleDesc := description
 		if len(titleDesc) > 100 {
-			titleDesc = titleDesc[:100] + "..."
+			// The limit can fall inside a character: drop its leading bytes
+			// rather than keep a title that is not UTF-8.
+			titleDesc = strings.ToValidUTF8(titleDesc[:100], "") + "..."
 		}
 
 		items = append(items, RawItem{
@@ -465,6 +469,9 @@ func nvdItemMetadata(cve nvdCVE, scoreStr string, cpes []string) map[string]stri
 	md := map[string]string{
 		"cve":  cve.ID,
 		"cvss": scoreStr,
+	}
+	if assessments := nvdCVSSAssessments(cve); assessments != "" {
+		md[CVSSAssessmentsKey] = assessments
 	}
 	if id := strings.TrimSpace(cve.SourceIdentifier); id != "" {
 		md["source_identifier"] = id
@@ -542,6 +549,63 @@ func (n *NVD) extractCVSS(cve nvdCVE) (float64, string) {
 	return 0, "0.0"
 }
 
+// CVSSAssessmentsKey is the item metadata key for the CVSS v3.1 base scores of
+// an NVD record with the assessor of each, one per line. The "cvss" key keeps
+// the highest score.
+const CVSSAssessmentsKey = "cvss_assessments"
+
+const (
+	nvdAnalystSource = "nvd@nist.gov"
+	// cisaADPSource is the identifier NVD's source list gives CISA-ADP.
+	cisaADPSource = "134c704f-9b21-4f2e-91b3-4a467353bcc0"
+)
+
+// An assessor identifier is an e-mail address or a UUID. Anything else does
+// not go into a prompt.
+var nvdAssessorPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*(?:@[A-Za-z0-9][A-Za-z0-9.-]*)?$`)
+
+// nvdCVSSAssessments names the assessor of each CVSS v3.1 base score of a
+// record. NVD's analysts, the CNA and CISA-ADP assess a CVE independently and
+// often differ; the highest score alone does not say whose it is. An entry
+// that cannot be attributed leaves the whole list out, so a brief never
+// states a partial one.
+func nvdCVSSAssessments(cve nvdCVE) string {
+	if cve.Metrics == nil {
+		return ""
+	}
+	type assessment struct {
+		score float64
+		line  string
+	}
+	var found []assessment
+	for _, metric := range cve.Metrics.CvssMetricV31 {
+		source, score := strings.TrimSpace(metric.Source), metric.CVSSData.BaseScore
+		if score <= 0 || score > 10 || len(source) > 100 || !nvdAssessorPattern.MatchString(source) || metric.Type != "Primary" && metric.Type != "Secondary" {
+			return ""
+		}
+		assessor := source
+		switch {
+		case source == nvdAnalystSource:
+			assessor = "NVD"
+		case source == cisaADPSource:
+			assessor = "CISA-ADP"
+		case source == strings.TrimSpace(cve.SourceIdentifier):
+			assessor = "the CNA " + source
+		}
+		found = append(found, assessment{score, fmt.Sprintf("%.1f assessed by %s (%s)", score, assessor, metric.Type)})
+	}
+	// Highest first, as the "cvss" key. The order of the record must not make
+	// the same assessments new evidence.
+	slices.SortFunc(found, func(a, b assessment) int {
+		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.line, b.line))
+	})
+	lines := make([]string, 0, len(found))
+	for _, a := range found {
+		lines = append(lines, a.line)
+	}
+	return strings.Join(slices.Compact(lines), "\n")
+}
+
 func (n *NVD) extractDescription(cve nvdCVE) string {
 	for _, desc := range cve.Descriptions {
 		if desc.Lang == "en" {
@@ -613,6 +677,8 @@ type nvdMetrics struct {
 }
 
 type nvdCvssMetric struct {
+	Source   string `json:"source"`
+	Type     string `json:"type"`
 	CVSSData struct {
 		BaseScore float64 `json:"baseScore"`
 	} `json:"cvssData"`

@@ -17,6 +17,7 @@ An apparently read-only database command can open/create SQLite or apply schema 
 | `drafts approve --all-above-score N [--publish]` | Bulk approval; review the affected set first. |
 | `drafts reject ID [--reason TEXT]` | Updates local rejection status. |
 | `drafts import --file PATH [--apply ...]` | Imports a reviewed brief as a new pending draft; preview by default, never publishes (see Reviewed corrections). |
+| `drafts correct-pending --id ID --file PATH [--apply ...]` | Previews an audited correction of one existing pending draft during offline maintenance; never approves or publishes. |
 | `drafts republish [--id ID]` | Publishes approved drafts immediately; no preview default. |
 | `drafts republish --since RFC3339 [--exclude-id ID]` | Publishes approved drafts in a time range. |
 | `drafts notify-update --id ID --summary TEXT [--send [--force]]` | Previews the update notification an approved, published draft would send, with its published type, severity and filter fields, and when the last one went out; `--send` posts it to the configured notifier, which delivers it to every subscription whose filter matches and that opted into updates. Refuses drafts that fail the publication contract; refuses disputed or retracted claims and sends within the notification cooldown unless `--force` is given. Use it to re-send an update whose automatic dispatch was lost. |
@@ -37,6 +38,22 @@ Preview an amendment to an approved draft:
 ```
 
 Applying requires `--apply`, the preview's `--expect-sha256` and `--expect-proposed-sha256`, `--backup-dir`, `--operator`, and `--reason`. If the revised YAML omits `lastmod`, apply stamps it with the current UTC time; the proposed hash continues to cover the reviewed input YAML. The original YAML is backed up; remote publication must succeed before the local snapshot is updated. The alternative `--set-brief-id ID --set-slug SLUG` changes identity and requires careful collision review. `--resolve-unpublished-identity-collision` is only for a draft whose original identity never published.
+
+Correct an existing pending candidate during **offline maintenance with every other database writer quiesced**. Stop the service and other jobs/CLI writers, verify this maintenance process is the sole writer to the database/PVC, and retain an operational database backup. The command's publication lock and selected-row snapshot do not fence every producer or detect a change that is later restored to identical state. Do not use it as an online edit command.
+
+```sh
+./threat-bot -config config.yaml drafts correct-pending --id DRAFT_ID --file reviewed.yaml
+./threat-bot -config config.yaml drafts correct-pending --id DRAFT_ID --file reviewed.yaml \
+  --apply --expect-sha256 OLD_HASH --expect-proposed-sha256 NEW_HASH \
+  --expect-snapshot-sha256 SNAPSHOT_HASH --backup-dir /private/draft-backups \
+  --operator NAME --reason 'Reviewed correction'
+```
+
+Preview JSON identifies the exact selected draft, source owner, subject CVEs, both raw YAML hashes and its row snapshot hash. Apply requires those three hashes and stores the exact validated file bytes. Identity, declared subject CVE set, YAML source, lastmod, revision/history and update metadata must remain unchanged; existing SQL/YAML update metadata must already agree. Validation checks the complete single YAML document, publication consistency, every Sigma rule and the deterministic public projection. It performs no provider/model call or remote append-only check; later publication still runs its normal gates.
+
+Selected publication intents, selected outbox payloads/completion receipts, an unresolved feed publication attempt or a busy publication lock require separate recovery before correction. The command does not recover or remove that work. A private synced original-YAML backup precedes the transaction; the pending edit, correlation-cache invalidation and append-only correction audit commit together. Audit status is `pending`; historical approved-amend audits retain status `approved`. Approval/review fields, source ownership/index, seen state, terminal ReviewHold/checkpoints and quarantine remain unchanged. A replay requires a fresh preview and never appends a second audit for unchanged bytes. On failure after backup creation the private backup can remain as evidence.
+
+Verify `drafts show DRAFT_ID` contains the exact reviewed payload and remains pending. Correction does not resolve a terminal hold or approve the candidate. A separately reviewed `drafts approve --publish DRAFT_ID` runs normal publication gates; verify the actual accepted payload/status as well as command output because per-item approval failures can be logged without a nonzero process exit.
 
 `drafts import --file PATH [--source NAME] [--source-id ID]` creates a new pending draft from an operator-reviewed brief YAML (use `/dev/stdin` to read from a pipe) when the pipeline cannot produce one. It needs no publish config and never publishes. The default is a preview showing the brief identity, CVEs and file SHA256. Preview and apply both run the publication contract and editorial-consistency checks and refuse a brief ID or slug already used by a pending or approved draft, and a CVE the content index maps to a pending or approved draft. Applying adds `--apply --expect-sha256 HEX --operator NAME --reason TEXT`; it stores the draft and its duplicate-detection index rows in one transaction. Review it with `drafts show DRAFT_ID`, then publish with `drafts approve --publish DRAFT_ID`.
 

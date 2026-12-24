@@ -41,7 +41,7 @@ func WithLLMClient(c llm.Client) PublisherOption {
 	}
 }
 
-const retirementOutboxPrefix = "retire:"
+const retirementOutboxPrefix = storage.OutboxRetirementPrefix
 
 // Publisher accumulates briefs and atomically publishes feed releases to Git.
 // Mutating methods require serial calls, as provided by the service main loop;

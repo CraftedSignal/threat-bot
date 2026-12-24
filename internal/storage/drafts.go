@@ -81,7 +81,15 @@ func scanDraft(scanner interface{ Scan(...any) error }) (*Draft, error) {
 
 // GetDraft retrieves a draft by ID.
 func (d *DB) GetDraft(id string) (*Draft, error) {
-	row := d.db.QueryRow(
+	return getDraft(d.db, id)
+}
+
+type draftQuerier interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func getDraft(q draftQuerier, id string) (*Draft, error) {
+	row := q.QueryRow(
 		"SELECT id, status, score, source, source_ids, brief_yaml, reject_reason, validation_notes, created_at, reviewed_at, lastmod, update_count, update_log, last_l3_dispatch FROM drafts WHERE id = ?", id,
 	)
 	draft, err := scanDraft(row)
@@ -326,6 +334,13 @@ type EditorialCorrection struct {
 // metadata, and appends an audit record preserving the exact previous YAML and
 // SQL update log. A stale YAML/status comparison leaves both tables unchanged.
 func (d *DB) ApplyEditorialCorrection(c EditorialCorrection) error {
+	return d.applyEditorialCorrection(c, StatusApproved, "")
+}
+
+// applyEditorialCorrection is shared by the two fixed-status entrypoints.
+// Only pending correction adds snapshot/publication fences; approved amendments
+// retain their existing publish-first CAS and metadata behavior.
+func (d *DB) applyEditorialCorrection(c EditorialCorrection, requiredStatus, snapshot string) error {
 	if c.DraftID == "" || c.BriefID == "" || strings.TrimSpace(c.Operator) == "" || strings.TrimSpace(c.Reason) == "" || c.BackupPath == "" {
 		return fmt.Errorf("editorial correction requires draft ID, brief ID, operator, reason, and backup path")
 	}
@@ -344,6 +359,11 @@ func (d *DB) ApplyEditorialCorrection(c EditorialCorrection) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if requiredStatus == StatusPending {
+		if err := checkPendingCorrection(tx, c.DraftID, c.BriefID, snapshot); err != nil {
+			return err
+		}
+	}
 	var oldYAML, status string
 	var oldLastmod sql.NullTime
 	var oldCount sql.NullInt64
@@ -351,15 +371,29 @@ func (d *DB) ApplyEditorialCorrection(c EditorialCorrection) error {
 	if err := tx.QueryRow(`SELECT brief_yaml, status, lastmod, update_count, update_log FROM drafts WHERE id = ?`, c.DraftID).Scan(&oldYAML, &status, &oldLastmod, &oldCount, &oldLog); err != nil {
 		return fmt.Errorf("reading draft before editorial correction: %w", err)
 	}
-	if status != StatusApproved || oldYAML != c.PreviousYAML {
-		return fmt.Errorf("approved draft %q changed since preview; stored YAML was not replaced", c.DraftID)
+	if status != requiredStatus || oldYAML != c.PreviousYAML {
+		return fmt.Errorf("%s draft %q changed since preview; stored YAML was not replaced", requiredStatus, c.DraftID)
 	}
-	result, err := tx.Exec(
-		`UPDATE drafts SET brief_yaml = ?, correlation = NULL, lastmod = ?, update_count = ?, update_log = NULLIF(?, '')
+	var result sql.Result
+	var revisedLastmod any = c.RevisedLastmod
+	var revisedLog any
+	revisedCount := c.RevisedUpdateCount
+	if c.RevisedUpdateLog != "" {
+		revisedLog = c.RevisedUpdateLog
+	}
+	if requiredStatus == StatusPending {
+		// Pending correction cannot manufacture merge/publication metadata,
+		// including a change between SQL NULL and its empty representation.
+		revisedLastmod, revisedLog, revisedCount = oldLastmod, oldLog, int(oldCount.Int64)
+		result, err = tx.Exec(`UPDATE drafts SET brief_yaml = ?, correlation = NULL WHERE id = ? AND status = ? AND brief_yaml = ?`, c.RevisedYAML, c.DraftID, requiredStatus, c.PreviousYAML)
+	} else {
+		result, err = tx.Exec(
+			`UPDATE drafts SET brief_yaml = ?, correlation = NULL, lastmod = ?, update_count = ?, update_log = NULLIF(?, '')
 		 WHERE id = ? AND status = ? AND brief_yaml = ?`,
-		c.RevisedYAML, c.RevisedLastmod, c.RevisedUpdateCount, c.RevisedUpdateLog,
-		c.DraftID, StatusApproved, c.PreviousYAML,
-	)
+			c.RevisedYAML, c.RevisedLastmod, c.RevisedUpdateCount, c.RevisedUpdateLog,
+			c.DraftID, requiredStatus, c.PreviousYAML,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -368,17 +402,17 @@ func (d *DB) ApplyEditorialCorrection(c EditorialCorrection) error {
 		return err
 	}
 	if changed != 1 {
-		return fmt.Errorf("approved draft %q changed since preview; stored YAML was not replaced", c.DraftID)
+		return fmt.Errorf("%s draft %q changed since preview; stored YAML was not replaced", requiredStatus, c.DraftID)
 	}
 	_, err = tx.Exec(
 		`INSERT INTO draft_editorial_corrections
-		 (draft_id, brief_id, operator, reason, previous_yaml, revised_yaml,
+		 (draft_id, draft_status, brief_id, operator, reason, previous_yaml, revised_yaml,
 		  previous_lastmod, revised_lastmod, previous_update_count, revised_update_count,
 		  previous_update_log, revised_update_log, backup_path, corrected_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
-		c.DraftID, c.BriefID, strings.TrimSpace(c.Operator), strings.TrimSpace(c.Reason), oldYAML, c.RevisedYAML,
-		oldLastmod, c.RevisedLastmod, oldCount.Int64, c.RevisedUpdateCount,
-		oldLog, c.RevisedUpdateLog, c.BackupPath, time.Now().UTC(),
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.DraftID, requiredStatus, c.BriefID, strings.TrimSpace(c.Operator), strings.TrimSpace(c.Reason), oldYAML, c.RevisedYAML,
+		oldLastmod, revisedLastmod, oldCount.Int64, revisedCount,
+		oldLog, revisedLog, c.BackupPath, time.Now().UTC(),
 	)
 	if err != nil {
 		return fmt.Errorf("recording editorial correction audit: %w", err)

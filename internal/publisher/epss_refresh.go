@@ -2,10 +2,12 @@ package publisher
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
@@ -61,9 +63,10 @@ func applyEPSSUpdate(old BundleCVE, newEPSS, newPct float64, kev kevMembership, 
 }
 
 // RefreshEPSS runs the daily EPSS refresh job. It downloads fresh EPSS scores
-// and walks the feed one segment at a time: briefs whose CVE scores moved get
-// their priority recomputed, and each changed segment blob is staged before
-// the next one is fetched, so the refresh never holds more than one segment.
+// and scans accepted risk before refreshing the feed one segment at a time.
+// Briefs whose CVE scores moved get their priority recomputed, and each changed
+// segment blob is staged before the next refresh read. Neither pass retains
+// more than one decrypted segment.
 // The segments, CVE metadata, changelog, and manifest become visible through
 // one branch update. The CVE metadata index is rebuilt from every segment.
 // kev is the CISA KEV catalog; while it has not loaded, KEV fields are kept.
@@ -71,12 +74,53 @@ func (p *Publisher) RefreshEPSS(epssCache *scraper.EPSSCache, kev *scraper.KEVCa
 	if err := epssCache.RefreshIfOlderThan(cfg.Interval); err != nil {
 		return fmt.Errorf("refreshing EPSS cache: %w", err)
 	}
-	return p.withAtomicPublication("chore: publish EPSS refresh", func() error {
-		return p.refreshEPSSRelease(epssCache, kev, cfg, logger)
-	})
+	heldCVEs := make(map[string]bool)
+	nested := p.publication != nil
+	for {
+		err := p.withAtomicPublication("chore: publish EPSS refresh", func() error {
+			return p.refreshEPSSRelease(epssCache, kev, cfg, logger, heldCVEs)
+		})
+		// Only retry an explicitly aborted transaction. In particular, a joined
+		// abort failure must not be mistaken for a safe retry.
+		hold, ok := err.(*epssEditorialHold)
+		if !ok || nested {
+			return err
+		}
+		added := false
+		for _, id := range hold.cves {
+			if !heldCVEs[id] {
+				heldCVEs[id] = true
+				added = true
+			}
+		}
+		if !added {
+			return fmt.Errorf("EPSS editorial hold made no progress: %w", hold)
+		}
+		logger.Warn("EPSS CVEs held for editorial review", "brief_id", hold.briefID, "held_cve_count", len(hold.cves), "error", hold.reason)
+	}
 }
 
-func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger) error {
+type epssEditorialHold struct {
+	briefID string
+	cves    []string
+	reason  error
+}
+
+func (e *epssEditorialHold) Error() string {
+	return fmt.Sprintf("EPSS hold %s: %v", e.briefID, e.reason)
+}
+
+func epssBriefCVEs(b BundleBrief) []string {
+	var ids []string
+	for _, cve := range b.CVEs {
+		if id := strings.ToUpper(strings.TrimSpace(cve.ID)); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger, heldCVEs map[string]bool) error {
 	manifest, manifestSHA, err := p.fetchManifest()
 	if err != nil {
 		return fmt.Errorf("fetching manifest: %w", err)
@@ -90,7 +134,15 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err := requireCurrentSegments(manifest.Segments); err != nil {
 		return err
 	}
+	conflictingCVEs, err := p.acceptedCVERiskConflicts(manifest.Segments, epssCache, kev, cfg.MinScoreDelta, heldCVEs)
+	if err != nil {
+		return err
+	}
 	scores := make(map[string]CVEScore)
+	var discovered []string
+	var firstReview error
+	var firstReviewBrief string
+	var scoreErr error
 	modifiedSegments := 0
 	runTime := p.publicationTime()
 	now := runTime.Format(time.RFC3339)
@@ -101,7 +153,7 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 			return fmt.Errorf("fetching manifest segment %s: %w", seg.Path, fetchErr)
 		}
 
-		changedBriefs := refreshSegmentEPSSChangesAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime)
+		changedBriefs := refreshSegmentEPSSChangesWithConflictsAt(segContent, epssCache, kev, cfg.MinScoreDelta, changelog, runTime, heldCVEs, conflictingCVEs)
 		if len(changedBriefs) > 0 {
 			key := physicalSegmentKey(seg.Path)
 			if err := p.writeSegmentParts(manifest, key, segContent, segSHA, now); err != nil {
@@ -119,6 +171,19 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 				}
 				if len(existing) > 0 {
 					if err := p.publishBriefMarkdown(brief); err != nil {
+						var review *publicBriefReviewError
+						if errors.As(err, &review) {
+							ids := epssBriefCVEs(brief)
+							if len(ids) == 0 {
+								return fmt.Errorf("required EPSS Markdown %s: %w", brief.ID, err)
+							}
+							discovered = append(discovered, ids...)
+							logger.Warn("EPSS brief needs editorial review", "brief_id", brief.ID, "cves", ids, "error", err)
+							if firstReview == nil {
+								firstReview, firstReviewBrief = err, brief.ID
+							}
+							continue
+						}
 						return fmt.Errorf("required EPSS Markdown %s: %w", brief.ID, err)
 					}
 				}
@@ -126,9 +191,28 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 
 			modifiedSegments++
 		}
-		if err := addCVEScores(scores, segContent.Briefs); err != nil {
-			return err
+		if err := addCVEScores(scores, segContent.Briefs); err != nil && scoreErr == nil {
+			scoreErr = err
 		}
+	}
+
+	// An editorial failure invalidates this entire staged attempt. Discover all
+	// failures before aborting so one clean retry can hold their CVEs globally.
+	// Other CVEs in a shared brief may still be refreshed independently.
+	var expanded []string
+	seen := make(map[string]bool)
+	for _, id := range discovered {
+		if !heldCVEs[id] && !seen[id] {
+			seen[id] = true
+			expanded = append(expanded, id)
+		}
+	}
+	if len(expanded) > 0 {
+		slices.Sort(expanded)
+		return &epssEditorialHold{briefID: firstReviewBrief, cves: expanded, reason: firstReview}
+	}
+	if scoreErr != nil {
+		return scoreErr
 	}
 
 	if modifiedSegments == 0 {
@@ -201,16 +285,32 @@ func refreshSegmentEPSS(segContent *SegmentContent, epssCache *scraper.EPSSCache
 }
 
 func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time) map[string]struct{} {
+	return refreshSegmentEPSSChangesWithHolds(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt, nil)
+}
+
+func refreshSegmentEPSSChangesWithHolds(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time, heldCVEs map[string]bool) map[string]struct{} {
+	return refreshSegmentEPSSChangesWithConflictsAt(segContent, epssCache, kev, minScoreDelta, changelog, refreshedAt, heldCVEs, nil)
+}
+
+func refreshSegmentEPSSChangesWithConflictsAt(segContent *SegmentContent, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, changelog *Changelog, refreshedAt time.Time, heldCVEs map[string]bool, conflictingCVEs map[string]struct{}) map[string]struct{} {
 	changedBriefs := make(map[string]struct{})
 	for i, brief := range segContent.Briefs {
 		segContent.Briefs[i].CVEs = slices.Clone(brief.CVEs)
 		briefChanged := false
 		for j, cve := range brief.CVEs {
+			if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
+				continue
+			}
 			epssScore, found := epssCache.Lookup(cve.ID)
 			if !found {
 				continue
 			}
 			changed, updated := applyEPSSUpdate(cve, epssScore.EPSS, epssScore.Percentile, lookupKEV(kev, cve.ID), minScoreDelta)
+			// Reconcile the group without creating a revision for an
+			// occurrence that already has the authoritative risk values.
+			if _, conflicting := conflictingCVEs[cve.ID]; conflicting && derivedCVERisk(cve) != derivedCVERisk(updated) {
+				changed = true
+			}
 			if changed {
 				segContent.Briefs[i].CVEs[j] = updated
 				briefChanged = true
@@ -289,12 +389,59 @@ func refreshSegmentEPSSChangesAt(segContent *SegmentContent, epssCache *scraper.
 	return changedBriefs
 }
 
+type cveDerivedRisk struct {
+	epss       float64
+	percentile float64
+	kev        bool
+}
+
+func derivedCVERisk(cve BundleCVE) cveDerivedRisk {
+	return cveDerivedRisk{epss: cve.EPSS, percentile: cve.EPSSPercentile, kev: cve.KEV}
+}
+
+// acceptedCVERiskConflicts scans the same transaction-pinned accepted segments
+// before any refresh writes. Only derived risk tuples are retained, so both
+// passes hold one decrypted segment at a time. Reconcile groups whose accepted
+// values disagree or whose ordinary updates would leave them inconsistent.
+// The current attempt's held CVEs are excluded before any prospective update.
+func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, heldCVEs map[string]bool) (map[string]struct{}, error) {
+	type riskTransition struct {
+		accepted, refreshed cveDerivedRisk
+	}
+	accepted := make(map[string]riskTransition)
+	conflicting := make(map[string]struct{})
+	for _, entry := range segments {
+		content, _, err := p.fetchManifestSegment(entry)
+		if err != nil {
+			return nil, fmt.Errorf("reading accepted CVE risk from %s: %w", entry.Path, err)
+		}
+		for _, brief := range content.Briefs {
+			for _, cve := range brief.CVEs {
+				if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
+					continue
+				}
+				risk := riskTransition{accepted: derivedCVERisk(cve), refreshed: derivedCVERisk(cve)}
+				if score, found := epssCache.Lookup(cve.ID); found {
+					if changed, updated := applyEPSSUpdate(cve, score.EPSS, score.Percentile, lookupKEV(kev, cve.ID), minScoreDelta); changed {
+						risk.refreshed = derivedCVERisk(updated)
+					}
+				}
+				if previous, exists := accepted[cve.ID]; exists && previous != risk {
+					conflicting[cve.ID] = struct{}{}
+				}
+				accepted[cve.ID] = risk
+			}
+		}
+	}
+	return conflicting, nil
+}
+
 // addCVEScores records the scores of every CVE the briefs carry. A CVE that
 // appears in several briefs must have the same accepted refreshed risk data.
 func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) error {
 	for _, brief := range briefs {
 		for _, cve := range brief.CVEs {
-			if previous, ok := scores[cve.ID]; ok && (previous.EPSS != cve.EPSS || previous.EPSSPercentile != cve.EPSSPercentile || previous.KEV != cve.KEV) {
+			if previous, ok := scores[cve.ID]; ok && (cveDerivedRisk{epss: previous.EPSS, percentile: previous.EPSSPercentile, kev: previous.KEV}) != derivedCVERisk(cve) {
 				return fmt.Errorf("accepted CVE risk data conflicts across briefs: %s", cve.ID)
 			}
 			scores[cve.ID] = CVEScore{

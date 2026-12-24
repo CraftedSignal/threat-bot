@@ -545,8 +545,23 @@ func structuredAdvisoryFacts(item scraper.RawItem) string {
 	if data == "" {
 		return ""
 	}
+	if listsCVSSAssessors(item) {
+		return data + structuredAdvisoryInstruction + cvssAssessorInstruction
+	}
 	return data + structuredAdvisoryInstruction
 }
+
+// listsCVSSAssessors reports whether the facts of the item list its CVSS
+// scores by assessor. Every step that writes the brief from those facts, the
+// repair included, is given cvssAssessorInstruction with them.
+func listsCVSSAssessors(item scraper.RawItem) bool {
+	return strings.TrimSpace(item.Metadata[scraper.CVSSAssessmentsKey]) != "" && structuredAdvisoryData(item) != ""
+}
+
+// cvssAssessorInstruction applies when the facts list CVSS scores by
+// assessor. NVD's analysts, the CNA and CISA-ADP score a CVE independently, so
+// a score stated without its assessor contradicts the others.
+const cvssAssessorInstruction = " Each listed CVSS score is the assessment of the assessor on its line. When the brief states a CVSS score, name that assessor, and never attribute one assessor's score to another."
 
 // structuredAdvisoryInstruction tells the generator how to use the facts. It
 // is a generation instruction, not source material, so grounding never sees it.
@@ -568,7 +583,9 @@ func structuredAdvisoryData(item scraper.RawItem) string {
 	if v := strings.TrimSpace(item.Metadata["cpes"]); v != "" {
 		fmt.Fprintf(&b, "Affected CPEs: %s\n", strings.ReplaceAll(v, " ", ", "))
 	}
-	if v := strings.TrimSpace(item.Metadata["cvss"]); v != "" {
+	if v := strings.TrimSpace(item.Metadata[scraper.CVSSAssessmentsKey]); v != "" {
+		fmt.Fprintf(&b, "CVSS v3.1 base scores in the NVD record, one assessor per line:\n- %s\n", strings.ReplaceAll(v, "\n", "\n- "))
+	} else if v := strings.TrimSpace(item.Metadata["cvss"]); v != "" {
 		fmt.Fprintf(&b, "CVSS score: %s\n", v)
 	}
 	if v := strings.TrimSpace(item.Metadata["cvss_vector"]); v != "" {

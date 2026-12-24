@@ -73,8 +73,15 @@ func mergeTargetSnapshotKey(draft *storage.Draft) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
 }
 
+func (s processingCandidate) pendingMerge() bool {
+	return s.MergeDraftID != "" && s.MergeBatchPending && !s.ReviewHold
+}
+
 func (p *Pipeline) mergeCheckpointMatches(state processingCandidate, item scraper.RawItem, draftID, targetKey string) bool {
-	return state.MergeDraftID == draftID && state.MergeTargetKey == targetKey && state.PolicyKey == p.processingPolicyKey() && state.EvidenceKey == p.processingKey(item)
+	// An in-flight ordinal belongs to this source/policy and draft. A target
+	// edit requires fresh relevance and delta selection, not another ordinal.
+	return state.MergeDraftID == draftID && state.PolicyKey == p.processingPolicyKey() && state.EvidenceKey == p.processingKey(item) &&
+		(state.MergeTargetKey == targetKey || state.pendingMerge())
 }
 
 func (p *Pipeline) holdMergeCandidate(key string, state processingCandidate, reason string) error {
@@ -180,7 +187,11 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 	if err := p.saveCandidate(key, state, retryAt); err != nil {
 		return err
 	}
-	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%s:%d", p.processingKey(item), draftID, targetKey, state.MergeAttempts))
+	// Relevance and the applied delta are recomputed against the current
+	// target below. Its unrelated edits must not abandon an exact paid delta
+	// check: the batch key already binds the full checker input and schema.
+	// Source evidence/policy, draft, model and reserved attempt stay isolated.
+	mergeCtx := llm.WithBatchScope(ctx, fmt.Sprintf("merge:%s:%s:%d", p.processingKey(item), draftID, state.MergeAttempts))
 	err = p.unionIntoDraft(mergeCtx, draftID, extraction, item)
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return ctxErr

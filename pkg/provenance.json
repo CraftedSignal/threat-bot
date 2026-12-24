@@ -57,7 +57,7 @@
   "local_files": [
     {
       "path": "pkg/publicfeed/quality.go",
-      "sha256": "a4dec8e8769df3798de840d93d7a93e8c1b3c8d20b2b52dbe0d5a8a05c694c3e",
+      "sha256": "c8386f6172c022d9bf3dd15555c2040ae6fccf491e341fa37f5b0736e402a8f3",
       "origin": {
         "repository": "CraftedSignal/ti-bot",
         "revision": "5675ba82abbf0c71e9d4388ff59e5f6378db15a9",
@@ -66,7 +66,7 @@
         "license_path": "LICENSE",
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
-      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt."
+      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check reads every instruction on its own and also accepts an action after \"recommended to\" or \"advised to\", a sentence without a denial that ties a release to the fix, plural pointer nouns, \"refer to\", watching a named place for updates or patches, and verifying what is installed against vendor guidance."
     },
     {
       "path": "pkg/publicfeed/quality_test.go",
@@ -80,6 +80,16 @@
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
       "transformation": "Copy first-party readiness tests, replacing real product-label and filename references with fictional Widget/fixture names; no captured production brief is included."
+    },
+    {
+      "path": "pkg/publicfeed/quality_remediation_test.go",
+      "sha256": "d799515ed0bed30d9d5275e4a6cd7e887d47d9fa4b11f95f9311fcddda02a5a4",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-23"
+      },
+      "transformation": "First-party authored regression tests for the response check, with fictional Widget names; not an imported upstream implementation or captured production fixture."
     },
     {
       "path": "pkg/mitre/generate_tactic_data.py",

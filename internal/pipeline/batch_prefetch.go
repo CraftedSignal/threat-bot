@@ -351,8 +351,10 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 }
 
 func (plan batchPrefetchPlan) run(ctx context.Context) {
+	var scores map[llm.Request]QualityScore
 	if plan.quality != nil && len(plan.qualityRequests) > 0 {
 		plan.quality.Prefetch(ctx, plan.qualityRequests)
+		scores = keepPrefetched[QualityScore](plan.quality, plan.qualityRequests)
 	}
 	if ctx.Err() != nil {
 		return
@@ -363,11 +365,8 @@ func (plan batchPrefetchPlan) run(ctx context.Context) {
 	for _, candidate := range plan.candidates {
 		raw, pass := 5.0, candidate.bypass
 		if !pass {
-			if plan.quality == nil {
-				continue
-			}
-			var score QualityScore
-			if !plan.quality.Cached(candidate.quality, &score) {
+			score, ok := scores[candidate.quality]
+			if !ok {
 				continue
 			}
 			raw, pass, _ = plan.gate.evaluateScore(score)
@@ -378,7 +377,28 @@ func (plan batchPrefetchPlan) run(ctx context.Context) {
 	}
 	if len(plan.extractionRequests) > 0 {
 		plan.extraction.Prefetch(ctx, plan.extractionRequests)
+		keepPrefetched[ExtractionResult](plan.extraction, plan.extractionRequests)
 	}
+}
+
+// keepPrefetched claims every answer of the round as soon as it has arrived,
+// which stores each valid one in the durable cache and ends its dependence on
+// the provider's output. Until an answer is claimed, the provider's output is
+// its only copy, and the provider's bucket deletes that output after a week. A
+// round can leave an item unprocessed for longer: the item waits behind
+// another one that shares an identity, the round stops for a shutdown, or paid
+// admission closes. An answer that is not a valid T stays where it is, for the
+// item's own step to see and replace. The valid answers are returned by
+// request.
+func keepPrefetched[T any](client llm.Prefetcher, reqs []llm.Request) map[llm.Request]T {
+	kept := make(map[llm.Request]T, len(reqs))
+	for _, req := range reqs {
+		var answer T
+		if client.Cached(req, &answer) {
+			kept[req] = answer
+		}
+	}
+	return kept
 }
 
 var qualityCacheSchema = llm.MustSchemaOf[QualityScore]()

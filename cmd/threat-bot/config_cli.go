@@ -75,7 +75,7 @@ func validateCommandConfig(command string, args []string) error {
 
 func draftsNeedPublisher(args []string) (bool, error) {
 	if len(args) == 0 {
-		return false, fmt.Errorf("usage: threat-bot drafts <list|find|show|approve|reject|amend|import|republish|retire-duplicates|notify-update>")
+		return false, fmt.Errorf("usage: threat-bot drafts <list|find|show|approve|reject|amend|correct-pending|import|republish|retire-duplicates|notify-update>")
 	}
 	switch args[0] {
 	case "approve":
@@ -86,6 +86,9 @@ func draftsNeedPublisher(args []string) (bool, error) {
 	case "amend":
 		opts, err := parseDraftAmendOptions(args[1:])
 		return opts.apply, err
+	case "correct-pending":
+		_, err := parseDraftCorrectPendingOptions(args[1:])
+		return false, err
 	case "retire-duplicates":
 		opts, err := parseDraftRetirementOptions(args[1:])
 		return opts.apply, err

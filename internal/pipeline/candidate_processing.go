@@ -76,6 +76,11 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
 	resumeGroundingRound := state.GroundingDeferredReservation != ""
 	resumeGroundingRecheck := resumeGroundingRound && state.GroundingDeferredStage == "grounding_recheck"
+	// Retain the old raw YAML before verification refreshes checked_at. Primary
+	// evidence is rehydrated below; exact normal request/cache binding decides
+	// whether this old scope has recoverable work, never a new submission.
+	legacyGrounding := state
+	legacyGroundingScope := resumeGroundingRound && state.GroundingDeferredInputDigest == "" && state.GroundingDeferredScopeDigest == "" && !state.GroundingDeferredLegacy
 	if state.GroundingDeferredStage != "" && state.GroundingDeferredStage != "grounding" && state.GroundingDeferredStage != "grounding_recheck" {
 		return durableGroundingHoldError{err: fmt.Errorf("unrecognized deferred grounding stage; candidate retained for review")}
 	}
@@ -87,6 +92,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if token == "" || token != state.GroundingDeferredReservation || state.GroundingAttemptCount < 1 || state.GroundingAttemptCount > p.maxGroundingAttempts {
 			return durableGroundingHoldError{err: fmt.Errorf("deferred grounding reservation changed; candidate retained for review")}
 		}
+	} else {
+		state.clearGroundingRequest()
 	}
 	if hasStaleCNAFinding(state) || state.CNAEndpointRecheckPending {
 		if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {
@@ -283,6 +290,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	state.BriefYAML = cleanedYAML
 	p.recordDoSSeverityWitness(&state, dosCapped, &priorDoS, false)
 	cleanedYAML = state.BriefYAML
+	if resumeGroundingRound {
+		if legacyGroundingScope {
+			state.GroundingDeferredInputDigest = p.groundingInputDigest(legacyGrounding)
+			state.GroundingDeferredScopeDigest = p.acceptedGroundingDigest(legacyGrounding)
+			state.GroundingDeferredLegacy = true
+		}
+		if _, ok := p.groundingScopeDigest(state); !ok {
+			return durableGroundingHoldError{err: fmt.Errorf("deferred grounding checker input changed; candidate retained for review")}
+		}
+	}
 	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {
 		return err
 	}
@@ -351,7 +368,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	consumeDeferredGrounding := func() {
 		if state.GroundingDeferredReservation != "" {
 			groundingConsumed = true
-			state.GroundingDeferredReservation, state.GroundingDeferredStage = "", ""
+			state.clearDeferredGrounding()
 		}
 	}
 	defer func() {
@@ -387,8 +404,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingResult = &GroundingResult{Issues: state.Issues, Findings: p.currentGroundingFindings(state)}
 	} else if !resumeGroundingRecheck {
 		groundingDispatchStage = "grounding"
-		checkCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: groundingDispatchStage}), "grounding:"+reservationToken+":"+p.acceptedGroundingDigest(state)+"/initial")
-		groundingResult, groundingErr = p.grounding.Check(checkCtx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+		groundingResult, groundingErr = p.checkGroundingRequest(ctx, &state, reservationToken, groundingDispatchStage, "initial")
 		if groundingErr == nil && groundingResult != nil {
 			logInitialGroundingAssessment(p.logger, item, state.AttemptID, groundingResult)
 		}
@@ -405,6 +421,28 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		groundingUnavailable = true
 		return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding check: %w", groundingErr))
 	}
+	noteRemovedMappings := func(stage string, mappings []string) {
+		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
+		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", stage, "mappings", mappings)
+	}
+	// A check whose findings only dispute technique mappings is settled by
+	// deleting those entries: no paid repair and no further check (see
+	// removeUnsupportedTTPs). It serves the first check and a recheck alike.
+	settledInCode := func(result *GroundingResult) bool {
+		mappings, ok := p.settleUnsupportedTTPs(&state, result)
+		if !ok {
+			return false
+		}
+		cleanedYAML = state.BriefYAML
+		for _, issue := range result.Issues {
+			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
+		}
+		noteRemovedMappings(groundingDispatchStage, mappings)
+		return true
+	}
+	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
+		groundingResult = &GroundingResult{Grounded: true}
+	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded {
 		for _, issue := range groundingResult.Issues {
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
@@ -420,7 +458,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, item.Source == "nvd")
+		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, repairGuidance(item))
 		if err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
@@ -457,11 +495,21 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if kept := keptFlaggedClaims(flaggedYAML, cleanedYAML, item.URL, groundingResult.Findings, nil); len(kept) > 0 {
 			issues := make([]string, len(kept))
 			fields := make([]string, len(kept))
+			findings := make([]GroundingFinding, len(kept))
 			for i, claim := range kept {
-				issues[i], fields[i] = claim.Finding.Issue, claim.Field
+				issues[i], fields[i], findings[i] = claim.Finding.Issue, claim.Field, claim.Finding
 			}
-			p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
-			return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
+			// A repair that fixed the text and kept only flagged technique
+			// mappings leaves what code does without a model: those entries
+			// are deleted, and the recheck reads the result. Any other kept
+			// claim still ends the round here.
+			trimmed, mappings, removed := removeKeptUnsupportedTTPs(flaggedYAML, cleanedYAML, &GroundingResult{Findings: findings, Issues: issues})
+			if !removed {
+				p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
+				return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
+			}
+			cleanedYAML = trimmed
+			noteRemovedMappings("grounding_repair", mappings)
 		}
 		priorRepairDoS := state
 		state.BriefYAML, state.Issues = cleanedYAML, nil
@@ -478,11 +526,20 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 	if needsRecheck {
 		groundingDispatchStage = "grounding_recheck"
+		if !resumeGroundingRecheck {
+			// A completed repair is new checker input in the same reserved round.
+			state.clearGroundingRequest()
+		}
+		// Pin before the admission boundary too: a held recheck must resume the
+		// repaired input, not reconstruct an old initial-check scope.
+		if state.GroundingDeferredInputDigest == "" {
+			state.GroundingDeferredInputDigest = p.groundingInputDigest(state)
+			state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+		}
 		if err := p.checkPaidAdmission(); err != nil {
 			return err
 		}
-		checkCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: groundingDispatchStage}), "grounding:"+reservationToken+":"+p.acceptedGroundingDigest(state)+"/recheck")
-		groundingResult, err = p.grounding.Check(checkCtx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), p.groundingViewWithDoSSeverity(cleanedYAML, state))
+		groundingResult, err = p.checkGroundingRequest(ctx, &state, reservationToken, groundingDispatchStage, "recheck")
 		if err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
@@ -494,8 +551,11 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			groundingUnavailable = true
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
 		}
+		if !groundingResult.Grounded && settledInCode(groundingResult) {
+			groundingResult = &GroundingResult{Grounded: true}
+		}
 		if !groundingResult.Grounded {
-			state.GroundingDeferredReservation, state.GroundingDeferredStage = "", ""
+			state.clearDeferredGrounding()
 			groundingRoundComplete = true
 			if p.paidAdmissionClosed() {
 				state.Issues = groundingResult.Issues
@@ -738,16 +798,9 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 		cleanedYAML = repairedYAML
 		validationNotes = append(validationNotes, "hunt lead generated to cover source-supported TTPs")
 	}
-	reviewIssues := ValidatePublicationConsistency(cleanedYAML)
-	if len(reviewIssues) == 0 && p.autoPublish && p.publisher != nil {
-		if validator, ok := p.publisher.(interface{ ValidatePublication(string) error }); ok {
-			if err := validator.ValidatePublication(cleanedYAML); err != nil {
-				reviewIssues = append(reviewIssues, err.Error())
-			}
-		}
-	}
+	reviewIssues := p.editorialIssues(cleanedYAML)
 	for _, issue := range reviewIssues {
-		validationNotes = append(validationNotes, "editorial review: "+issue)
+		validationNotes = append(validationNotes, storage.EditorialHoldNotePrefix+issue)
 	}
 
 	var notesJSON string

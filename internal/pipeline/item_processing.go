@@ -159,7 +159,10 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				// Missing, changed, or ambiguous review falls through to the
 				// existing target-change path.
 			}
-			if p.processingKey(item) == state.EvidenceKey && targetMatches {
+			// Pending merge work retains its reserved round across target-only
+			// edits. Routing below still selects the current target, and the merge
+			// recomputes relevance and its applied delta before consuming a result.
+			if p.processingKey(item) == state.EvidenceKey && (targetMatches || state.pendingMerge()) {
 				if state.GroundingFailure != nil {
 					if state.GroundingFailure.Kind == sploitusPoCRecheckBudgetHold || state.GroundingFailure.Kind == cnaEndpointRecheckBudgetHold {
 						return durableGroundingHoldError{err: fmt.Errorf("%s", state.GroundingFailure.Detail)}

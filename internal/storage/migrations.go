@@ -93,6 +93,7 @@ func migrate(db *sql.DB) error {
 		CREATE TABLE IF NOT EXISTS draft_editorial_corrections (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			draft_id TEXT NOT NULL,
+			draft_status TEXT NOT NULL DEFAULT 'approved' CHECK(draft_status IN ('approved','pending')),
 			brief_id TEXT NOT NULL,
 			operator TEXT NOT NULL,
 			reason TEXT NOT NULL,
@@ -115,6 +116,17 @@ func migrate(db *sql.DB) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("creating editorial correction audit: %w", err)
+	}
+	// Prior supported corrections only accepted approved drafts. Adding this
+	// default records that existing contract without rewriting append-only rows.
+	var auditStatusColumn int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('draft_editorial_corrections') WHERE name='draft_status'`).Scan(&auditStatusColumn); err != nil {
+		return fmt.Errorf("checking editorial correction status migration: %w", err)
+	}
+	if auditStatusColumn == 0 {
+		if _, err := db.Exec(`ALTER TABLE draft_editorial_corrections ADD COLUMN draft_status TEXT NOT NULL DEFAULT 'approved' CHECK(draft_status IN ('approved','pending'))`); err != nil {
+			return fmt.Errorf("adding editorial correction status: %w", err)
+		}
 	}
 
 	// Add validation_notes column to existing databases. SQLite does not

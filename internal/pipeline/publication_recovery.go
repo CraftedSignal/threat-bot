@@ -40,11 +40,23 @@ func (p *Pipeline) recoverPublicationIntents() error {
 			return err
 		}
 		if draft == nil || draft.Status == storage.StatusRejected || draft.BriefYAML != intent.BriefYAML {
-			p.logger.Warn("discarding superseded publication intent", "draft_id", intent.DraftID)
-			if err := p.db.DeletePublicationIntent(intent.DraftID, intent.BriefYAML); err != nil {
-				return err
+			// The first publication of a pending draft is still owed when an
+			// update that queues nothing itself changed the draft: it follows
+			// the draft, and the gate below decides about the current content.
+			retargeted := false
+			if draft != nil && draft.Status == storage.StatusPending && intent.CompleteDraft {
+				if retargeted, err = p.db.RetargetPublicationIntent(intent.DraftID, intent.BriefYAML, draft.BriefYAML); err != nil {
+					return err
+				}
 			}
-			continue
+			if !retargeted {
+				p.logger.Warn("discarding superseded publication intent", "draft_id", intent.DraftID)
+				if err := p.db.DeletePublicationIntent(intent.DraftID, intent.BriefYAML); err != nil {
+					return err
+				}
+				continue
+			}
+			intent.BriefYAML = draft.BriefYAML
 		}
 		if validator, ok := p.publisher.(interface{ ValidatePublication(string) error }); ok {
 			if gateErr := validator.ValidatePublication(intent.BriefYAML); gateErr != nil {

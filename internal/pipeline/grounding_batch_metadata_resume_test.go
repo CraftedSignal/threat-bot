@@ -262,7 +262,10 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 					advance()
 					ctx, session := llm.WithStructuredBatch(ctx)
 					ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{SourceID: item.SourceID, Stage: "grounding"}), scope)
-					_, err := p.grounding.Check(ctx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), state.Extraction, state.BriefYAML), p.groundingViewWithDoSSeverity(state.BriefYAML, state))
+					// The request of the earlier release carries nothing added since.
+					earlier := *p.grounding
+					earlier.retained = true
+					_, err := earlier.Check(ctx, item.Title, p.groundingEvidence(sploitusGroundingItem(item), state.Extraction, state.BriefYAML), p.groundingViewWithDoSSeverity(state.BriefYAML, state))
 					var pending *llm.PendingBatchError
 					if !errors.As(err, &pending) {
 						t.Fatalf("old-scope fixture did not suspend: %v", err)

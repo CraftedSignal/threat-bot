@@ -211,13 +211,19 @@ const (
 	scopeGapUnmapped       = "The supplied primary record cannot be mapped safely to release-version ranges; verify the installed branch against current vendor guidance."
 	scopeGapNoFix          = "Do not infer a fixed release from these bounds; a fixed release may be reported when the supplied source explicitly states it for this product and CVE."
 	scopeGapNoFixLegacy    = "Do not infer a fixed release from this record."
+	scopeGapReasonGit      = "Git commit bounds"
+	scopeGapReasonFixMark  = "original_commit_for_fix markers"
+	scopeGapReasonDefault  = "defaultStatus=affected with version exceptions"
 	scopeGapReasonFallback = "status or bounds that require interpretation"
 	scopeGapReasonReleases = "exclusive bounds that name a release but are not plain version numbers"
 )
 
-// scopeGapEndings are the ways a machine-written scope gap ends, in this and
-// in earlier releases.
-var scopeGapEndings = []string{scopeGapUnmapped, scopeGapUnmapped + " " + scopeGapNoFix, scopeGapUnmapped + " " + scopeGapNoFixLegacy}
+// scopeGapReasons are the reasons a machine-written scope gap gives, and
+// scopeGapEndings the ways it ends, in this and in earlier releases.
+var (
+	scopeGapReasons = []string{scopeGapReasonGit, scopeGapReasonFixMark, scopeGapReasonDefault, scopeGapReasonFallback, scopeGapReasonReleases}
+	scopeGapEndings = []string{scopeGapUnmapped, scopeGapUnmapped + " " + scopeGapNoFix, scopeGapUnmapped + " " + scopeGapNoFixLegacy}
+)
 
 // scopeGapLine is what the record says now about one CVE and product of the
 // brief: text is the machine-written gap, and empty when the record maps to
@@ -227,13 +233,24 @@ type scopeGapLine struct {
 }
 
 // wrote reports whether a recorded gap is the pipeline's own line for the
-// scope, in any wording: it starts with the scope and ends as those lines do.
-// What somebody else wrote about the same product does neither.
+// scope, in any wording: the scope, reasons the pipeline gives, and one of its
+// endings, with nothing else. A line that adds words of its own is somebody
+// else's, also when it copies the sentence the pipeline prescribes, and so is
+// the line of a product whose name starts with this one's ("Widget: Agent").
 func (l scopeGapLine) wrote(recorded string) bool {
 	recorded = normalizePublicProse(recorded)
-	return strings.HasPrefix(recorded, normalizePublicProse(l.scope)) && slices.ContainsFunc(scopeGapEndings, func(ending string) bool {
-		return strings.HasSuffix(recorded, ending)
-	})
+	scope := normalizePublicProse(l.scope)
+	if len(recorded) < len(scope) || !strings.EqualFold(recorded[:len(scope)], scope) {
+		return false
+	}
+	for _, ending := range scopeGapEndings {
+		if reasons, ok := strings.CutSuffix(recorded[len(scope):], ". "+ending); ok {
+			return !slices.ContainsFunc(strings.Split(reasons, ", "), func(reason string) bool {
+				return !slices.Contains(scopeGapReasons, reason)
+			})
+		}
+	}
+	return false
 }
 
 func unresolvedPrimaryScopeGaps(primary primaryRecordFacts, products []string) []string {
@@ -307,13 +324,13 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 		for _, version := range entry.Versions {
 			switch strings.ToLower(strings.TrimSpace(version.VersionType)) {
 			case "git":
-				gap.reasons["Git commit bounds"] = true
+				gap.reasons[scopeGapReasonGit] = true
 			case "original_commit_for_fix":
-				gap.reasons["original_commit_for_fix markers"] = true
+				gap.reasons[scopeGapReasonFixMark] = true
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(entry.DefaultStatus), "affected") {
-			gap.reasons["defaultStatus=affected with version exceptions"] = true
+			gap.reasons[scopeGapReasonDefault] = true
 		}
 		if len(derivedReleaseFixes(entry, fact, primary)) == 0 {
 			gap.unfixed = true
@@ -327,8 +344,16 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 	lines := make([]scopeGapLine, 0, len(keys))
 	for _, key := range keys {
 		gap := byScope[key]
+		// Entries the evidence left out can be the ones that do not map or
+		// that state no fix. A record read in part therefore never loses its
+		// line, and its line never loses the warning.
+		partial := hasIncompleteAffectedForCVE(primary.Incomplete, gap.cve)
+		if partial && !gap.unmapped {
+			continue
+		}
 		line := scopeGapLine{scope: gap.cve + " / " + gap.product + ": "}
 		if gap.unmapped {
+			unfixed := gap.unfixed || partial
 			reasons := make([]string, 0, len(gap.reasons))
 			for reason := range gap.reasons {
 				reasons = append(reasons, reason)
@@ -336,12 +361,12 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 			slices.Sort(reasons)
 			if len(reasons) == 0 {
 				reasons = []string{scopeGapReasonFallback}
-			}
-			if !gap.unfixed {
-				reasons = []string{scopeGapReasonReleases}
+				if !unfixed {
+					reasons = []string{scopeGapReasonReleases}
+				}
 			}
 			line.text = line.scope + strings.Join(reasons, ", ") + ". " + scopeGapUnmapped
-			if gap.unfixed {
+			if unfixed {
 				line.text += " " + scopeGapNoFix
 			}
 		}
@@ -371,7 +396,7 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 	}
 	assessment, ok := doc["source_assessment"].(map[string]any)
 	prior := nonEmptyTrimmed(yamlStringList(assessment["gaps"]))
-	kept := make([]string, 0, len(prior)+len(lines))
+	kept := make([]string, 0, len(prior))
 	written := make([]bool, len(lines))
 	for _, recorded := range prior {
 		scope := slices.IndexFunc(lines, func(line scopeGapLine) bool { return line.wrote(recorded) })
@@ -394,6 +419,10 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 	}
 	if slices.Equal(kept, prior) {
 		return false
+	}
+	if len(kept) == 0 {
+		delete(assessment, "gaps")
+		return true
 	}
 	if !ok {
 		assessment = map[string]any{}

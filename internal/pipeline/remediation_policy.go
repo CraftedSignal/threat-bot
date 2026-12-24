@@ -24,9 +24,9 @@ type releaseBoundFix struct {
 // releaseLabel matches an upper bound that names a release with a qualifier
 // the range grammar has no place for. A qualifier is an abbreviation written
 // onto its number ("HF5", "SP3", "U3n", "R2.14", "Rel.160720") or the word
-// Build before its number, and the release's full version may follow in
-// brackets: "2026.4.1 HF5", "1.3.1 Build 261021 Rel.160720", "10.3 HF1
-// (10.3.0.105)". Those are the forms CVE records use. A word that stands by
+// Build before its number, and the release's full version, in numbers, may
+// follow in brackets: "2026.4.1 HF5", "1.3.1 Build 261021 Rel.160720", "10.3
+// HF1 (10.3.0.105)". Those are the forms CVE records use. A word that stands by
 // itself describes the bound instead ("6.2.0 onwards", "2.0 inclusive", "5.0
 // no fix") and is never read as part of a release.
 //
@@ -36,7 +36,7 @@ type releaseBoundFix struct {
 var (
 	releaseLabel = regexp.MustCompile(`(?i)^` + productVersionToken +
 		`(?: (?:build \d{1,8}|[a-z]{1,6}\.?\d{1,8}(?:\.\d{1,8}){0,3})[a-z]?){0,3}` +
-		`(?: \(` + productVersionToken + `\))?$`)
+		`(?: \(\d{1,8}(?:\.\d{1,8}){2,5}\))?$`)
 	orLater = regexp.MustCompile(`(?i)\s+or later$`)
 )
 

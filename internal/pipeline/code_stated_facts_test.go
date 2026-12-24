@@ -43,7 +43,9 @@ import (
 //   - the scope gap stops excusing the range on a product entry, or starts
 //     excusing a missing fixed release;
 //   - a gap line stays after its record maps to ranges, two lines speak for
-//     one scope, or a line somebody else wrote is removed.
+//     one scope, or a line somebody else wrote is removed;
+//   - a record read in part loses its line, or the warning in it, because the
+//     entries that need it were left out of the evidence.
 //
 // The bounds are the shapes CVE records use (a week of the public CVE list,
 // December 2026) on invented products.
@@ -172,6 +174,9 @@ func TestReleaseLabelBoundsDeriveTheFixedRelease(t *testing.T) {
 		"a list":                      {below("3.12.3, 3.15.0"), nil},
 		"two versions":                {below("2.0.50727.8990 AND 4.7.4152.0"), nil},
 		"a branch pattern":            {below("1.6.*"), nil},
+		"a platform in brackets":      {below("2.0 (64-bit)"), nil},
+		"a branch in brackets":        {below("5.0 (2.x)"), nil},
+		"a short version in brackets": {below("3.5 (3.4)"), nil},
 		"a label in brackets only":    {below("(10.3.0.105)"), nil},
 		"or later after a label":      {below("10.3 HF1 or later"), nil},
 		"or later and more":           {below("6.2.0.0 or later versions"), nil},
@@ -291,6 +296,36 @@ func TestScopeGapKeepsItsWarningWhenOneEntryStatesNoFix(t *testing.T) {
 	}
 }
 
+// The evidence can leave entries of a record out. What the pipeline did not
+// read may be the entry that does not map or that states no fix, so a line
+// recorded for the record stays, and keeps its warning.
+func TestScopeGapOfARecordReadInPartKeepsItsWarning(t *testing.T) {
+	const id = "CVE-2099-5002"
+	withheld := affectedFact(id, "Gadget Central", `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"3.0","lessThanOrEqual":"3.5 HF1","status":"affected","versionType":"custom"}]}`)
+	for name, tc := range map[string]struct {
+		entry string
+		gaps  []string
+		want  []string
+	}{
+		"the read entry maps":              {`{"product":"Gadget Central","versions":[{"version":"0","lessThan":"2.0","status":"affected"}]}`, []string{earlierGap}, []string{earlierGap}},
+		"the read entry names a release":   {labelledBound, []string{earlierGap}, []string{earlierGap}},
+		"a first line carries the warning": {labelledBound, nil, []string{earlierGap}},
+	} {
+		facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", tc.entry)}, Incomplete: []cnaSourceFact{withheld}}
+		raw, err := yaml.Marshal(map[string]any{"affected_products": []string{"Gadget Central"}, "source_assessment": map[string]any{"gaps": tc.gaps}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := injectAffectedRanges(string(raw), scraper.RawItem{Source: "nvd"}, facts)
+		if got := recordedGaps(t, updated); !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, tc.want)
+		}
+		if got := renderedProducts(t, updated); !slices.Equal(got, []string{"Gadget Central"}) {
+			t.Errorf("%s: a record read in part was given a range: %q", name, got)
+		}
+	}
+}
+
 // The pipeline writes one line per CVE and product, and that line says what
 // the record says now.
 func TestMachineScopeGapSaysWhatTheRecordSaysNow(t *testing.T) {
@@ -299,8 +334,13 @@ func TestMachineScopeGapSaysWhatTheRecordSaysNow(t *testing.T) {
 		separate = "Separate vendor limitation"
 		// Somebody else's words about the same scope, and the pipeline's own
 		// about a record this run did not read.
-		foreign  = id + " / Gadget Central: the vendor has not confirmed the affected builds."
-		otherCVE = "CVE-2099-5999 / Gadget Central: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
+		foreign = id + " / Gadget Central: the vendor has not confirmed the affected builds."
+		// The same author ends with the sentence the pipeline prescribes, and
+		// a product whose name starts with this product's name has its own gap.
+		foreignPrescribed = id + " / Gadget Central: the vendor has not confirmed whether the 8.x branch is affected. " + unmappedGap
+		otherProduct      = id + " / Gadget Central: Agent: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
+		otherSpelling     = "cve-2099-5002 / gadget central: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
+		otherCVE          = "CVE-2099-5999 / Gadget Central: status or bounds that require interpretation. " + unmappedGap + " " + noFixGap
 	)
 	oldest := strings.Replace(earlierGap, noFixGap, "Do not infer a fixed release from this record.", 1)
 	inject := func(t *testing.T, entry string, gaps ...string) []string {
@@ -321,15 +361,20 @@ func TestMachineScopeGapSaysWhatTheRecordSaysNow(t *testing.T) {
 		gaps  []string
 		want  []string
 	}{
-		"earlier wording is replaced in place":              {labelledBound, []string{earlierGap, separate}, []string{labelGap, separate}},
-		"oldest wording is replaced in place":               {labelledBound, []string{separate, oldest}, []string{separate, labelGap}},
-		"several wordings become one line":                  {labelledBound, []string{earlierGap, separate, oldest, labelGap}, []string{labelGap, separate}},
-		"a new gap goes last":                               {labelledBound, []string{separate}, []string{separate, labelGap}},
-		"a record that maps now loses its line":             {openBound, []string{earlierGap, separate}, []string{separate}},
-		"and every wording of it":                           {openBound, []string{oldest, separate, earlierGap}, []string{separate}},
-		"another author's line stays":                       {openBound, []string{foreign, separate}, []string{foreign, separate}},
-		"another record's line stays":                       {openBound, []string{otherCVE, earlierGap}, []string{otherCVE}},
-		"another author's line stays beside the pipeline's": {labelledBound, []string{foreign}, []string{foreign, labelGap}},
+		"earlier wording is replaced in place":                     {labelledBound, []string{earlierGap, separate}, []string{labelGap, separate}},
+		"oldest wording is replaced in place":                      {labelledBound, []string{separate, oldest}, []string{separate, labelGap}},
+		"several wordings become one line":                         {labelledBound, []string{earlierGap, separate, oldest, labelGap}, []string{labelGap, separate}},
+		"a new gap goes last":                                      {labelledBound, []string{separate}, []string{separate, labelGap}},
+		"a record that maps now loses its line":                    {openBound, []string{earlierGap, separate}, []string{separate}},
+		"and every wording of it":                                  {openBound, []string{oldest, separate, earlierGap}, []string{separate}},
+		"another author's line stays":                              {openBound, []string{foreign, separate}, []string{foreign, separate}},
+		"another record's line stays":                              {openBound, []string{otherCVE, earlierGap}, []string{otherCVE}},
+		"another author's line with the prescribed sentence stays": {openBound, []string{foreignPrescribed, earlierGap}, []string{foreignPrescribed}},
+		"another product's line stays":                             {openBound, []string{otherProduct, earlierGap}, []string{otherProduct}},
+		"a line in another spelling of the scope is the same line": {labelledBound, []string{otherSpelling, separate}, []string{labelGap, separate}},
+		"and goes with it when the record maps":                    {openBound, []string{otherSpelling, separate}, []string{separate}},
+		"the last gap takes the list with it":                      {openBound, []string{earlierGap}, nil},
+		"another author's line stays beside the pipeline's":        {labelledBound, []string{foreign}, []string{foreign, labelGap}},
 	} {
 		if got := inject(t, tc.entry, tc.gaps...); !slices.Equal(got, tc.want) {
 			t.Errorf("%s:\n got %q\nwant %q", name, got, tc.want)

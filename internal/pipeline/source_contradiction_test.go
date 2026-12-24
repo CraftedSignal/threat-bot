@@ -30,8 +30,10 @@ import (
 //   - the exception grows past scores and prerequisites. A record that names
 //     two fixed releases, or two version bounds, has one that is wrong, and a
 //     brief with the wrong one must stay blocked; so must a severity label and
-//     an exploitation status, which have rules of their own, and a fact the
-//     brief leaves out altogether;
+//     an exploitation status, which have rules of their own, a fact the brief
+//     leaves out altogether, the score or prerequisite of another CVE in the
+//     same source, a statement put in the mouth of an assessor who did not
+//     make it, and what an article says against the record;
 //   - a partial check is told: its report holds unsupported claims only, and
 //     an answer of another kind fails that check;
 //   - a check that an earlier release deferred is told: its stored answer is
@@ -64,7 +66,14 @@ func TestSourceContradictionIsReportedAsAMinorOmission(t *testing.T) {
 	if !strings.Contains(sourceContradictionCheck, `as kind "`+groundingKindOmission+`"`) {
 		t.Error("the instruction does not ask for the kind that never blocks a brief")
 	}
-	for _, kept := range []string{"Affected versions", "fixed releases", "exploitation status", "severity field", "does not state at all is still a material_omission"} {
+	for _, kept := range []string{
+		"only within the record of the CVE the brief speaks about",
+		"do not report the contradicting statement as material_omission",
+		"an article against the record",
+		"does not state at all is still a material_omission",
+		"that does not make it is an unsupported_claim",
+		"Affected versions", "fixed releases", "exploitation status", "severity field",
+	} {
 		if !strings.Contains(sourceContradictionCheck, kept) {
 			t.Errorf("the exception no longer leaves %q to the rules that block it", kept)
 		}

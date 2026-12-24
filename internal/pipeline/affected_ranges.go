@@ -292,6 +292,23 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 		// of those from which the release-bound rule derives no fixed release.
 		unmapped, unfixed bool
 	}
+	scopeKey := func(cve, product string) string {
+		return strings.ToUpper(cve) + "\x00" + scopeProductKey(product)
+	}
+	// withheld marks the scopes with an entry the evidence left out. An entry
+	// that names no product can belong to any scope of its CVE.
+	withheld := map[string]bool{}
+	for _, fact := range primary.Incomplete {
+		if fact.Kind != "affected" {
+			continue
+		}
+		var entry cnaAffectedEntry
+		product := strings.TrimSpace(fact.Product)
+		if product == "" && json.Unmarshal([]byte(fact.Text), &entry) == nil {
+			product = strings.TrimSpace(entry.Product)
+		}
+		withheld[scopeKey(fact.CVEID, product)] = true
+	}
 	byScope := map[string]*scopeGap{}
 	for _, fact := range primary.Included {
 		if fact.Kind != "affected" {
@@ -308,7 +325,7 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 		if fact.CVEID == "" || product == "" || len(products) > 0 && !namesOneBriefProduct(products, product) {
 			continue
 		}
-		key := strings.ToUpper(fact.CVEID) + "\x00" + scopeProductKey(product)
+		key := scopeKey(fact.CVEID, product)
 		gap := byScope[key]
 		if gap == nil {
 			gap = &scopeGap{cve: fact.CVEID, product: product, reasons: map[string]bool{}}
@@ -345,9 +362,9 @@ func primaryScopeGapLines(primary primaryRecordFacts, products []string) []scope
 	for _, key := range keys {
 		gap := byScope[key]
 		// Entries the evidence left out can be the ones that do not map or
-		// that state no fix. A record read in part therefore never loses its
+		// that state no fix. A scope read in part therefore never loses its
 		// line, and its line never loses the warning.
-		partial := hasIncompleteAffectedForCVE(primary.Incomplete, gap.cve)
+		partial := withheld[key] || withheld[scopeKey(gap.cve, "")]
 		if partial && !gap.unmapped {
 			continue
 		}
@@ -421,7 +438,12 @@ func addPrimaryScopeGaps(doc map[string]any, primary primaryRecordFacts) bool {
 		return false
 	}
 	if len(kept) == 0 {
+		// The list goes with its last line, and so does an assessment that
+		// held nothing else: the pipeline made it for the gap.
 		delete(assessment, "gaps")
+		if len(assessment) == 0 {
+			delete(doc, "source_assessment")
+		}
 		return true
 	}
 	if !ok {

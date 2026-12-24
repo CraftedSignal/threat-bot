@@ -191,8 +191,9 @@ func primaryScopeGapRecorded(issue groundingIssue, source string, doc map[string
 		}
 	}
 	assessment, _ := asStringMap(doc["source_assessment"])
+	gaps := yamlStringList(assessment["gaps"])
 	recorded := map[string]bool{}
-	for _, gap := range yamlStringList(assessment["gaps"]) {
+	for _, gap := range gaps {
 		recorded[normalizeForQuote(normalizePublicProse(gap))] = true
 	}
 	if len(recorded) == 0 {
@@ -207,8 +208,14 @@ func primaryScopeGapRecorded(issue groundingIssue, source string, doc map[string
 		}
 	}
 	products := nonEmptyTrimmed(yamlStringList(doc["affected_products"]))
-	for _, gap := range unresolvedPrimaryScopeGaps(primaryRecordFacts{Included: group}, products) {
-		if recorded[normalizeForQuote(normalizePublicProse(gap))] {
+	for _, line := range primaryScopeGapLines(primaryRecordFacts{Included: group}, products) {
+		if line.text == "" {
+			continue
+		}
+		// The brief records the limitation of this scope: in these words, or
+		// in the pipeline's words for a record whose evidence left entries
+		// out, which the quoted facts cannot show.
+		if recorded[normalizeForQuote(normalizePublicProse(line.text))] || slices.ContainsFunc(gaps, line.wrote) {
 			return quoted, true
 		}
 	}

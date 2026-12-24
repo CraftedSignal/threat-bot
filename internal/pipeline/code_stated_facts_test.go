@@ -298,21 +298,34 @@ func TestScopeGapKeepsItsWarningWhenOneEntryStatesNoFix(t *testing.T) {
 
 // The evidence can leave entries of a record out. What the pipeline did not
 // read may be the entry that does not map or that states no fix, so a line
-// recorded for the record stays, and keeps its warning.
+// recorded for the product stays, and keeps its warning. The checker's demand
+// for the range is still excused by that line, and an entry left out for
+// another product changes nothing for this one.
 func TestScopeGapOfARecordReadInPartKeepsItsWarning(t *testing.T) {
-	const id = "CVE-2099-5002"
-	withheld := affectedFact(id, "Gadget Central", `{"vendor":"Example","product":"Gadget Central","defaultStatus":"unaffected","versions":[{"version":"3.0","lessThanOrEqual":"3.5 HF1","status":"affected","versionType":"custom"}]}`)
+	const (
+		id      = "CVE-2099-5002"
+		mapping = `{"product":"Gadget Central","versions":[{"version":"0","lessThan":"2.0","status":"affected"}]}`
+		noFix   = `"defaultStatus":"unaffected","versions":[{"version":"3.0","lessThanOrEqual":"3.5 HF1","status":"affected","versionType":"custom"}]}`
+	)
+	sameProduct := affectedFact(id, "Gadget Central", `{"vendor":"Example","product":"Gadget Central",`+noFix)
+	otherProduct := affectedFact(id, "Other Thing", `{"vendor":"Example","product":"Other Thing",`+noFix)
+	unnamed := cnaSourceFact{CVEID: id, Kind: "affected", Text: `{"vendor":"Example",` + noFix}
 	for name, tc := range map[string]struct {
-		entry string
-		gaps  []string
-		want  []string
+		entry    string
+		withheld cnaSourceFact
+		gaps     []string
+		want     []string
+		product  string
 	}{
-		"the read entry maps":              {`{"product":"Gadget Central","versions":[{"version":"0","lessThan":"2.0","status":"affected"}]}`, []string{earlierGap}, []string{earlierGap}},
-		"the read entry names a release":   {labelledBound, []string{earlierGap}, []string{earlierGap}},
-		"a first line carries the warning": {labelledBound, nil, []string{earlierGap}},
+		"the read entry maps":                      {mapping, sameProduct, []string{earlierGap}, []string{earlierGap}, "Gadget Central"},
+		"the read entry names a release":           {labelledBound, sameProduct, []string{earlierGap}, []string{earlierGap}, "Gadget Central"},
+		"a first line carries the warning":         {labelledBound, sameProduct, nil, []string{earlierGap}, "Gadget Central"},
+		"an entry without a product name counts":   {labelledBound, unnamed, nil, []string{earlierGap}, "Gadget Central"},
+		"another product's entry leaves the label": {labelledBound, otherProduct, []string{earlierGap}, []string{labelGap}, "Gadget Central"},
+		"another product's entry leaves the range": {mapping, otherProduct, []string{earlierGap}, nil, "Gadget Central (< 2.0)"},
 	} {
-		facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", tc.entry)}, Incomplete: []cnaSourceFact{withheld}}
-		raw, err := yaml.Marshal(map[string]any{"affected_products": []string{"Gadget Central"}, "source_assessment": map[string]any{"gaps": tc.gaps}})
+		facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", tc.entry)}, Incomplete: []cnaSourceFact{tc.withheld}}
+		raw, err := yaml.Marshal(map[string]any{"affected_products": []string{"Gadget Central"}, "source_assessment": map[string]any{"likelihood": "likely", "gaps": tc.gaps}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -320,8 +333,22 @@ func TestScopeGapOfARecordReadInPartKeepsItsWarning(t *testing.T) {
 		if got := recordedGaps(t, updated); !slices.Equal(got, tc.want) {
 			t.Errorf("%s:\n got %q\nwant %q", name, got, tc.want)
 		}
-		if got := renderedProducts(t, updated); !slices.Equal(got, []string{"Gadget Central"}) {
-			t.Errorf("%s: a record read in part was given a range: %q", name, got)
+		if got := renderedProducts(t, updated); !slices.Equal(got, []string{tc.product}) {
+			t.Errorf("%s: product entries %q want %q", name, got, tc.product)
+		}
+		if tc.entry != labelledBound {
+			continue
+		}
+		// The quoted facts are the ones the evidence carried, so the checker
+		// cannot see that an entry was left out.
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(updated), &doc); err != nil {
+			t.Fatal(err)
+		}
+		quote, _ := json.Marshal(facts.Included[0])
+		issue := groundingIssue{Kind: groundingKindMaterialOmission, Field: "affected_products", Subject: "Gadget Central", SourceQuote: string(quote), Reason: "The brief lists Gadget Central without the version information of the primary evidence."}
+		if _, exempt := primaryScopeGapRecorded(issue, primarySource(primaryRecordFacts{Included: facts.Included}), doc); !exempt {
+			t.Errorf("%s: the recorded line no longer excuses the range a product entry cannot carry:\n%s", name, updated)
 		}
 	}
 }
@@ -355,6 +382,17 @@ func TestMachineScopeGapSaysWhatTheRecordSaysNow(t *testing.T) {
 			t.Fatalf("writing the gap is not idempotent:\n%s\n---\n%s", updated, twice)
 		}
 		return recordedGaps(t, updated)
+	}
+	// The list goes with its last line, and with it an assessment that held
+	// nothing else; other keys of the assessment stay.
+	facts := primaryRecordFacts{Included: []cnaSourceFact{affectedFact(id, "Gadget Central", openBound)}}
+	for assessment, want := range map[string]string{
+		"source_assessment:\n  gaps:\n    - \"" + earlierGap + "\"\n":                       "affected_products:\n    - Gadget Central (< 2.0.0)\n",
+		"source_assessment:\n  likelihood: likely\n  gaps:\n    - \"" + earlierGap + "\"\n": "affected_products:\n    - Gadget Central (< 2.0.0)\nsource_assessment:\n    likelihood: likely\n",
+	} {
+		if got := injectAffectedRanges("affected_products: [Gadget Central]\n"+assessment, scraper.RawItem{Source: "nvd"}, facts); got != want {
+			t.Errorf("a list emptied of its last gap:\n got %q\nwant %q", got, want)
+		}
 	}
 	for name, tc := range map[string]struct {
 		entry string

@@ -740,7 +740,7 @@ func (e *UngroundedBriefError) Error() string {
 // quarantineUngrounded records the terminal failure through the same durable
 // quarantine as malformed briefs and marks the item seen so it stops retrying.
 func (p *Pipeline) quarantineUngrounded(item scraper.RawItem, briefYAML string, cause *UngroundedBriefError) error {
-	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, briefYAML, cause.Error()); err != nil {
+	if err := p.quarantine(item, briefYAML, cause.Error()); err != nil {
 		return fmt.Errorf("persisting ungrounded brief quarantine: %w", err)
 	}
 	if err := p.markSeen(item); err != nil {

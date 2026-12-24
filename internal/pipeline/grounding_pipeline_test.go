@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -258,5 +259,14 @@ func TestPipelineQuarantinesAfterMaxGroundingAttempts(t *testing.T) {
 	}
 	if !strings.Contains(reason, "ungrounded after 1 attempts") {
 		t.Errorf("reason = %q", reason)
+	}
+	// The item is kept with its quarantine, so a replay does not depend on
+	// the source returning it again.
+	var kept scraper.RawItem
+	if raw, ok, err := db.KeptQuarantinedItem(item.SourceID); err != nil || !ok || json.Unmarshal([]byte(raw), &kept) != nil {
+		t.Fatalf("no readable copy of the quarantined item: ok=%v err=%v", ok, err)
+	}
+	if kept.SourceID != item.SourceID || kept.Source != item.Source || kept.Title != item.Title || !strings.HasPrefix(kept.Content, item.Content) || kept.SigmaRule == nil {
+		t.Errorf("kept item differs from the item the pipeline stopped on: %+v", kept)
 	}
 }

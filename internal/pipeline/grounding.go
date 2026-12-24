@@ -347,6 +347,9 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		// Keep the locally resolved evidence references restricted to source text.
 		prompt += "\n\nResolve an unambiguous cross-reference using its surrounding source context. A claim linked to a CVE by clear source context is supported; retain a finding when the link is ambiguous or the claim exceeds the source."
 	}
+	if completeness {
+		prompt += differingStatementsCheck
+	}
 	system := groundingClaimsSystem
 	schema := claimGroundingReportSchema
 	var refs []scopedGroundingEvidence
@@ -467,10 +470,28 @@ func (g *GroundingChecker) Repair(ctx context.Context, sourceTitle, sourceConten
 	return g.repair(ctx, sourceTitle, sourceContent, briefYAML, issues, "")
 }
 
-// repairGuidance is the part of a repair request that depends on the item:
-// rules its writer was given for this source, which a rewrite has to keep to.
+// differingStatementsCheck and differingStatementsRepair are the two halves of
+// one rule for a source that states a fact in more than one place and
+// differently: assessors score a CVE independently, and the title of a record,
+// its description and its CVSS vector do not always agree. The checker held
+// the brief to one of the statements, the repair replaced the brief's
+// statement with it, and the next check held the brief to the other. No
+// repair settles that, so the brief was given up. Now the checker asks for the
+// difference to be stated, and the repair states it.
+//
+// Both belong to the request. A system prompt identifies the processing
+// policy, and a change to one discards every candidate in flight.
+const (
+	differingStatementsCheck = "\n\nThe source can state one fact in more than one place and differently: each listed CVSS score is the assessment of the assessor on its line, and a title, a description, a CVSS vector and a version list can differ on a prerequisite, an attack vector or a range. A statement the brief gives together with the place that makes it is supported; another place that says otherwise does not contradict it. Never ask for one source statement to replace another. When the listed CVSS scores differ and the brief states a score without its assessor, or the places differ on authentication, privileges, user interaction, attack vector or affected versions and the brief gives one statement without the other, report it once as unsupported_claim: quote the brief's statement, name both source statements in reason, and ask for the assessor to be named or for both statements to be given, each with the place that makes it."
+
+	differingStatementsRepair = "\n\nWhere a blocker names two statements of the source that differ, give both and say which part of the source makes each: the assessor of a CVSS score, the title, the description, the CVSS vector, the version list. Do not replace one with the other."
+)
+
+// repairGuidance is the part of a repair request that follows the blockers:
+// the rule for statements that differ, and the rules the writer was given for
+// this source, which a rewrite has to keep to.
 func repairGuidance(item scraper.RawItem) string {
-	var guidance string
+	guidance := differingStatementsRepair
 	if item.Source == "nvd" {
 		guidance += "\n\n" + nvdAssemblyVersionConflictGuidance
 	}

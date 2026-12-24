@@ -22,6 +22,10 @@ type GroundingChecker struct {
 	llm       llm.Client
 	repairLLM llm.Client
 	logger    *slog.Logger
+	// retained marks a checker that recovers a check an earlier release
+	// deferred. The stored answer is found by the request that release sent,
+	// so the request takes nothing that was added since.
+	retained bool
 }
 
 // WithRepairClient selects an optional repair-only client. Fact checks keep
@@ -347,7 +351,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		// Keep the locally resolved evidence references restricted to source text.
 		prompt += "\n\nResolve an unambiguous cross-reference using its surrounding source context. A claim linked to a CVE by clear source context is supported; retain a finding when the link is ambiguous or the claim exceeds the source."
 	}
-	if completeness {
+	if completeness && !g.retained {
 		prompt += sourceContradictionCheck
 	}
 	system := groundingClaimsSystem
@@ -471,11 +475,12 @@ func (g *GroundingChecker) Repair(ctx context.Context, sourceTitle, sourceConten
 }
 
 // sourceContradictionCheck tells the check of a whole brief what to do with a
-// source that contradicts itself: assessors score a CVE independently, and the
-// title of a record, its description and its CVSS vector do not always agree.
-// The checker held the brief to one of the statements, the repair replaced
-// the brief's statement with it, and the next check held the brief to the
-// other. No repair settles that, so the brief was given up.
+// CVE record that contradicts itself: assessors score a CVE independently, and
+// the title of a record, its description and its CVSS vector do not always
+// agree on a prerequisite. The checker held the brief to one of the
+// statements, the repair replaced the brief's statement with it, and the next
+// check held the brief to the other. No repair settles that, so the brief was
+// given up.
 //
 // The contradiction is reported as a minor omission, the kind that is logged
 // and neither blocks the brief nor starts a repair. A blocking kind would not
@@ -483,9 +488,13 @@ func (g *GroundingChecker) Repair(ctx context.Context, sourceTitle, sourceConten
 // keptFlaggedClaims), and a material omission must quote a passage that names
 // its subject. The repair is told nothing, for the same reason.
 //
+// The exception covers scores and four prerequisites, and nothing else. Of two
+// fixed releases or two version bounds one is wrong, and a brief that takes
+// the wrong one has to stay blocked.
+//
 // The text belongs to the request. A system prompt identifies the processing
 // policy, and a change to one discards every candidate in flight.
-const sourceContradictionCheck = "\n\nTwo places of the source can contradict each other on one fact about the same CVE and product: assessors score a CVE independently, and a title, a description, a CVSS vector, a severity rating and a version list can disagree on a score, on authentication, privileges or user interaction, on the attack vector or on a version bound. When the brief states what one of those places states, that statement is supported: do not report it as unsupported_claim because another place contradicts it, and do not report the contradicting statement as material_omission. Report the contradiction once as kind \"" + groundingKindOmission + "\" and name both places in reason. Everything else is judged as the system instructions say: a statement that no place of the source makes is an unsupported_claim, a missing fact that nothing in the source contradicts is a material_omission, and nothing changes for exploitation status or fixed releases."
+const sourceContradictionCheck = "\n\nA CVE record can contradict itself, and its assessors can disagree: NVD, the CNA and CISA-ADP score a CVE independently, and the record's title, its description and its CVSS vector can disagree on authentication, privileges, user interaction or the attack vector. For these facts only: a CVSS score that one of the assessors gives is supported, and so is a statement about one of those four facts that the record's title, description or vector makes. Do not report it as unsupported_claim because another assessor or another part of the record says otherwise, and do not report the contradicting statement as material_omission. Report the contradiction once as kind \"" + groundingKindOmission + "\", with a reason that starts with \"Source contradiction:\" and names both parts. The exception ends there. It does not extend to other disagreements, such as an article against the record. A contradicted fact that the brief does not state at all is still a material_omission. A score or statement attributed to an assessor or a part of the record that does not make it is an unsupported_claim. Affected versions, fixed releases, exploitation status and the brief's severity field are judged as the system instructions say."
 
 // repairGuidance is the part of a repair request that depends on the item:
 // rules its writer was given for this source, which a rewrite has to keep to.

@@ -427,16 +427,24 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 	if !ok {
 		return nil, durableGroundingHoldError{err: fmt.Errorf("deferred grounding checker input changed; candidate retained for review")}
 	}
-	checker := p.grounding
-	if state.GroundingDeferredLegacy {
-		copy := *checker
-		copy.llm = llm.RecoverGroundingSequence(copy.llm)
-		checker = &copy
-	}
 	ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
-	return checker.Check(ctx, state.Item.Title,
+	return p.groundingCheckerFor(state).Check(ctx, state.Item.Title,
 		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
 		p.groundingViewWithDoSSeverity(state.BriefYAML, *state))
+}
+
+// groundingCheckerFor returns the checker for a candidate's whole-brief check.
+// A check that an earlier release deferred may only consume the answer stored
+// for the request that release sent: it never falls back to a new request,
+// and its request stays as it was.
+func (p *Pipeline) groundingCheckerFor(state *processingCandidate) *GroundingChecker {
+	if !state.GroundingDeferredLegacy {
+		return p.grounding
+	}
+	retained := *p.grounding
+	retained.llm = llm.RecoverGroundingSequence(retained.llm)
+	retained.retained = true
+	return &retained
 }
 
 func (p *Pipeline) acceptedGroundingCurrent(state processingCandidate) bool {

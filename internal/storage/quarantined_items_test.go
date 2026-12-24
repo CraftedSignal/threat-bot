@@ -15,7 +15,8 @@ import (
 //   - of two queued revisions the earlier one is kept;
 //   - an item that was never queued gets a copy, or gets no quarantine record;
 //   - a second quarantine of the item keeps the first copy because the record
-//     is kept;
+//     is kept, or keeps the time the first copy was stored, so the new copy
+//     expires early;
 //   - an editorial hold keeps no copy;
 //   - the record is written although the copy failed;
 //   - an expired copy is returned before it is pruned;
@@ -65,6 +66,18 @@ func TestKeptQuarantinedItem(t *testing.T) {
 		}
 	}
 
+	age := func(id string, d time.Duration) {
+		t.Helper()
+		exec(`UPDATE quarantined_items SET stored_at = ? WHERE source_id = ?`, time.Now().UTC().Add(-d), id)
+	}
+	rows := func(id string) (n int) {
+		t.Helper()
+		if err := db.db.QueryRow(`SELECT COUNT(*) FROM quarantined_items WHERE source_id = ?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
 	// The revision queued last by time wins, not the one inserted last.
 	queue("feed:a", "r1", `{"Content":"later"}`)
 	queue("feed:a", "r2", `{"Content":"earlier"}`)
@@ -80,9 +93,15 @@ func TestKeptQuarantinedItem(t *testing.T) {
 	wantRecord("feed:unqueued", true)
 	wantKept("feed:unqueued", "")
 
+	// A later quarantine replaces the copy and restarts its retention.
+	age("feed:a", quarantinedItemRetention-time.Hour)
 	queue("feed:a", "r3", `{"Content":"newest"}`)
 	quarantine("feed:a")
 	wantKept("feed:a", `{"Content":"newest"}`)
+	var restarted bool
+	if err := db.db.QueryRow(`SELECT stored_at >= ? FROM quarantined_items WHERE source_id = 'feed:a'`, time.Now().UTC().Add(-time.Minute)).Scan(&restarted); err != nil || !restarted {
+		t.Errorf("the copy of a later quarantine kept the time of the first: restarted=%v err=%v", restarted, err)
+	}
 
 	queue("feed:merge", "r1", `{"Content":"merge"}`)
 	if _, err := db.EnsureMergeReviewHold(MergeReviewHold{SourceID: "feed:merge", Source: "feed", Title: "title", RawOutput: "brief", Reason: "held", InputKey: "input", AttemptID: "attempt"}); err != nil {
@@ -98,17 +117,6 @@ func TestKeptQuarantinedItem(t *testing.T) {
 	wantRecord("feed:refused", false)
 	exec(`DROP TRIGGER refuse_copy`)
 
-	age := func(id string, d time.Duration) {
-		t.Helper()
-		exec(`UPDATE quarantined_items SET stored_at = ? WHERE source_id = ?`, time.Now().UTC().Add(-d), id)
-	}
-	rows := func(id string) (n int) {
-		t.Helper()
-		if err := db.db.QueryRow(`SELECT COUNT(*) FROM quarantined_items WHERE source_id = ?`, id).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
 	age("feed:a", quarantinedItemRetention+time.Hour)
 	age("feed:b", quarantinedItemRetention-time.Hour)
 	wantKept("feed:a", "")

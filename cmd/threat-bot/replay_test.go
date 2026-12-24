@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
+	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
 type polledSource struct {
@@ -32,6 +34,7 @@ type fetchedSource struct {
 	name    string
 	items   map[string]scraper.RawItem
 	fetched []string
+	err     error
 }
 
 func (s *fetchedSource) Name() string { return s.name }
@@ -48,9 +51,14 @@ func (s *fetchedSource) FetchItems(_ context.Context, sourceIDs []string) ([]scr
 			items = append(items, item)
 		}
 	}
-	return items, nil
+	return items, s.err
 }
 
+// What can go wrong in reading the IDs, and is tested here:
+//
+//   - duplicates, blank lines or surrounding space survive;
+//   - a flag written after an ID is taken as an ID, so the flags the operator
+//     meant are ignored: `replay ID --dry-run` then queues for real.
 func TestReadReplayIDs(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -68,6 +76,12 @@ func TestReadReplayIDs(t *testing.T) {
 				t.Fatalf("readReplayIDs = %q err=%v, want %q", got, err, tt.want)
 			}
 		})
+	}
+	for _, args := range [][]string{{"feed:a", "--dry-run"}, {"feed:a", " --kept-copy"}, {"feed:a", "-dry-run"}} {
+		got, err := readReplayIDs(args, strings.NewReader(""))
+		if err == nil || got != nil || !strings.Contains(err.Error(), "flags go before the source IDs") {
+			t.Errorf("readReplayIDs(%q) = %q err=%v, want the misplaced flag refused", args, got, err)
+		}
 	}
 }
 
@@ -139,6 +153,8 @@ func TestPlanReplay(t *testing.T) {
 //     stale copy is queued;
 //   - the same for a source that is not enabled;
 //   - a fetch error is not returned;
+//   - a source that fetches by ID failed, and its item is reported as not
+//     returned, as if the source had answered;
 //   - a kept item published before the cutoff is queued, and the runner then
 //     skips it without a word;
 //   - a copy that cannot be decoded, or that is another item's, is queued or
@@ -161,6 +177,7 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 	byID := &fetchedSource{name: "byid"}
 	runner.RegisterWithInterval(partial, time.Hour)
 	runner.RegisterWithInterval(byID, time.Hour)
+	runner.RegisterWithInterval(&fetchedSource{name: "byiddown", err: errors.New("lookup refused")}, time.Hour)
 	stored := map[string]string{
 		"feed:listed":   `{"SourceID":"feed:listed","Source":"feed","Content":"the kept copy"}`,
 		"feed:gone":     `{"SourceID":"feed:gone","Source":"feed","Content":"the kept copy","PublishedAt":"` + now.Add(-48*time.Hour).Format(time.RFC3339) + `"}`,
@@ -182,7 +199,7 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 		item, ok := stored[id]
 		return item, ok, nil
 	}
-	ids := []string{"feed:listed", "feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "down:held", "off:held", "feed:undated", "partial:listed", "partial:held", "byid:rejected"}
+	ids := []string{"feed:listed", "feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "down:held", "off:held", "feed:undated", "partial:listed", "partial:held", "byid:rejected", "byiddown:held"}
 	plan, err := planReplay(context.Background(), runner, ids, cutoff, kept)
 	for _, want := range []string{
 		"feed:garbled: decoding the kept copy",
@@ -190,6 +207,7 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 		"feed:failing: reading the kept copy: store unavailable",
 		"fetch refused",
 		"one feed failed",
+		"lookup refused",
 		"off: no enabled source",
 	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -220,7 +238,7 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 	if !slices.Equal(plan.missing, []string{"feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "byid:rejected"}) {
 		t.Errorf("missing %q, want every item with no usable copy or a final answer by ID", plan.missing)
 	}
-	if !slices.Equal(plan.unasked, []string{"down:held", "off:held", "partial:held"}) {
+	if !slices.Equal(plan.unasked, []string{"down:held", "off:held", "partial:held", "byiddown:held"}) {
 		t.Errorf("unasked %q, want the items whose source could not be asked", plan.unasked)
 	}
 	if !slices.Equal(lookups, []string{"feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "feed:undated"}) {
@@ -257,7 +275,7 @@ down: fetch refused
 		want    string
 	}{
 		{useKept: false, want: `queued 1 of 5 items for replay
-not listed by their source any more, but kept with their quarantine (add --kept-copy to replay the copy): 1
+not listed by their source any more, but kept with their quarantine (add --kept-copy before the IDs to replay the copy): 1
   feed:gone
 ` + rest},
 		{useKept: true, want: `queued 2 of 5 items for replay
@@ -270,5 +288,62 @@ of those, from the copy kept with their quarantine (their source no longer lists
 		if out.String() != tt.want {
 			t.Errorf("useKept=%v report:\n%s\nwant:\n%s", tt.useKept, out.String(), tt.want)
 		}
+	}
+}
+
+// What can go wrong in the command after its setup, and is tested here:
+//
+//   - a kept copy is queued without the flag, or is not offered;
+//   - the flag does not queue the copy, or the report does not say that the
+//     item came from it;
+//   - the copy is never looked up in the store;
+//   - the reason of a cleared quarantine is not printed;
+//   - a dry run queues something.
+func TestReplaySources(t *testing.T) {
+	const id = "feed:gone"
+	payload := `{"SourceID":"feed:gone","Source":"feed","Content":"the kept copy"}`
+	offered := "not listed by their source any more, but kept with their quarantine (add --kept-copy before the IDs to replay the copy): 1\n  feed:gone\n"
+	fromCopy := "of those, from the copy kept with their quarantine (their source no longer lists them): 1\n  feed:gone\n"
+	cleared := `cleared the quarantine of feed:gone: "held by grounding"` + "\n"
+	for _, tt := range []struct {
+		name            string
+		dryRun, useKept bool
+		want            string
+		queued          bool
+	}{
+		{name: "without the flag", want: "queued 0 of 1 items for replay\n" + offered},
+		{name: "with the flag", useKept: true, want: cleared + "queued 1 of 1 items for replay\n" + fromCopy, queued: true},
+		{name: "dry run", dryRun: true, useKept: true, want: "would queue 1 of 1 items for replay\n" + fromCopy},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := storage.Open(filepath.Join(t.TempDir(), "replay.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: id, Source: "feed", Revision: "r1", Payload: payload}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QuarantinePipelineItem(id, "feed", "title", "brief", "held by grounding"); err != nil {
+				t.Fatal(err)
+			}
+			runner := scraper.NewRunner(db, slog.New(slog.NewTextHandler(io.Discard, nil)), 14*24*time.Hour)
+			runner.RegisterWithInterval(&polledSource{name: "feed"}, time.Hour)
+
+			var out strings.Builder
+			if err := replaySources(context.Background(), db, runner, []string{id}, replayOptions{dryRun: tt.dryRun, useKept: tt.useKept}, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != tt.want {
+				t.Errorf("output:\n%s\nwant:\n%s", out.String(), tt.want)
+			}
+			pending, err := db.PendingReplays(time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if queued := len(pending) == 1 && strings.Contains(pending[0], "the kept copy"); queued != tt.queued || len(pending) > 1 {
+				t.Errorf("pending replays %q, want the copy queued: %v", pending, tt.queued)
+			}
+		})
 	}
 }

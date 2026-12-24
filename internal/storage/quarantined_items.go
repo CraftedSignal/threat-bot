@@ -42,7 +42,8 @@ func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 }
 
 // KeptQuarantinedItem returns the kept copy of a quarantined item, unless it
-// has outlived its retention and only awaits removal.
+// has outlived its retention and only awaits removal. The copy of an item that
+// was processed since without a quarantine is gone: see completeSeenRevision.
 func (d *DB) KeptQuarantinedItem(sourceID string) (string, bool, error) {
 	var itemJSON string
 	err := d.db.QueryRow(

@@ -32,7 +32,7 @@ const keptCopyFlag = "kept-copy"
 // The headings `sources replay` prints above its lists of source IDs.
 const (
 	replayKeptLabel    = "of those, from the copy kept with their quarantine (their source no longer lists them)"
-	replayOfferLabel   = "not listed by their source any more, but kept with their quarantine (add --" + keptCopyFlag + " to replay the copy)"
+	replayOfferLabel   = "not listed by their source any more, but kept with their quarantine (add --" + keptCopyFlag + " before the IDs to replay the copy)"
 	replayTooOldLabel  = "too old to replay (published before %s)"
 	replayMissingLabel = "not returned by their source"
 	replayUnaskedLabel = "their source could not be asked, so they were not replayed (see the fetch errors)"
@@ -178,7 +178,9 @@ func (plan *replayPlan) useKeptItem(id string, kept func(sourceID string) (strin
 }
 
 // readReplayIDs returns the source IDs given as arguments, or read one per
-// line from stdin when the only argument is "-". Duplicates are dropped.
+// line from stdin when the only argument is "-". Duplicates are dropped. An ID
+// that starts with "-" is refused: flag parsing stops at the first ID, so a
+// flag written after it would be ignored.
 func readReplayIDs(args []string, stdin io.Reader) ([]string, error) {
 	if len(args) == 1 && args[0] == "-" {
 		var lines []string
@@ -197,6 +199,9 @@ func readReplayIDs(args []string, stdin io.Reader) ([]string, error) {
 		id = strings.TrimSpace(id)
 		if id == "" || seen[id] {
 			continue
+		}
+		if strings.HasPrefix(id, "-") {
+			return nil, fmt.Errorf("%q is not a source ID: flags go before the source IDs", id)
 		}
 		seen[id] = true
 		ids = append(ids, id)
@@ -241,14 +246,32 @@ func runSourcesReplay(args []string) {
 	runner := scraper.NewRunner(db, logger, cfg.Pipeline.InitialLookback)
 	registerScrapers(runner, cfg, ghTokenFn, nil, logger)
 
+	if err := replaySources(context.Background(), db, runner, ids, replayOptions{dryRun: *dryRun, useKept: *useKept}, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "error %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// replayOptions are the flags of `sources replay`. They are named where they
+// are passed: two booleans in a row are swapped without a compiler noticing,
+// and a dry run would then queue the kept copies.
+type replayOptions struct {
+	dryRun  bool // report only, queue nothing
+	useKept bool // also queue the kept copies
+}
+
+// replaySources plans the replay of the requested items, queues it unless
+// opts.dryRun is set, and reports to w. Kept copies are queued only with
+// opts.useKept.
+func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, opts replayOptions, w io.Writer) error {
+	dryRun, useKept := opts.dryRun, opts.useKept
 	cutoff := time.Now().Add(-runner.Lookback())
-	plan, fetchErr := planReplay(context.Background(), runner, ids, cutoff, db.KeptQuarantinedItem)
-	if !*dryRun {
-		for _, item := range plan.items(*useKept) {
+	plan, fetchErr := planReplay(ctx, runner, ids, cutoff, db.KeptQuarantinedItem)
+	if !dryRun {
+		for _, item := range plan.items(useKept) {
 			itemJSON, err := json.Marshal(item)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "error encoding %s: %v\n", item.SourceID, err)
-				os.Exit(1)
+				return fmt.Errorf("encoding %s: %w", item.SourceID, err)
 			}
 			// The replay removes the item's quarantine record. Its reason is
 			// read first and printed once the replay is queued, so the
@@ -256,24 +279,23 @@ func runSourcesReplay(args []string) {
 			// text, so it is printed quoted.
 			reason, held, err := db.PipelineQuarantineReason(item.SourceID)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "error reading the quarantine of %s: %v\n", item.SourceID, err)
-				os.Exit(1)
+				return fmt.Errorf("reading the quarantine of %s: %w", item.SourceID, err)
 			}
 			if err := db.QueueReplay(item.Source, item.SourceID, string(itemJSON)); err != nil {
-				fmt.Fprintf(os.Stderr, "error queueing %s: %v\n", item.SourceID, err)
-				os.Exit(1)
+				return fmt.Errorf("queueing %s: %w", item.SourceID, err)
 			}
 			if held {
-				fmt.Printf("cleared the quarantine of %s: %q\n", item.SourceID, reason)
+				_, _ = fmt.Fprintf(w, "cleared the quarantine of %s: %q\n", item.SourceID, reason)
 			}
 		}
 	}
 
 	verb := "queued"
-	if *dryRun {
+	if dryRun {
 		verb = "would queue"
 	}
-	plan.report(os.Stdout, verb, len(ids), *useKept, cutoff, fetchErr)
+	plan.report(w, verb, len(ids), useKept, cutoff, fetchErr)
+	return nil
 }
 
 func printReplayIDs(w io.Writer, label string, ids []string) {

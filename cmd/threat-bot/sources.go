@@ -16,7 +16,7 @@ func runSources(args []string) {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "Usage: threat-bot sources reseed [--days N] [--source-id ID] <source>")
 		fmt.Fprintln(os.Stderr, "       threat-bot sources unbriefed-cves")
-		fmt.Fprintln(os.Stderr, "       threat-bot sources replay [--dry-run] <source-id>... (or - to read IDs from stdin)")
+		fmt.Fprintln(os.Stderr, "       threat-bot sources replay [--dry-run] [--kept-copy] <source-id>... (or - to read IDs from stdin)")
 		os.Exit(1)
 	}
 	sub := args[0]

@@ -23,6 +23,12 @@ import (
 //   - copies are never removed, or a copy is removed before its time;
 //   - the retention is much shorter or longer than the seven days promised;
 //   - a source review hold keeps no copy;
+//   - the copy is still returned once a replay of the item was processed, so
+//     a published item can be processed again, at once or after a reseed
+//     cleared its seen state;
+//   - the copy is not returned while a queued replay has not been processed,
+//     so a replay that is dropped loses the item for good;
+//   - a replay that is given up again loses the copy for good;
 //   - a copy outlives the processing of another revision of its item;
 //   - a copy is removed when its own revision is marked processed, as the
 //     give-up path does, or when another item is.
@@ -145,6 +151,36 @@ func TestKeptQuarantinedItem(t *testing.T) {
 	quarantine("feed:moved")
 	seen("feed:moved", "r2")
 	wantKept("feed:moved", `{"Content":"r2"}`)
+
+	// A copy lasts as long as its item can still need it. A queued replay
+	// leaves it, also when the service drops the replay unprocessed. A replay
+	// that is given up again keeps it, also without a queued revision. A
+	// replay that is processed ends it, and neither a reseed nor a later
+	// quarantine brings it back.
+	replay := func(id string) {
+		t.Helper()
+		if err := db.QueueReplay("feed", id, `{}`); err != nil {
+			t.Fatal(err)
+		}
+		exec(`DELETE FROM ingestion_candidates WHERE source_id = ?`, id)
+	}
+	queue("feed:replayed", "r1", `{"Content":"replayed"}`)
+	quarantine("feed:replayed")
+	seen("feed:replayed", "r1") // the give-up path
+	replay("feed:replayed")
+	wantKept("feed:replayed", `{"Content":"replayed"}`)
+	quarantine("feed:replayed") // given up again
+	seen("feed:replayed", "r1")
+	wantKept("feed:replayed", `{"Content":"replayed"}`)
+	replay("feed:replayed")
+	seen("feed:replayed", "r1") // processed this time
+	wantKept("feed:replayed", "")
+	if _, err := db.ReseedSource("feed", time.Time{}, "feed:replayed"); err != nil {
+		t.Fatal(err)
+	}
+	wantKept("feed:replayed", "")
+	quarantine("feed:replayed")
+	wantKept("feed:replayed", "")
 
 	const day = 24 * time.Hour
 	queue("feed:young", "r1", `{"Content":"young"}`)

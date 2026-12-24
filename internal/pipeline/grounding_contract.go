@@ -27,6 +27,13 @@ var versionOmissionFields = map[string]bool{
 	"action_plan":       true,
 }
 
+// productScopeFields are the fields that list what is affected. A fixed
+// release has no place in them, so an omission there asks for a range.
+var productScopeFields = map[string]bool{
+	"affected_products": true,
+	"affected_os":       true,
+}
+
 // versionDemandPattern recognises a finding whose missing fact is a version,
 // a version range, a fixed release or a patch level.
 var versionDemandPattern = regexp.MustCompile(`(?i)\bversion|\b(?:affected|vulnerable|fixed|patched|minimum|release)\s+(?:ranges?|releases?|builds?|firmware)\b|\bfixed\s+in\b|\bpatch[- ]?levels?\b|\bbuild\s+numbers?\b|\brelease\s+(?:branch(?:es)?|streams?|trains?)\b`)
@@ -165,7 +172,9 @@ func quotedPrimaryFact(quote string, facts []cnaSourceFact) (cnaSourceFact, bool
 // checker is told not to report that unavailable range again; this enforces
 // it. The gap is rebuilt with the same helper and grouping that added it, so
 // it matches only for the same CVE and product. A record from which the
-// release-bound rule derives a fixed release is never exempt.
+// release-bound rule derives a fixed release is never exempt, with one
+// exception: the range of a release label ("before 2026.4.1 HF5") on a
+// product entry, which is what the gap says the entry cannot carry.
 func primaryScopeGapRecorded(issue groundingIssue, source string, doc map[string]any) (cnaSourceFact, bool) {
 	facts := primaryEvidenceFacts(source)
 	quoted, ok := quotedPrimaryFact(issue.SourceQuote, facts)
@@ -173,12 +182,18 @@ func primaryScopeGapRecorded(issue groundingIssue, source string, doc map[string
 		return quoted, false
 	}
 	var entry cnaAffectedEntry
-	if json.Unmarshal([]byte(quoted.Text), &entry) != nil || len(entry.exclusiveReleaseBounds()) > 0 {
+	if json.Unmarshal([]byte(quoted.Text), &entry) != nil {
 		return quoted, false
 	}
+	if len(entry.exclusiveReleaseBounds()) > 0 {
+		if _, renderable := entry.ranges(); renderable || !productScopeFields[groundingFieldHead(issue.Field)] {
+			return quoted, false
+		}
+	}
 	assessment, _ := asStringMap(doc["source_assessment"])
+	gaps := yamlStringList(assessment["gaps"])
 	recorded := map[string]bool{}
-	for _, gap := range yamlStringList(assessment["gaps"]) {
+	for _, gap := range gaps {
 		recorded[normalizeForQuote(normalizePublicProse(gap))] = true
 	}
 	if len(recorded) == 0 {
@@ -193,8 +208,14 @@ func primaryScopeGapRecorded(issue groundingIssue, source string, doc map[string
 		}
 	}
 	products := nonEmptyTrimmed(yamlStringList(doc["affected_products"]))
-	for _, gap := range unresolvedPrimaryScopeGaps(primaryRecordFacts{Included: group}, products) {
-		if recorded[normalizeForQuote(normalizePublicProse(gap))] {
+	for _, line := range primaryScopeGapLines(primaryRecordFacts{Included: group}, products) {
+		if line.text == "" {
+			continue
+		}
+		// The brief records the limitation of this scope: in these words, or
+		// in the pipeline's words for a record whose evidence left entries
+		// out, which the quoted facts cannot show.
+		if recorded[normalizeForQuote(normalizePublicProse(line.text))] || slices.ContainsFunc(gaps, line.wrote) {
 			return quoted, true
 		}
 	}

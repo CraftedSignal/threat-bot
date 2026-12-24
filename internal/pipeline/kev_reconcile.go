@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"gopkg.in/yaml.v3"
 )
@@ -19,8 +20,9 @@ import (
 const KEVNotifyWithin = 7 * 24 * time.Hour
 
 // kevCatalogURL is the public evidence page a KEV-derived exploitation state
-// cites, the same URL CVE enrichment writes at publication.
-const kevCatalogURL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+// cites, the same URL CVE enrichment writes at publication and every KEV item
+// names.
+const kevCatalogURL = scraper.KEVCatalogURL
 
 // ExploitationReconcileOptions bounds one reconciliation pass.
 type ExploitationReconcileOptions struct {

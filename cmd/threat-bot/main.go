@@ -125,7 +125,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  bundle publish-stix       Regenerate validated immutable STIX releases and aliases")
 	fmt.Fprintln(os.Stderr, "  bundle retire-briefs      Atomically remove published duplicates while preserving a canonical brief")
 	fmt.Fprintln(os.Stderr, "  sources reseed [--days N] [--source-id ID] SOURCE  Re-queue source items for re-evaluation")
-	fmt.Fprintln(os.Stderr, "  sources replay [--dry-run] ID...  Fetch source items and queue them in SQLite; use - for stdin")
+	fmt.Fprintln(os.Stderr, "  sources replay [--dry-run] [--kept-copy] ID...  Fetch source items and queue them in SQLite; use - for stdin")
 	fmt.Fprintln(os.Stderr, "  bundle drift     Inspect segment identity drift (network)")
 	fmt.Fprintln(os.Stderr, "  bundle enrich-vendors  Enrich missing vendor fields (provider calls; may publish)")
 	fmt.Fprintln(os.Stderr, "  efficiency [--since 24h]  Report retries and batch recovery state; explicit recovery flags mutate SQLite")

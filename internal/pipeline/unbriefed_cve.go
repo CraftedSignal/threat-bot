@@ -246,7 +246,7 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	}
 	var held []storage.IndexedDraft
 	for _, d := range drafts {
-		if !briefCVEIDs(parseBriefFrontmatter(d.BriefYAML))[cve] {
+		if !briefListsCVE(d.BriefYAML, cve) {
 			continue
 		}
 		if d.Status == storage.StatusApproved {

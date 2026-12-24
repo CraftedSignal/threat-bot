@@ -798,16 +798,9 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 		cleanedYAML = repairedYAML
 		validationNotes = append(validationNotes, "hunt lead generated to cover source-supported TTPs")
 	}
-	reviewIssues := ValidatePublicationConsistency(cleanedYAML)
-	if len(reviewIssues) == 0 && p.autoPublish && p.publisher != nil {
-		if validator, ok := p.publisher.(interface{ ValidatePublication(string) error }); ok {
-			if err := validator.ValidatePublication(cleanedYAML); err != nil {
-				reviewIssues = append(reviewIssues, err.Error())
-			}
-		}
-	}
+	reviewIssues := p.editorialIssues(cleanedYAML)
 	for _, issue := range reviewIssues {
-		validationNotes = append(validationNotes, "editorial review: "+issue)
+		validationNotes = append(validationNotes, storage.EditorialHoldNotePrefix+issue)
 	}
 
 	var notesJSON string

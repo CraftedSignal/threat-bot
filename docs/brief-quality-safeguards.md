@@ -24,6 +24,16 @@ Canonical product names remain separate from affected-version qualifiers.
 The deterministic narrative and action-plan checks live in `pkg/publicfeed` so
 pipeline decisions and public-feed validation use the same readiness contract.
 
+A new brief these checks object to is stored as a pending draft with an
+`editorial review: ...` note. Each processing cycle reads the held drafts of the
+last week again and publishes those the current checks no longer object to,
+oldest first and at most one flush batch per cycle; the note becomes
+`editorial review cleared: ...`. A corrected check or a later source merge
+therefore releases its drafts without a manual approval. An older draft, a draft
+an operator corrected with `drafts correct-pending`, a draft that was approved
+before, and a draft whose CVE an approved brief already lists stay with the
+operator.
+
 Source-derived version scopes require product-specific attribution. Ambiguous
 branches and dependency ranges are not copied to another product. Repair-rejected
 scope cannot be reintroduced by later deterministic/CPE enrichment. Severity

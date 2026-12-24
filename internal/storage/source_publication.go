@@ -57,7 +57,7 @@ func (d *DB) HoldPublicationIntent(id, payload, reason string) error {
 	if _, err = tx.Exec(`INSERT INTO pipeline_quarantine(source_id,source,title,raw_output,error_message,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET raw_output=excluded.raw_output,error_message=excluded.error_message,created_at=excluded.created_at`, "publication:"+id, source, title, payload, "publication requires editorial review: "+reason, time.Now().UTC()); err != nil {
 		return err
 	}
-	notes, _ := json.Marshal([]string{"editorial review: " + reason})
+	notes, _ := json.Marshal([]string{EditorialHoldNotePrefix + reason})
 	if _, err = tx.Exec("UPDATE drafts SET status=?,validation_notes=? WHERE id=? AND brief_yaml=?", StatusPending, string(notes), id, payload); err != nil {
 		return err
 	}

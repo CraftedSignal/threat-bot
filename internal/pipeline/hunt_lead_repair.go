@@ -136,13 +136,19 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 	return repaired, true
 }
 
-// huntLeadGroundingView is the grounding view of what the repair wrote and
-// nothing else: the hunt leads, without their technique. The brief's title
-// and its technique mapping were judged with the whole brief, against the CVE
-// record as well as the item, and a lead's technique is one of the brief's
-// own. Shown here, they were judged a second time against the item's text
-// alone, and a sound lead was thrown away for a title it did not write. The
-// rest of the enriched brief carries fields the pipeline added
+// huntLeadGroundingView is the grounding view of the text the repair wrote
+// and nothing else: the hunt leads, without their technique.
+//
+// The brief's title was judged with the whole brief, against the CVE record as
+// well as the item. Shown here, it was judged a second time against the item's
+// text alone, and a sound lead was thrown away because the title names a
+// vendor that only the record names. A lead's technique is the model's choice
+// among the brief's own techniques, and code refuses any other. Shown here, the
+// brief's mapping was disputed a second time, without the evidence the brief
+// gives for it. Which of the brief's techniques a lead is filed under is not
+// judged by any check.
+//
+// The rest of the enriched brief carries fields the pipeline added
 // deterministically (CVE data, references, severity), which are not in the
 // source text and would fail a whole-brief check even though the repair did
 // not write them.

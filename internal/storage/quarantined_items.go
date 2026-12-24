@@ -41,19 +41,13 @@ func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 	return nil
 }
 
-// KeptQuarantinedItem returns the kept copy of an item that is quarantined, or
-// whose replay has not been processed yet, unless the copy has outlived its
-// retention and only awaits removal. A queued replay deletes the quarantine
-// record and the seen state of its item, and processing marks the item seen
-// again: from then on the item may be published, and its copy is not returned
-// unless the item is quarantined once more. A replay the service dropped
-// unprocessed leaves the copy on offer.
+// KeptQuarantinedItem returns the kept copy of a quarantined item, unless it
+// has outlived its retention and only awaits removal. The copy of an item that
+// was processed since without a quarantine is gone: see completeSeenRevision.
 func (d *DB) KeptQuarantinedItem(sourceID string) (string, bool, error) {
 	var itemJSON string
 	err := d.db.QueryRow(
-		`SELECT item_json FROM quarantined_items q WHERE source_id = ? AND stored_at >= ?
-		 AND (EXISTS (SELECT 1 FROM pipeline_quarantine p WHERE p.source_id = q.source_id)
-		      OR NOT EXISTS (SELECT 1 FROM seen_items s WHERE s.source_id = q.source_id))`,
+		`SELECT item_json FROM quarantined_items WHERE source_id = ? AND stored_at >= ?`,
 		sourceID, time.Now().UTC().Add(-quarantinedItemRetention),
 	).Scan(&itemJSON)
 	if err == sql.ErrNoRows {

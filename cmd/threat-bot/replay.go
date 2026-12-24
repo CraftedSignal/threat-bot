@@ -246,15 +246,25 @@ func runSourcesReplay(args []string) {
 	runner := scraper.NewRunner(db, logger, cfg.Pipeline.InitialLookback)
 	registerScrapers(runner, cfg, ghTokenFn, nil, logger)
 
-	if err := replaySources(context.Background(), db, runner, ids, *dryRun, *useKept, os.Stdout); err != nil {
+	if err := replaySources(context.Background(), db, runner, ids, replayOptions{dryRun: *dryRun, useKept: *useKept}, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "error %v\n", err)
 		os.Exit(1)
 	}
 }
 
+// replayOptions are the flags of `sources replay`. They are named where they
+// are passed: two booleans in a row are swapped without a compiler noticing,
+// and a dry run would then queue the kept copies.
+type replayOptions struct {
+	dryRun  bool // report only, queue nothing
+	useKept bool // also queue the kept copies
+}
+
 // replaySources plans the replay of the requested items, queues it unless
-// dryRun is set, and reports to w. Kept copies are queued only with useKept.
-func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, dryRun, useKept bool, w io.Writer) error {
+// opts.dryRun is set, and reports to w. Kept copies are queued only with
+// opts.useKept.
+func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, opts replayOptions, w io.Writer) error {
+	dryRun, useKept := opts.dryRun, opts.useKept
 	cutoff := time.Now().Add(-runner.Lookback())
 	plan, fetchErr := planReplay(ctx, runner, ids, cutoff, db.KeptQuarantinedItem)
 	if !dryRun {

@@ -331,7 +331,7 @@ func TestReplaySources(t *testing.T) {
 			runner.RegisterWithInterval(&polledSource{name: "feed"}, time.Hour)
 
 			var out strings.Builder
-			if err := replaySources(context.Background(), db, runner, []string{id}, tt.dryRun, tt.useKept, &out); err != nil {
+			if err := replaySources(context.Background(), db, runner, []string{id}, replayOptions{dryRun: tt.dryRun, useKept: tt.useKept}, &out); err != nil {
 				t.Fatal(err)
 			}
 			if out.String() != tt.want {

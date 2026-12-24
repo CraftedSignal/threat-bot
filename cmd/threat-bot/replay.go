@@ -161,7 +161,9 @@ func runSourcesReplay(args []string) {
 				os.Exit(1)
 			}
 			// The replay removes the item's quarantine record. Its reason is
-			// printed first, so the operator's transcript keeps it.
+			// read first and printed once the replay is queued, so the
+			// operator's transcript keeps it. The reason can carry model-written
+			// text, so it is printed quoted.
 			reason, held, err := db.PipelineQuarantineReason(item.SourceID)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error reading the quarantine of %s: %v\n", item.SourceID, err)
@@ -172,7 +174,7 @@ func runSourcesReplay(args []string) {
 				os.Exit(1)
 			}
 			if held {
-				fmt.Printf("cleared the quarantine of %s: %s\n", item.SourceID, strings.Join(strings.Fields(reason), " "))
+				fmt.Printf("cleared the quarantine of %s: %q\n", item.SourceID, reason)
 			}
 		}
 	}

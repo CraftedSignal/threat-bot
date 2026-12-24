@@ -50,10 +50,13 @@ const (
  LEFT JOIN processing_checkpoints k ON k.source_id=c.source_id
  WHERE c.queued_at>=? AND NOT EXISTS (SELECT 1 FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=c.source_id AND r.revision=c.revision)
  ORDER BY c.queued_at DESC LIMIT ?`
-	// evidenceReplaySQL lists the items an operator queued for replay that the
-	// replay source has not handed back yet. A replay clears the item's other
-	// rows, so without this the item would be missing until it is fetched again.
-	evidenceReplaySQL     = `SELECT source_id,source,queued_at,item_json FROM replay_items WHERE queued_at>=? ORDER BY queued_at DESC LIMIT ?`
+	// evidenceReplaySQL lists the items an operator queued for replay that are
+	// not finished again. A replay clears the item's other rows, so without
+	// this the item would be missing until it is fetched again. A finished
+	// item keeps its row here until the replay source next polls, so it is
+	// left out the way that prune leaves it out. The table is small and has no
+	// time index.
+	evidenceReplaySQL     = `SELECT source_id,source,queued_at,item_json FROM replay_items WHERE queued_at>=? AND source_id NOT IN (SELECT source_id FROM seen_items) ORDER BY queued_at DESC LIMIT ?`
 	evidenceQuarantineSQL = `SELECT source_id,source,created_at,IFNULL(title,''),raw_output FROM pipeline_quarantine WHERE created_at>=? ORDER BY created_at DESC LIMIT ?`
 	evidenceSeenSQL       = `SELECT source_id,source,seen_at,IFNULL(title,'') FROM seen_items WHERE seen_at>=? ORDER BY seen_at DESC LIMIT ?`
 	indexedDraftsSQL      = `SELECT DISTINCT dr.id,dr.status,dr.created_at,dr.brief_yaml FROM content_index c JOIN drafts dr ON dr.id=c.draft_id WHERE c.cve_id=? AND dr.status<>? ORDER BY dr.status,dr.created_at,dr.id LIMIT ?`

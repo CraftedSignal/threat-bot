@@ -510,10 +510,9 @@ func TestUnbriefedCVE_ReplayResetsTheQuarantine(t *testing.T) { // j
 		t.Fatalf("the replay of one item removed the quarantine of another: %v %v", ok, err)
 	}
 
-	f.reject("c1", "src-c", testCVE+" three")                               // the replayed item finished without a brief
-	if _, err := f.db.PendingReplays(f.start.Add(-time.Hour)); err != nil { // the replay source drops what was seen again
-		t.Fatal(err)
-	}
+	// The replayed item finished without a brief. Its replay row stays until
+	// the replay source next polls, and must not keep it counted as queued.
+	f.reject("c1", "src-c", testCVE+" three")
 	if got := states("after the replay finished"); !strings.Contains(got, "distinct_sources=4 items=4") || !strings.HasSuffix(got, "item_states=quarantined=1 seen=3") {
 		t.Fatalf("an item that was replayed and finished does not count as finished: %s", got)
 	}

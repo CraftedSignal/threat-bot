@@ -2,10 +2,13 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"gopkg.in/yaml.v3"
 )
@@ -30,14 +33,57 @@ type huntLeadRepairResult struct {
 	HuntLeads []huntLeadSuggestion `json:"hunt_leads"`
 }
 
+// huntLeadGeneratedNote is the validation note of a draft whose hunt lead a
+// model wrote after the brief was assembled.
+const huntLeadGeneratedNote = "hunt lead generated to cover source-supported TTPs"
+
+// huntLeadEvidence is the text a hunt lead is written from and checked
+// against: a source item while its brief is assembled, and the brief itself
+// once the item is gone (see briefHuntLeadEvidence).
+type huntLeadEvidence struct {
+	subject slog.Attr // names the item or the draft in the log
+	title   string
+	written string // what the writer reads, under the title
+	checked string // what the lead is checked against, under the title
+	url     string // the item's own URL, when the evidence is an item
+}
+
+func itemHuntLeadEvidence(item scraper.RawItem) huntLeadEvidence {
+	return huntLeadEvidence{subject: slog.String("source_id", item.SourceID), title: item.Title, written: item.Content, checked: groundingSource(item), url: item.URL}
+}
+
+// huntLeadOutcome is the result of one attempt to give a brief a hunt lead.
+// The brief is changed only by huntLeadAdded.
+type huntLeadOutcome int
+
+const (
+	huntLeadAdded    huntLeadOutcome = iota // the brief carries a grounded lead now
+	huntLeadRejected                        // the brief needs no lead, or no usable, grounded lead came back
+	huntLeadNotAsked                        // the attempt was not made: paid work is deferred or the run is stopping
+)
+
+// huntLeadFailure tells an attempt that was not made from one that failed. The
+// difference matters to a caller that counts attempts.
+func huntLeadFailure(ctx context.Context, err error) huntLeadOutcome {
+	if errors.Is(err, paidadmission.ErrDeferred) || ctx.Err() != nil {
+		return huntLeadNotAsked
+	}
+	return huntLeadRejected
+}
+
 // repairMissingHuntLead makes one attempt to give a brief that names TTPs but
 // has no rule or hunt lead a hunt lead covering them. It reports whether the
 // brief was changed. Any failure leaves the brief as it was, so the caller
 // holds it for review as before; there is no second attempt.
 func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
+	repaired, outcome := p.writeHuntLead(ctx, itemHuntLeadEvidence(item), briefYAML)
+	return repaired, outcome == huntLeadAdded
+}
+
+func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (string, huntLeadOutcome) {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil || !lacksDetectionCoverage(brief) {
-		return briefYAML, false
+		return briefYAML, huntLeadRejected
 	}
 
 	techniques := map[string]bool{}
@@ -55,7 +101,7 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 		listed = append(listed, fmt.Sprintf("- %s: %s (evidence: %s)", id, publicationString(ttp["technique_name"]), publicationString(ttp["evidence"])))
 	}
 
-	source := item.Title + "\n\n" + item.Content
+	source := evidence.title + "\n\n" + evidence.written
 	if len(source) > maxSourceLen {
 		source = truncateUTF8(source, maxSourceLen)
 	}
@@ -63,8 +109,8 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 
 	var result huntLeadRepairResult
 	if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_repair"}), prompt, huntLeadRepairSystem, &result); err != nil {
-		p.logger.Info("hunt lead repair unavailable; holding brief for review", "source_id", item.SourceID, "error", err)
-		return briefYAML, false
+		p.logger.Info("hunt lead repair unavailable; holding brief for review", evidence.subject, "error", err)
+		return briefYAML, huntLeadFailure(ctx, err)
 	}
 
 	var leads []any
@@ -84,8 +130,8 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 		leads = append(leads, lead)
 	}
 	if len(leads) == 0 {
-		p.logger.Info("hunt lead repair produced no lead covering the TTPs; holding brief for review", "source_id", item.SourceID)
-		return briefYAML, false
+		p.logger.Info("hunt lead repair produced no lead covering the TTPs; holding brief for review", evidence.subject)
+		return briefYAML, huntLeadRejected
 	}
 
 	plan, _ := asStringMap(brief["action_plan"])
@@ -96,14 +142,14 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 	brief["action_plan"] = plan
 	encoded, err := yaml.Marshal(brief)
 	if err != nil {
-		return briefYAML, false
+		return briefYAML, huntLeadRejected
 	}
 	validated, _, err := p.validator.Validate(string(encoded))
 	if err != nil || lacksDetectionCoverageYAML(validated) {
-		p.logger.Info("hunt lead repair did not validate; holding brief for review", "source_id", item.SourceID)
-		return briefYAML, false
+		p.logger.Info("hunt lead repair did not validate; holding brief for review", evidence.subject)
+		return briefYAML, huntLeadRejected
 	}
-	return validated, true
+	return validated, huntLeadAdded
 }
 
 func lacksDetectionCoverageYAML(briefYAML string) bool {
@@ -120,20 +166,28 @@ func lacksDetectionCoverageYAML(briefYAML string) bool {
 // unless it is grounded. When the check fails or errors, the brief is returned
 // exactly as it was and is held for review.
 func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
-	repaired, ok := p.repairMissingHuntLead(ctx, item, briefYAML)
-	if !ok {
-		return briefYAML, false
+	repaired, outcome := p.writeGroundedHuntLead(ctx, itemHuntLeadEvidence(item), briefYAML)
+	return repaired, outcome == huntLeadAdded
+}
+
+func (p *Pipeline) writeGroundedHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (string, huntLeadOutcome) {
+	repaired, outcome := p.writeHuntLead(ctx, evidence, briefYAML)
+	if outcome != huntLeadAdded {
+		return briefYAML, outcome
 	}
-	result, err := p.grounding.checkClaims(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_grounding"}), item.Title, groundingSource(item), huntLeadGroundingView(repaired, item.URL))
+	result, err := p.grounding.checkClaims(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_grounding"}), evidence.title, evidence.checked, huntLeadGroundingView(repaired, evidence.url))
 	if err != nil || !result.Grounded {
 		var issues []string
 		if result != nil {
 			issues = result.Issues
 		}
-		p.logger.Info("hunt lead repair not grounded; holding brief for review", "source_id", item.SourceID, "error", err, "issues", issues)
-		return briefYAML, false
+		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "error", err, "issues", issues)
+		if err != nil {
+			return briefYAML, huntLeadFailure(ctx, err)
+		}
+		return briefYAML, huntLeadRejected
 	}
-	return repaired, true
+	return repaired, huntLeadAdded
 }
 
 // huntLeadGroundingView is the grounding view of the text the repair wrote

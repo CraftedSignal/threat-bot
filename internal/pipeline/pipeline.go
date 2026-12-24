@@ -51,6 +51,7 @@ type BriefRetirementPublisher interface {
 type Pipeline struct {
 	admission              *paidadmission.Gate
 	beforePaidWork         func(context.Context) error
+	build                  string
 	db                     *storage.DB
 	dedup                  *Deduplicator
 	quality                *QualityGate
@@ -100,8 +101,12 @@ type Pipeline struct {
 }
 
 type Config struct {
-	PaidAdmission    *paidadmission.Gate
-	BeforePaidWork   func(context.Context) error
+	PaidAdmission  *paidadmission.Gate
+	BeforePaidWork func(context.Context) error
+	// Build names the running build. A held draft is asked for its hunt lead
+	// again once per build, so each release that changes how a lead is written
+	// or checked reaches the drafts an earlier one held.
+	Build            string
 	DB               *storage.DB
 	LLMClient        llm.Client // main model for brief assembly
 	RepairLLMClient  llm.Client // optional dedicated grounding repair model
@@ -321,6 +326,7 @@ func New(cfg Config) *Pipeline {
 	return &Pipeline{
 		admission:              cfg.PaidAdmission,
 		beforePaidWork:         cfg.BeforePaidWork,
+		build:                  cfg.Build,
 		db:                     cfg.DB,
 		dedup:                  NewDeduplicator(cfg.DB, cfg.Logger),
 		quality:                NewQualityGateWithFallback(qualityClient, qualityFallback, cfg.QualityThreshold, cfg.Logger),
@@ -395,6 +401,9 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 			}
 			return err
 		}
+	}
+	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
+		p.logger.Error("asking again for the hunt leads of held drafts failed", "error", err)
 	}
 	published := 0
 	for start := 0; start < len(items); start += prefetchChunkSize {

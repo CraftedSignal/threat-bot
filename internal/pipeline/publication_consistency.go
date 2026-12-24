@@ -83,7 +83,7 @@ func ValidatePublicationConsistency(rawYAML string) []string {
 	// happened without giving them a way to look for it.
 	ttps := briefTTPs(brief)
 	if lacksDetectionCoverage(brief) {
-		issues = append(issues, "source-supported TTPs require at least one grounded detection rule or hunt lead")
+		issues = append(issues, missingDetectionCoverageFinding)
 	}
 
 	for _, entry := range ttps {
@@ -310,6 +310,10 @@ func briefTTPs(brief map[string]any) []any {
 	}
 	return ttps
 }
+
+// missingDetectionCoverageFinding is the finding of a brief that names TTPs
+// and offers neither a rule nor a hunt lead to look for them.
+const missingDetectionCoverageFinding = "source-supported TTPs require at least one grounded detection rule or hunt lead"
 
 // lacksDetectionCoverage reports whether a brief names TTPs but offers neither
 // a rule nor a hunt lead to look for them.

@@ -31,9 +31,25 @@ oldest first and at most one flush batch per cycle; the note becomes
 `editorial review cleared: ...`. A corrected check or a later source merge
 therefore releases its drafts without a manual approval. An older draft, a draft
 an operator corrected with `drafts correct-pending`, a draft that was approved
-before, and a draft whose CVE another brief already carries (an approved one,
-or a pending one that is public or about to be) stay with the operator; of two
-drafts about one CVE that are only held, the older is released.
+before, a draft with a source whose later revision the pipeline has not finished,
+and a draft whose CVE another brief already carries (an approved one, or a
+pending one that is public or about to be) stay with the operator; of two drafts
+about one CVE that are only held, the older is released. A later revision of a
+draft's own source is kept for an editor and never applied to the draft, so the
+draft may state what its source has changed or withdrawn since.
+
+A brief that names TTPs must offer a rule or a hunt lead to look for them. The
+lead is written by a model and fact-checked when the brief is assembled, and a
+brief whose lead fails is held for that finding. For a draft held for nothing
+else, each cycle asks again: once per build of the bot, newest first and at most
+one flush batch per cycle, after the checks that precede paid work. The source
+item is gone by then, so the lead is written from the facts of the brief, as the
+fact checker accepted them, and checked against the same text. A lead that
+passes is stored on the draft with the note `hunt lead generated to cover
+source-supported TTPs`, and the release above publishes the draft in the next
+cycle. A request that was not made, because paid work is deferred or the run is
+stopping, does not count as the attempt of its build. A draft the release would
+leave with the operator is not asked about.
 
 A queued first publication follows its draft: when an update that queues nothing
 itself changes a pending draft before the queue accepted it, the publication is

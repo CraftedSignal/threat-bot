@@ -368,8 +368,9 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 	if err != nil {
 		return err
 	}
+	releaseErr := p.releaseClearedEditorialHolds(time.Now())
 	intents, _ := p.db.ListPublicationIntents()
-	recoveryErr := p.recoverPublicationIntents()
+	recoveryErr := errors.Join(releaseErr, p.recoverPublicationIntents())
 	if recoveryErr != nil {
 		p.logPublicationFailure("publication recovery failed", recoveryErr)
 	}

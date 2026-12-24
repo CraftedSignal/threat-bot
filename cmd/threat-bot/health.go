@@ -12,6 +12,12 @@ import (
 
 func newHealthServer(poll *atomic.Bool, monitor *llm.HealthMonitor, gate *paidadmission.Gate) *http.Server {
 	mux := http.NewServeMux()
+	// A completed poll failure can coexist with active processing. Keep process
+	// liveness independent of durable-poll readiness so it can recover normally.
+	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, "ok")
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if poll.Load() {
 			if gate != nil && gate.Closed() {
@@ -27,12 +33,12 @@ func newHealthServer(poll *atomic.Bool, monitor *llm.HealthMonitor, gate *paidad
 		}
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !poll.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintln(w, "poll loop unhealthy")
+			return
+		}
 		if gate != nil && gate.Closed() {
-			if !poll.Load() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintln(w, "poll loop unhealthy")
-				return
-			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintln(w, "ok publication_backpressure collect_only")
 			return

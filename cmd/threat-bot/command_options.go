@@ -78,7 +78,7 @@ func parseDraftImportOptions(args []string) (draftImportOptions, error) {
 	fs.StringVar(&opts.file, "file", "", "Path to the reviewed brief YAML")
 	fs.StringVar(&opts.source, "source", "operator", "Source recorded on the new draft")
 	fs.StringVar(&opts.sourceID, "source-id", "", "Source ID recorded on the new draft (default operator:<brief id>)")
-	fs.BoolVar(&opts.apply, "apply", false, "Store, index and publish the brief (default: preview only)")
+	fs.BoolVar(&opts.apply, "apply", false, "Store and index the brief as pending (default: preview only)")
 	fs.StringVar(&opts.expectSHA, "expect-sha256", "", "SHA256 of the reviewed YAML shown in preview")
 	fs.StringVar(&opts.operator, "operator", "", "Operator responsible for the import")
 	fs.StringVar(&opts.reason, "reason", "", "Reason for the import")
@@ -87,6 +87,38 @@ func parseDraftImportOptions(args []string) (draftImportOptions, error) {
 	}
 	if opts.file == "" || fs.NArg() != 0 {
 		return opts, fmt.Errorf("usage: threat-bot drafts import --file PATH [--source NAME] [--source-id ID] [--apply --expect-sha256 HEX --operator NAME --reason TEXT]")
+	}
+	return opts, nil
+}
+
+type draftCorrectPendingOptions struct {
+	id, file, expectSHA, expectProposedSHA, expectSnapshotSHA string
+	backupDir, operator, reason                               string
+	apply                                                     bool
+}
+
+const correctPendingUsage = "usage: threat-bot drafts correct-pending --id ID --file REVISED.yaml [--apply --expect-sha256 OLD_HASH --expect-proposed-sha256 NEW_HASH --expect-snapshot-sha256 SNAPSHOT_HASH --backup-dir DIR --operator NAME --reason TEXT]; requires offline maintenance with all other database writers quiesced; never approves or publishes"
+
+func parseDraftCorrectPendingOptions(args []string) (draftCorrectPendingOptions, error) {
+	var opts draftCorrectPendingOptions
+	fs := commandFlagSet("drafts correct-pending")
+	fs.StringVar(&opts.id, "id", "", "Exact pending draft ID")
+	fs.StringVar(&opts.file, "file", "", "Path to complete reviewed replacement YAML")
+	fs.BoolVar(&opts.apply, "apply", false, "Save an audited local correction while all other database writers are quiesced (default: preview only)")
+	fs.StringVar(&opts.expectSHA, "expect-sha256", "", "Current YAML SHA256 from preview")
+	fs.StringVar(&opts.expectProposedSHA, "expect-proposed-sha256", "", "Proposed YAML SHA256 from preview")
+	fs.StringVar(&opts.expectSnapshotSHA, "expect-snapshot-sha256", "", "Selected row snapshot SHA256 from preview")
+	fs.StringVar(&opts.backupDir, "backup-dir", "", "Private directory for synced original YAML backup")
+	fs.StringVar(&opts.operator, "operator", "", "Operator responsible for the correction")
+	fs.StringVar(&opts.reason, "reason", "", "Reason for the pending correction")
+	if err := fs.Parse(args); err != nil {
+		return opts, fmt.Errorf("%w; %s", err, correctPendingUsage)
+	}
+	if strings.TrimSpace(opts.id) == "" || opts.file == "" || fs.NArg() != 0 {
+		return opts, fmt.Errorf("%s", correctPendingUsage)
+	}
+	if opts.apply && (opts.expectSHA == "" || opts.expectProposedSHA == "" || opts.expectSnapshotSHA == "" || strings.TrimSpace(opts.backupDir) == "" || strings.TrimSpace(opts.operator) == "" || strings.TrimSpace(opts.reason) == "") {
+		return opts, fmt.Errorf("apply requires both YAML hashes, snapshot hash, backup directory, operator and reason; %s", correctPendingUsage)
 	}
 	return opts, nil
 }

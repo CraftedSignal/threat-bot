@@ -48,30 +48,35 @@ func TestNVDAssemblyLegacyCacheStillGetsGrounding(t *testing.T) {
 		t.Fatalf("legacy cache bypassed grounding: result=%+v checks=%d err=%v", result, checks, err)
 	}
 	checks = 0
-	repairOutage := errors.New("test repair outage")
+	// The pipeline's own check must reach the cached brief. Its only finding
+	// disputes the technique mapping, which is removed in code: no repair or
+	// recheck is paid for, and the mapping is not published.
 	p := New(Config{DB: db, Logger: quietLogger(), LLMClient: referenceTestLLM{respond: func(ctx context.Context, _, _ string, _ *llm.Schema, out any) error {
 		switch llm.CallMetadataFromContext(ctx).Stage {
 		case "grounding":
 			checks++
 			return llm.DecodeStructured(`{"issues":[{"kind":"unsupported_claim","field":"ttps","brief_quote":"TA0004","reason":"Existing access does not establish privilege escalation."}]}`, out)
-		case "grounding_repair":
-			return repairOutage
 		default:
 			t.Fatalf("cached assembly caused unexpected %q call", llm.CallMetadataFromContext(ctx).Stage)
 			return nil
 		}
 	}}})
 	state := processingCandidate{Item: item, BriefYAML: brief, Score: 5, Confidence: 1}
-	err = p.processCandidate(context.Background(), p.processingInputKey(item), state)
-	if !errors.Is(err, repairOutage) || checks != 1 {
+	if err := p.processCandidate(context.Background(), p.processingInputKey(item), state); err != nil || checks != 1 {
 		t.Fatalf("cached assembly did not reach pipeline grounding: checks=%d err=%v", checks, err)
 	}
-	cp, err := db.GetProcessingCheckpoint(item.SourceID)
-	if err != nil || cp == nil || !strings.Contains(cp.Payload, "Existing access does not establish privilege escalation") {
-		t.Fatalf("unsupported finding was not retained: checkpoint=%+v err=%v", cp, err)
+	drafts := 0
+	for draft, err := range db.DraftsWithStatus(storage.StatusPending) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		drafts++
+		if strings.Contains(draft.BriefYAML, "TA0004") || strings.Contains(draft.BriefYAML, "T1068") {
+			t.Fatalf("unsupported mapping from the legacy cache was kept: %s", draft.BriefYAML)
+		}
 	}
-	if seen, err := db.HasSeen(item.SourceID); err != nil || seen {
-		t.Fatalf("unsupported candidate marked seen: seen=%v err=%v", seen, err)
+	if drafts != 1 {
+		t.Fatalf("checked legacy brief produced %d drafts, want 1", drafts)
 	}
 	var seedCurrent generatedBrief
 	if err := cached.GenerateStructured(ctx, live.prompts[0], live.systems[0], briefResponseSchema, &seedCurrent); err != nil {

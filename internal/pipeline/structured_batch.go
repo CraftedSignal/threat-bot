@@ -171,8 +171,11 @@ func (p *Pipeline) structuredBatchEligible(ctx context.Context, item scraper.Raw
 	// which can change independently of the source delivery/checkpoint bytes.
 	for _, scope := range scopes {
 		for _, segment := range strings.Split(scope, "/") {
-			if strings.HasPrefix(segment, "grounding:") && !strings.HasSuffix(segment, ":"+p.acceptedGroundingDigest(state)) {
-				return false
+			if strings.HasPrefix(segment, "grounding:") {
+				digest, ok := p.groundingScopeDigest(state)
+				if !ok || !strings.HasSuffix(segment, ":"+digest) {
+					return false
+				}
 			}
 		}
 	}

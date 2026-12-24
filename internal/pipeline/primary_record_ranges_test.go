@@ -52,6 +52,10 @@ func TestPrimaryRecordRangesRenderEveryStatedRange(t *testing.T) {
 		"inclusive bounds":     {"FortiAnalyzer", recordFAZ, []string{"FortiAnalyzer (>= 8.0.0, <= 8.0.1)", "FortiAnalyzer (>= 7.6.0, <= 7.6.7)"}},
 		// CVE-2026-123633 as F5 published it on 2026-11-18.
 		"unbounded upper limit": {"NGINX Open Source", recordNGINX, []string{"NGINX Open Source (>= 1.31.0, < 1.31.9)", "NGINX Open Source (>= 1.30.0, < 1.30.7)", "NGINX Open Source (>= 1.19.7)"}},
+		// Chrome's CNA states "prior to 158.0.8127.107" as a range that starts
+		// at its own exclusive bound. Rendered literally it is the empty set,
+		// and each such brief was quarantined (msrc Chromium CVEs, 2026-12-23).
+		"start equals the exclusive bound": {"Chrome", `{"vendor":"Google","product":"Chrome","versions":[{"version":"158.0.8127.107","status":"affected","lessThan":"158.0.8127.107","versionType":"custom"}]}`, []string{"Chrome (< 158.0.8127.107)"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			brief := "affected_products:\n  - " + tc.product + "\n"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
@@ -186,10 +187,89 @@ func (c *PrefetchClient) structuredBatchEligible(req Request) bool {
 	return atomicCache && atomicJobs
 }
 
-func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
+type structuredBatchMode uint8
+
+const (
+	structuredBatchNormal structuredBatchMode = iota
+	structuredBatchRetained
+	structuredBatchDependent
+)
+
+// RecoverGroundingSequence first consumes an exact retained initial/recheck
+// result. Only then may its one evidence child use normal atomic batch creation.
+// The wrapper belongs to one Check invocation; nothing may fall back online.
+func RecoverGroundingSequence(client Client) Client { return &retainedGroundingClient{inner: client} }
+
+type retainedGroundingClient struct {
+	inner                  Client
+	mu                     sync.Mutex
+	proved                 bool
+	initialKey, childKey   string
+	model, sourceID, scope string
+}
+
+func (c *retainedGroundingClient) Generate(context.Context, string, string) (string, error) {
+	return "", &PendingBatchError{}
+}
+func (c *retainedGroundingClient) GenerateJSON(context.Context, string, string, any) error {
+	return &PendingBatchError{}
+}
+func (c *retainedGroundingClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client, ok := c.inner.(*PrefetchClient)
+	if !ok {
+		return &PendingBatchError{}
+	}
+	metadata := callMetadata(ctx)
+	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
+	req := Request{Prompt: prompt, System: system, JSON: true, Schema: schema, Structured: true, Scope: scope, Metadata: metadata}
+	key := persistentRequestKey(client.model, req)
+	if metadata.SourceID == "" || scope == "" {
+		return pendingRequests([]Request{req}, nil)
+	}
+	switch metadata.Stage {
+	case "grounding", "grounding_recheck":
+		c.proved = false
+		if (metadata.Stage == "grounding" && !strings.HasSuffix(scope, "/initial")) ||
+			(metadata.Stage == "grounding_recheck" && !strings.HasSuffix(scope, "/recheck")) ||
+			(c.initialKey != "" && c.initialKey != key) {
+			return pendingRequests([]Request{req}, nil)
+		}
+		handled, err := client.generateStructuredBatch(ctx, prompt, system, schema, out, structuredBatchRetained)
+		if !handled {
+			return pendingRequests([]Request{req}, err)
+		}
+		if err == nil {
+			c.proved, c.initialKey = true, key
+			c.model, c.sourceID, c.scope = client.model, metadata.SourceID, scope
+		}
+		return err
+	case "grounding_evidence_repair":
+		if !c.proved || c.model != client.model || c.sourceID != metadata.SourceID || c.scope != scope || (c.childKey != "" && c.childKey != key) {
+			return pendingRequests([]Request{req}, nil)
+		}
+		c.childKey = key
+		handled, err := client.generateStructuredBatch(ctx, prompt, system, schema, out, structuredBatchDependent)
+		if !handled {
+			return pendingRequests([]Request{req}, err)
+		}
+		return err
+	default:
+		return pendingRequests([]Request{req}, nil)
+	}
+}
+
+func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, system string, schema *Schema, out any, mode structuredBatchMode) (bool, error) {
 	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
 	req := Request{Prompt: prompt, System: system, JSON: true, Schema: schema, Structured: true, Scope: scope, Metadata: callMetadata(ctx)}
 	if !c.structuredBatchCapable(req) {
+		if mode != structuredBatchNormal {
+			return true, pendingRequests([]Request{req}, nil)
+		}
 		return false, nil
 	}
 	jobs := c.store.(BatchJobStore)
@@ -210,7 +290,17 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 		return true, c.acceptStructuredArtifact(ctx, req, artifact, out)
 	}
 	session, _ := ctx.Value(structuredBatchContextKey{}).(*StructuredBatch)
-	if admissionErr := c.structuredAdmission(ctx); admissionErr != nil {
+	if mode == structuredBatchDependent && !exists && artifact.Request != nil {
+		// A prior manifest without its association has an unproven outcome.
+		// Typed initial consumption cannot authorize replacing that old child.
+		return true, pendingRequests([]Request{req}, nil)
+	}
+	if mode == structuredBatchRetained || (mode == structuredBatchDependent && exists) {
+		if !exists {
+			return true, pendingRequests([]Request{req}, nil)
+		}
+		c.runStructuredBatch(ctx, []Request{req}, false)
+	} else if admissionErr := c.structuredAdmission(ctx); admissionErr != nil {
 		if !exists {
 			return true, admissionErr
 		}
@@ -227,6 +317,9 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 		// fresh-creation capability is temporarily unavailable.
 		return true, pendingRequests([]Request{req}, nil)
 	} else {
+		if mode != structuredBatchNormal {
+			return true, pendingRequests([]Request{req}, nil)
+		}
 		return false, nil
 	}
 	if artifact, hit, err := c.readStructuredArtifact(ctx, req); err != nil {

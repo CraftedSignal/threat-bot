@@ -680,8 +680,8 @@ func decryptCVEMetadata(t *testing.T, raw []byte) CVEMetadata {
 	return meta
 }
 
-// The EPSS refresh walks the whole feed, so it must stage one changed segment
-// before fetching the next instead of holding every segment at once.
+// After the read-only risk prepass, refresh must still stage one changed
+// segment before fetching the next instead of holding every segment at once.
 func TestRefreshEPSSUploadsEachChangedSegmentBeforeFetchingTheNext(t *testing.T) {
 	repo, p := newFakeFeedRepo(t)
 	repo.putSegment(t, "2026-08", BundleBrief{ID: "a", PublishedAt: "2026-08-03T10:00:00Z", CVEs: []BundleCVE{{ID: "CVE-2026-0001", EPSS: 0.1, CVSS: 9.8}}})
@@ -701,9 +701,22 @@ func TestRefreshEPSSUploadsEachChangedSegmentBeforeFetchingTheNext(t *testing.T)
 
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
-	put08, get09 := repo.requested("PUT output/briefs/2026-08.json"), repo.requested("GET output/briefs/2026-09.json")
-	if put08 < 0 || get09 < 0 || put08 > get09 {
-		t.Errorf("changed segment 2026-08 must be uploaded before 2026-09 is fetched; requests: %v", repo.requests)
+	readIndex := func(path string, occurrence int) int {
+		for i, request := range repo.requests {
+			if request == "GET output/briefs/"+path+".json" {
+				occurrence--
+				if occurrence == 0 {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	put08 := repo.requested("PUT output/briefs/2026-08.json")
+	pre08, pre09, pre10 := readIndex("2026-08", 1), readIndex("2026-09", 1), readIndex("2026-10", 1)
+	refresh08, refresh09, refresh10 := readIndex("2026-08", 2), readIndex("2026-09", 2), readIndex("2026-10", 2)
+	if pre08 < 0 || pre08 >= pre09 || pre09 >= pre10 || pre10 >= refresh08 || refresh08 >= put08 || put08 >= refresh09 || refresh09 >= refresh10 {
+		t.Errorf("risk prepass and streaming refresh reads/writes out of order; requests: %v", repo.requests)
 	}
 	if repo.requested("PUT output/briefs/2026-09.json") >= 0 {
 		t.Error("unchanged segment 2026-09 was rewritten")

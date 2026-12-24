@@ -136,16 +136,33 @@ func TestStructuredBatchRetainsTypedTerminalArtifactsAndLargeAnswers(t *testing.
 }
 
 func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T) {
+	const fixtureTimeout = 30 * time.Second
+	fixtureCtx, cancelFixture := context.WithTimeout(context.Background(), fixtureTimeout)
+	defer cancelFixture()
+	initialCtx, cancelInitial := context.WithCancel(fixtureCtx)
+	defer cancelInitial()
 	api := &fakeBatchAPI{states: []string{"JOB_STATE_RUNNING"}}
-	batch, stop := newTestBatch(api, time.Millisecond, 8*time.Millisecond)
-	defer stop()
+	var posts atomic.Int32
+	var firstPoll sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
+			posts.Add(1)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/"+fakeJobName {
+			// Polling begins only after the create ACK has saved its exact job.
+			firstPoll.Do(cancelInitial)
+		}
+		api.ServeHTTP(w, r)
+	}))
+	defer server.Close()
 	store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
-	batch.WithJobStore(store)
+	batch := reviewTestBatch(server, store)
+	batch.maxWait = fixtureTimeout
 	live := &structuredCacheClient{response: `{"answer":"online"}`}
 	gate := paidadmission.New()
 	gate.Release()
 	client := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", store).WithPaidAdmission(gate)
-	ctx, session := WithStructuredBatch(context.Background())
+	ctx, session := WithStructuredBatch(fixtureCtx)
 	ctx = WithBatchScope(WithCallMetadata(ctx, CallMetadata{Stage: "grounding", SourceID: "retained"}), "stable-round")
 	req := Request{Prompt: "retained", System: "system", JSON: true, Structured: true, Scope: "stable-round", Schema: MustSchemaOf[structuredBatchReply](), Metadata: CallMetadata{Stage: "grounding", SourceID: "retained"}}
 	key := persistentRequestKey("gemini-test", req)
@@ -154,8 +171,11 @@ func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T
 	if err := client.GenerateStructured(ctx, req.Prompt, req.System, req.Schema, &out); !errors.As(err, &pending) {
 		t.Fatalf("collection did not suspend: %v", err)
 	}
-	if session.Flush(ctx, nil) {
+	if session.Flush(initialCtx, nil) {
 		t.Fatal("unfinished job reported completed progress")
+	}
+	if !errors.Is(initialCtx.Err(), context.Canceled) {
+		t.Fatalf("initial phase did not reach the acknowledged-job poll: %v", initialCtx.Err())
 	}
 	var manifest struct {
 		Request  *Request
@@ -168,13 +188,16 @@ func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T
 	if len(store.jobs) != 1 {
 		t.Fatalf("paid association lost: %v", store.jobs)
 	}
+	if ref, exists, err := store.GetBatchJob(key); err != nil || !exists || ref != fakeJobName || posts.Load() != 1 {
+		t.Fatalf("paid job was not acknowledged exactly once: ref=%q posts=%d err=%v", ref, posts.Load(), err)
+	}
 	gate.Hold()
 	api.mu.Lock()
 	api.states = []string{jobSucceeded}
 	api.polls = 0
 	api.mu.Unlock()
 	restarted := newPrefetchClient(live, batch, 100, quietLogger()).WithCache("gemini-test", store).WithPaidAdmission(gate)
-	restarted.RecoverStructuredRequests(context.Background(), []string{key, "unrecognized"})
+	restarted.RecoverStructuredRequests(fixtureCtx, []string{key, "unrecognized"})
 	var terminal struct {
 		SourceID string `json:"source_id"`
 		Request  *Request
@@ -190,6 +213,9 @@ func TestStructuredBatchManifestRecoversPaidWorkWithAdmissionClosed(t *testing.T
 	}
 	if len(store.jobs) != 0 {
 		t.Fatal("typed acceptance did not release association")
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("closed recovery replaced paid work: posts=%d", posts.Load())
 	}
 }
 

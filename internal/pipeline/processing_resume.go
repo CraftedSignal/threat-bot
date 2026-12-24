@@ -56,6 +56,11 @@ type processingCandidate struct {
 	// an ambiguous request or reserve another round merely to resume it.
 	GroundingDeferredReservation string `yaml:",omitempty"`
 	GroundingDeferredStage       string `yaml:",omitempty"`
+	// The checker input excludes verifier bookkeeping. Legacy scopes retain the
+	// old full digest only to recover an exact existing paid association.
+	GroundingDeferredInputDigest string `yaml:",omitempty"`
+	GroundingDeferredScopeDigest string `yaml:",omitempty"`
+	GroundingDeferredLegacy      bool   `yaml:",omitempty"`
 	RuleRepairReservation        string `yaml:",omitempty"`
 	MergeBatchPending            bool   `yaml:",omitempty"`
 	GroundingRecheckFailed       bool
@@ -98,12 +103,21 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.GroundingIssueHistory = nil
 	s.GroundingRepairedIssues = nil
 	s.GroundingAttemptCount = 0
-	s.GroundingDeferredReservation = ""
-	s.GroundingDeferredStage = ""
+	s.clearDeferredGrounding()
 	s.GroundingRecheckFailed = false
 	s.SploitusPoCRecheckPending = false
 	s.CNAEndpointRecheckPending = false
 	s.BriefYAML = briefYAML
+}
+
+func (s *processingCandidate) clearDeferredGrounding() {
+	s.GroundingDeferredReservation, s.GroundingDeferredStage = "", ""
+	s.clearGroundingRequest()
+}
+
+func (s *processingCandidate) clearGroundingRequest() {
+	s.GroundingDeferredInputDigest, s.GroundingDeferredScopeDigest = "", ""
+	s.GroundingDeferredLegacy = false
 }
 
 // trackGroundingIssueCycle records stable identities for rejected grounding
@@ -373,6 +387,56 @@ func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
 		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
 		p.groundingViewWithDoSSeverity(state.BriefYAML, state)})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+// A paid request identity binds exactly what the checker receives, while the
+// accepted/finding digests above still bind the entire candidate. In particular,
+// a fresh cve_verification.checked_at is not new model input.
+func (p *Pipeline) groundingInputDigest(state processingCandidate) string {
+	data, _ := json.Marshal([]any{p.processingPolicyKey(), groundingFindingPolicyVersion,
+		state.EvidenceKey, state.Item.SourceID, state.Item.Title,
+		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
+		p.groundingViewWithDoSSeverity(state.BriefYAML, state)})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (p *Pipeline) groundingScopeDigest(state processingCandidate) (string, bool) {
+	input := p.groundingInputDigest(state)
+	if state.GroundingDeferredInputDigest == "" {
+		return input, state.GroundingDeferredScopeDigest == "" && !state.GroundingDeferredLegacy
+	}
+	if state.GroundingDeferredInputDigest != input {
+		return "", false
+	}
+	if !state.GroundingDeferredLegacy {
+		return input, state.GroundingDeferredScopeDigest == input
+	}
+	scope := state.GroundingDeferredScopeDigest
+	if len(scope) != 64 || strings.Trim(scope, "0123456789abcdef") != "" {
+		return "", false
+	}
+	return scope, true
+}
+
+func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingCandidate, token, stage, suffix string) (*GroundingResult, error) {
+	if state.GroundingDeferredInputDigest == "" && state.GroundingDeferredScopeDigest == "" && !state.GroundingDeferredLegacy {
+		state.GroundingDeferredInputDigest = p.groundingInputDigest(*state)
+		state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+	}
+	scope, ok := p.groundingScopeDigest(*state)
+	if !ok {
+		return nil, durableGroundingHoldError{err: fmt.Errorf("deferred grounding checker input changed; candidate retained for review")}
+	}
+	checker := p.grounding
+	if state.GroundingDeferredLegacy {
+		copy := *checker
+		copy.llm = llm.RecoverGroundingSequence(copy.llm)
+		checker = &copy
+	}
+	ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
+	return checker.Check(ctx, state.Item.Title,
+		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
+		p.groundingViewWithDoSSeverity(state.BriefYAML, *state))
 }
 
 func (p *Pipeline) acceptedGroundingCurrent(state processingCandidate) bool {

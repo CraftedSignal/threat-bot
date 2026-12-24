@@ -284,13 +284,24 @@ VALUES(?,?,?) ON CONFLICT(cache_key) DO NOTHING`, key, response, time.Now().UTC(
 
 // QuarantinePipelineItem durably records a terminal malformed brief. The
 // source ID is unique so retries or restarts cannot create alerting loops.
+// The item's copy for a replay is refreshed also when the record exists.
 func (d *DB) QuarantinePipelineItem(sourceID, source, title, rawOutput, errorMessage string) error {
-	_, err := d.db.Exec(`
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("quarantining pipeline item: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
 		INSERT OR IGNORE INTO pipeline_quarantine
 			(source_id, source, title, raw_output, error_message, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
-	`, sourceID, source, title, rawOutput, errorMessage, time.Now().UTC())
-	if err != nil {
+	`, sourceID, source, title, rawOutput, errorMessage, time.Now().UTC()); err != nil {
+		return fmt.Errorf("quarantining pipeline item: %w", err)
+	}
+	if err := keepQuarantinedItem(tx, sourceID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("quarantining pipeline item: %w", err)
 	}
 	return nil

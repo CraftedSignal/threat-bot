@@ -72,6 +72,9 @@ const (
 	heldLeadItemOnly  = "The sample was first seen on a build server."
 	heldLeadBriefOnly = "A loader persists through scheduled tasks."
 	heldLeadText      = "Scheduled tasks named Updater"
+	// heldLeadSecondText is the lead the writer gives once it is told what
+	// the check refused in its first answer.
+	heldLeadSecondText = "Task creation events for a task named Updater"
 )
 
 // heldLeadModel answers for a pipeline whose assembled brief names a
@@ -82,8 +85,18 @@ type heldLeadModel struct {
 	failFor  []string // when set, writeErr is for the briefs with these titles only
 	checkErr error    // what the hunt lead check fails with, when set
 	onAsk    func()   // runs when the hunt lead writer is asked
-	asked    []string // the prompts given to the hunt lead writer
-	checked  []string // the prompts given to the hunt lead check
+	asked    []string // the first requests given to the hunt lead writer
+	checked  []string // the prompts given to the check of a first lead
+
+	// The second attempt: the writer is told what the check refused in its
+	// first answer, and that lead is checked too.
+	secondLead     string   // the second lead, heldLeadSecondText when empty
+	secondGrounded bool     // the verdict of the check on the second lead
+	secondWriteErr error    // what the writer fails with when asked again, when set
+	secondCheckErr error    // what the check of the second lead fails with, when set
+	onCheck        func()   // runs when the check of a first lead is asked
+	retold         []string // the second requests given to the hunt lead writer
+	rechecked      []string // the prompts given to the check of a second lead
 }
 
 func (m *heldLeadModel) client() shutdownStageLLM {
@@ -101,6 +114,21 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				out.(*GroundingResult).Grounded = true
 				return nil
 			case huntLeadRepairSystem:
+				if strings.Contains(prompt, huntLeadRefusedHeading) {
+					m.retold = append(m.retold, prompt)
+					if m.secondWriteErr != nil {
+						return m.secondWriteErr
+					}
+					lead := m.secondLead
+					if lead == "" {
+						lead = heldLeadSecondText
+					}
+					out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
+						Lead: lead, TechniqueID: "T1053",
+						DataNeeded: []string{"Task creation events"}, Evidence: "The loader creates a scheduled task named Updater.",
+					}}
+					return nil
+				}
 				m.asked = append(m.asked, prompt)
 				if m.onAsk != nil {
 					m.onAsk()
@@ -114,11 +142,24 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				}}
 				return nil
 			case groundingClaimsSystem:
+				res := out.(*GroundingResult)
+				if _, lead, _ := strings.Cut(prompt, "## Generated Brief (YAML)"); !strings.Contains(lead, heldLeadText) {
+					m.rechecked = append(m.rechecked, prompt)
+					if m.secondCheckErr != nil {
+						return m.secondCheckErr
+					}
+					if res.Grounded = m.secondGrounded; !res.Grounded {
+						res.Issues = []string{"second hunt lead invents telemetry"}
+					}
+					return nil
+				}
 				m.checked = append(m.checked, prompt)
+				if m.onCheck != nil {
+					m.onCheck()
+				}
 				if m.checkErr != nil {
 					return m.checkErr
 				}
-				res := out.(*GroundingResult)
 				if res.Grounded = m.grounded; !res.Grounded {
 					res.Issues = []string{"hunt lead invents telemetry"}
 				}

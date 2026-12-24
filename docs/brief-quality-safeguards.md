@@ -39,8 +39,12 @@ draft's own source is kept for an editor and never applied to the draft, so the
 draft may state what its source has changed or withdrawn since.
 
 A brief that names TTPs must offer a rule or a hunt lead to look for them. The
-lead is written by a model and fact-checked when the brief is assembled, and a
-brief whose lead fails is held for that finding. For a draft held for nothing
+lead is written by a model and fact-checked when the brief is assembled. A lead
+the check refuses is written once more, by a request that names what the check
+refused, and the second lead has to pass the same check against the same text. A
+second lead that repeats a refused statement word for word is not checked again,
+and there is no third request. A brief left without a grounded lead is held for
+that finding. For a draft held for nothing
 else, each cycle asks again: once per build of the bot, newest first and at most
 one flush batch per cycle, after the checks that precede paid work. The source
 item is gone by then, so the lead is written from the facts of the brief, as the
@@ -53,7 +57,7 @@ count as the attempt of its build. The draft is asked about again two hours
 later at the earliest, after the drafts not asked about yet, and six such
 requests in a row end the attempt. Three of them end the pass of a cycle. An
 answer the provider cut off or blocked counts at once, as a lead the check
-refuses does. A draft the release would leave with the operator is not asked
+refuses twice does. A draft the release would leave with the operator is not asked
 about, and neither is a draft that was updated since it was created.
 
 A queued first publication follows its draft: when an update that queues nothing

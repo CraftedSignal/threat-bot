@@ -32,6 +32,19 @@ func (d *DB) IngestionCandidateForRevision(id, revision string) (*IngestionCandi
 	return &c, nil
 }
 
+// unfinishedRevisionSQL holds for a queued revision, aliased c, that the
+// pipeline has not finished. NextIngestionCandidates removes the others.
+const unfinishedRevisionSQL = `NOT EXISTS (SELECT 1 FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=c.source_id AND r.revision=c.revision)`
+
+// HasUnfinishedRevision reports whether a revision of the source item is
+// queued that the pipeline has not finished: one it has not reached yet, or
+// one it keeps for a retry or for review.
+func (d *DB) HasUnfinishedRevision(sourceID string) (bool, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM ingestion_candidates c WHERE c.source_id=? AND `+unfinishedRevisionSQL, sourceID).Scan(&n)
+	return n > 0, err
+}
+
 func migrateIngestion(db *sql.DB) error {
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS ingestion_candidates (
  source_id TEXT NOT NULL, revision TEXT NOT NULL, source TEXT NOT NULL,

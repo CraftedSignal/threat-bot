@@ -56,7 +56,7 @@ func TestRepairMissingHuntLeadAddsLeadCoveringTTPs(t *testing.T) {
 	if issues := ValidatePublicationConsistency(ttpsOnlyBriefYAML); len(issues) == 0 {
 		t.Fatal("fixture should start with a TTP coverage issue")
 	}
-	got, repaired := p.repairMissingHuntLead(context.Background(), scraper.RawItem{Title: "Loader", Content: "The loader creates a scheduled task named Updater."}, ttpsOnlyBriefYAML)
+	got, repaired := repairMissingHuntLead(p, scraper.RawItem{Title: "Loader", Content: "The loader creates a scheduled task named Updater."}, ttpsOnlyBriefYAML)
 	if !repaired || calls != 1 {
 		t.Fatalf("repaired=%v calls=%d, want one successful attempt", repaired, calls)
 	}
@@ -68,10 +68,17 @@ func TestRepairMissingHuntLeadAddsLeadCoveringTTPs(t *testing.T) {
 	}
 }
 
+// repairMissingHuntLead is one attempt of the ungrounded writer on an item,
+// and whether it changed the brief.
+func repairMissingHuntLead(p *Pipeline, item scraper.RawItem, briefYAML string) (string, bool) {
+	repaired, outcome := p.writeHuntLead(context.Background(), itemHuntLeadEvidence(item), briefYAML)
+	return repaired, outcome == huntLeadAdded
+}
+
 func TestRepairMissingHuntLeadSkipsBriefsThatNeedNone(t *testing.T) {
 	calls := 0
 	p := huntLeadRepairPipeline(t, &calls, func(any) error { return nil })
-	got, repaired := p.repairMissingHuntLead(context.Background(), scraper.RawItem{}, validWindowsPathBriefYAML)
+	got, repaired := repairMissingHuntLead(p, scraper.RawItem{}, validWindowsPathBriefYAML)
 	if repaired || calls != 0 || got != validWindowsPathBriefYAML {
 		t.Fatalf("repaired=%v calls=%d; a brief with rules must not trigger the LLM", repaired, calls)
 	}
@@ -88,7 +95,7 @@ func TestRepairMissingHuntLeadIsOneAttemptAndLeavesBriefOnFailure(t *testing.T) 
 	} {
 		calls := 0
 		p := huntLeadRepairPipeline(t, &calls, reply)
-		got, repaired := p.repairMissingHuntLead(context.Background(), scraper.RawItem{}, ttpsOnlyBriefYAML)
+		got, repaired := repairMissingHuntLead(p, scraper.RawItem{}, ttpsOnlyBriefYAML)
 		if repaired || calls != 1 || got != ttpsOnlyBriefYAML {
 			t.Errorf("%s: repaired=%v calls=%d, want exactly one attempt and the brief unchanged", name, repaired, calls)
 		}

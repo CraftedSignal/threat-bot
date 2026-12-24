@@ -181,6 +181,7 @@ func runScraper() {
 		DB:                     db,
 		PaidAdmission:          admission,
 		BeforePaidWork:         smoke.Check,
+		Build:                  version + " " + revision,
 		LLMClient:              llmClient,
 		FastLLMClient:          fastLLMClient,
 		RepairLLMClient:        repairLLMClient,

@@ -48,7 +48,7 @@ const (
 	evidenceQueuedSQL = `SELECT c.source_id,c.source,c.queued_at,c.payload,k.source_id IS NOT NULL
  FROM ingestion_candidates c
  LEFT JOIN processing_checkpoints k ON k.source_id=c.source_id
- WHERE c.queued_at>=? AND NOT EXISTS (SELECT 1 FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=c.source_id AND r.revision=c.revision)
+ WHERE c.queued_at>=? AND ` + unfinishedRevisionSQL + `
  ORDER BY c.queued_at DESC LIMIT ?`
 	// evidenceReplaySQL lists the items an operator queued for replay that are
 	// not finished again. A replay clears the item's other rows, so without

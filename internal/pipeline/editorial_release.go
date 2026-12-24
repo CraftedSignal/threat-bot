@@ -59,11 +59,11 @@ func (p *Pipeline) releaseClearedEditorialHolds(now time.Time) error {
 		if len(cleared) == 0 || len(p.editorialIssues(draft.BriefYAML)) > 0 {
 			continue
 		}
-		covered, err := p.coveredByAnotherBrief(draft)
+		stays, err := p.staysWithOperator(draft)
 		if err != nil {
 			return err
 		}
-		if covered {
+		if stays {
 			continue
 		}
 		ok, err := p.db.ReleaseHeldDraft(draft, notes)
@@ -85,9 +85,8 @@ func (p *Pipeline) releaseClearedEditorialHolds(now time.Time) error {
 // returns the findings they carried. The notes are a JSON array on the first
 // line; corroboration notes appended after it are kept as they are.
 func clearEditorialHolds(stored string) (string, []string) {
-	first, appended, hasAppended := strings.Cut(stored, "\n")
-	var notes []string
-	if json.Unmarshal([]byte(first), &notes) != nil {
+	notes, appended, ok := splitDraftNotes(stored)
+	if !ok {
 		return "", nil
 	}
 	var cleared []string
@@ -97,20 +96,75 @@ func clearEditorialHolds(stored string) (string, []string) {
 			cleared = append(cleared, finding)
 		}
 	}
-	rewritten, err := json.Marshal(notes)
-	if err != nil || len(cleared) == 0 {
+	rewritten, ok := joinDraftNotes(notes, appended)
+	if !ok || len(cleared) == 0 {
 		return "", nil
 	}
-	if hasAppended {
-		return string(rewritten) + "\n" + appended, cleared
+	return rewritten, cleared
+}
+
+// addDraftNote adds a note to the stored notes of a draft.
+func addDraftNote(stored, note string) (string, bool) {
+	notes, appended, ok := splitDraftNotes(stored)
+	if !ok {
+		return "", false
 	}
-	return string(rewritten), cleared
+	return joinDraftNotes(append(notes, note), appended)
+}
+
+// splitDraftNotes reads the stored notes of a draft: the JSON array on the
+// first line, and the rest from its line break on.
+func splitDraftNotes(stored string) (notes []string, appended string, ok bool) {
+	first, rest, hasRest := strings.Cut(stored, "\n")
+	if json.Unmarshal([]byte(first), &notes) != nil {
+		return nil, "", false
+	}
+	if hasRest {
+		appended = "\n" + rest
+	}
+	return notes, appended, true
+}
+
+func joinDraftNotes(notes []string, appended string) (string, bool) {
+	encoded, err := json.Marshal(notes)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded) + appended, true
 }
 
 // hasEditorialHold reports whether the notes of a draft carry a hold.
 func hasEditorialHold(notes string) bool {
 	_, held := clearEditorialHolds(notes)
 	return len(held) > 0
+}
+
+// staysWithOperator reports whether the pipeline must not publish a held
+// draft by itself, whatever its checks find: a source of the draft has a
+// revision that is not finished, or another brief already carries its CVE.
+func (p *Pipeline) staysWithOperator(draft *storage.Draft) (bool, error) {
+	if unfinished, err := p.sourceRevisionUnfinished(draft); err != nil || unfinished {
+		return unfinished, err
+	}
+	return p.coveredByAnotherBrief(draft)
+}
+
+// sourceRevisionUnfinished reports whether a source of the draft has a queued
+// revision the pipeline has not finished. A revision of a draft's own source
+// is never applied to the draft by the pipeline: it is kept for an editor
+// (see routePreExtraction). Publishing the draft meanwhile would send out, as
+// news, a text its source has changed or withdrawn since.
+func (p *Pipeline) sourceRevisionUnfinished(draft *storage.Draft) (bool, error) {
+	var sourceIDs []string
+	if json.Unmarshal([]byte(draft.SourceIDs), &sourceIDs) != nil {
+		return false, nil
+	}
+	for _, id := range sourceIDs {
+		if unfinished, err := p.db.HasUnfinishedRevision(id); err != nil || unfinished {
+			return unfinished, err
+		}
+	}
+	return false, nil
 }
 
 // coveredByAnotherBrief reports whether another brief already carries a CVE

@@ -18,7 +18,9 @@ import (
 //     the meantime (a merge between the check and the write);
 //   - a release changes the notes but queues no publication, or the reverse;
 //   - a second release queues the draft again;
-//   - the discovery claim of the draft is lost.
+//   - the discovery claim of the draft is lost, or a claim a later source
+//     brought is taken for it;
+//   - the publication is queued without the record that notifies subscribers.
 func TestHeldDraftsAreListedAndReleasedExactlyOnce(t *testing.T) {
 	db, err := Open(t.TempDir() + "/drafts.db")
 	if err != nil {
@@ -63,14 +65,22 @@ func TestHeldDraftsAreListedAndReleasedExactlyOnce(t *testing.T) {
 		t.Fatalf("held drafts listed: %v", ids)
 	}
 
-	if _, err := db.db.Exec(`INSERT INTO content_index(cve_id,title_hash,claim_key,draft_id,source_id,source,created_at) VALUES('','h','claim-widget','held-old','fixture:1','fixture',?)`, now); err != nil {
-		t.Fatal(err)
+	// The draft's own index rows come first: an alias row without a claim,
+	// then its claim. A source merged later brought another claim.
+	for _, claim := range []string{"", "claim-widget", "claim-zz-merged-later"} {
+		if _, err := db.db.Exec(`INSERT INTO content_index(cve_id,title_hash,claim_key,draft_id,source_id,source,created_at) VALUES('','h',?,'held-old','fixture:1','fixture',?)`, claim, now); err != nil {
+			t.Fatal(err)
+		}
 	}
+	db.ConfigureNoticeCapture("fixture-authority")
 	cleared := `["` + EditorialHoldClearedPrefix + `widget finding"]`
 	stale := *listed[0]
 	stale.BriefYAML = "id: merged-since\n"
+	renoted := *listed[0]
+	renoted.ValidationNotes = `["` + EditorialHoldNotePrefix + `another finding"]`
 	for name, draft := range map[string]*Draft{
 		"changed payload":     &stale,
+		"changed notes":       &renoted,
 		"decided":             {ID: "approved", BriefYAML: "id: approved\n", ValidationNotes: held},
 		"held after approval": {ID: "held-after-approval", BriefYAML: "id: held-after-approval\n", ValidationNotes: held},
 	} {
@@ -93,6 +103,9 @@ func TestHeldDraftsAreListedAndReleasedExactlyOnce(t *testing.T) {
 	}
 	if got := fmt.Sprintf("%s|%s|%s|%t", intents[0].DraftID, intents[0].BriefYAML, intents[0].ClaimKey, intents[0].CompleteDraft); got != "held-old|id: held-old\n|claim-widget|true" {
 		t.Fatalf("queued intent: %s", got)
+	}
+	if notices, err := db.NoticeIntentsForRevision("held-old", "id: held-old\n"); err != nil || len(notices) != 1 {
+		t.Fatalf("subscriber notice for the release: %+v %v", notices, err)
 	}
 	after, err := db.GetDraft("held-old")
 	if err != nil || after.Status != StatusPending || after.ValidationNotes != cleared {

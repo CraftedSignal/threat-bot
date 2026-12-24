@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"database/sql"
+	"errors"
 	"iter"
 	"time"
 )
@@ -28,9 +30,10 @@ func (d *DB) HeldDraftsSince(since time.Time) iter.Seq2[*Draft, error] {
 	)
 }
 
-// ReleaseHeldDraft replaces the notes of the exact held draft and queues it
-// for publication, in one transaction. It reports false and writes nothing
-// when the draft changed, was decided or was released since it was read.
+// ReleaseHeldDraft replaces the notes of the exact held draft and queues its
+// first publication with the subscriber notice, in one transaction. It reports
+// false and writes nothing when the draft changed, was decided or was released
+// since it was read.
 func (d *DB) ReleaseHeldDraft(draft *Draft, notes string) (bool, error) {
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -45,13 +48,18 @@ func (d *DB) ReleaseHeldDraft(draft *Draft, notes string) (bool, error) {
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return false, err
 	}
-	// A draft that came from a social discovery keeps its claim, so the
-	// publication completes that claim as an unheld draft does.
+	// The publication completes the claim the draft was created for, as that
+	// of an unheld draft does: the first claim in its index rows. A claim a
+	// source merged later brought comes after it.
 	var claim string
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(claim_key), '') FROM content_index WHERE draft_id = ?`, draft.ID).Scan(&claim); err != nil {
+	err = tx.QueryRow(`SELECT claim_key FROM content_index WHERE draft_id = ? AND COALESCE(claim_key, '') <> '' ORDER BY id LIMIT 1`, draft.ID).Scan(&claim)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if err := insertPublicationIntent(tx, draft.ID, draft.BriefYAML, claim, true); err != nil {
+		return false, err
+	}
+	if err := d.captureEditorialNotice(tx, draft.ID, draft.BriefYAML); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

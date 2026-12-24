@@ -59,7 +59,7 @@ func (p *Pipeline) releaseClearedEditorialHolds(now time.Time) error {
 		if len(cleared) == 0 || len(p.editorialIssues(draft.BriefYAML)) > 0 {
 			continue
 		}
-		covered, err := p.coveredByApprovedBrief(draft)
+		covered, err := p.coveredByAnotherBrief(draft)
 		if err != nil {
 			return err
 		}
@@ -107,17 +107,35 @@ func clearEditorialHolds(stored string) (string, []string) {
 	return string(rewritten), cleared
 }
 
-// coveredByApprovedBrief reports whether an approved brief already lists a
-// CVE of the held draft. Releasing the draft would publish a second brief
-// about a vulnerability the feed already covers, so it stays held.
-func (p *Pipeline) coveredByApprovedBrief(draft *storage.Draft) (bool, error) {
+// hasEditorialHold reports whether the notes of a draft carry a hold.
+func hasEditorialHold(notes string) bool {
+	_, held := clearEditorialHolds(notes)
+	return len(held) > 0
+}
+
+// coveredByAnotherBrief reports whether another brief already carries a CVE
+// of the held draft: an approved one, or a pending one that is not held, which
+// is in flight or was released and waits for its feed commit. Releasing the
+// draft would publish a second brief about the same vulnerability, so it
+// stays held. Of two held drafts about one CVE the older is released.
+func (p *Pipeline) coveredByAnotherBrief(draft *storage.Draft) (bool, error) {
 	for cve := range briefCVEIDs(parseBriefFrontmatter(draft.BriefYAML)) {
 		indexed, err := p.db.NonRejectedDraftsIndexedForCVE(cve)
 		if err != nil {
 			return false, err
 		}
 		for _, other := range indexed {
-			if other.ID != draft.ID && other.Status == storage.StatusApproved && briefListsCVE(other.BriefYAML, cve) {
+			if other.ID == draft.ID || !briefListsCVE(other.BriefYAML, cve) {
+				continue
+			}
+			if other.Status == storage.StatusApproved {
+				return true, nil
+			}
+			pending, err := p.db.GetDraft(other.ID)
+			if err != nil {
+				return false, err
+			}
+			if pending != nil && !hasEditorialHold(pending.ValidationNotes) {
 				return true, nil
 			}
 		}

@@ -42,7 +42,9 @@ func (p *gatedPublisher) PublishDraft(s, id, claim string) error {
 //   - drafts are released while publication is switched off;
 //   - a CVE that an approved brief already covers gets a second brief;
 //   - a corroboration note appended to the notes keeps the draft held, or is
-//     lost by the release.
+//     lost by the release;
+//   - two held drafts about one CVE are both published, in one cycle or in
+//     the next, while the first still waits for its feed commit.
 func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
@@ -88,6 +90,13 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	const twinCVE = "CVE-2026-0003"
+	for id, age := range map[string]time.Duration{"twin-older": 3 * time.Hour, "twin-newer": 2 * time.Hour} {
+		add(id, clean(id)+"cves:\n  - id: "+twinCVE+"\n", held, age)
+		if err := db.IndexContent(&storage.ContentIndexEntry{CVEID: twinCVE, DraftID: id, SourceID: "fixture:" + id, Source: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	intentIDs := func() string {
 		t.Helper()
@@ -105,8 +114,8 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 		if err := p.releaseClearedEditorialHolds(now); err != nil {
 			t.Fatal(err)
 		}
-		if got := intentIDs(); got != "cleared,corroborated" {
-			t.Fatalf("cycle %d queued %q, want only the two cleared drafts", cycle, got)
+		if got := intentIDs(); got != "twin-older,cleared,corroborated" {
+			t.Fatalf("cycle %d queued %q, want only the three cleared drafts", cycle, got)
 		}
 	}
 	draft, err := db.GetDraft("cleared")
@@ -120,7 +129,7 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	if d, err := db.GetDraft("corroborated"); err != nil || d.ValidationNotes != wantNotes+corroboration {
 		t.Fatalf("corroborated draft notes: %+v %v", d, err)
 	}
-	for _, id := range []string{"too-old", "still-held", "contract", "covered"} {
+	for _, id := range []string{"too-old", "still-held", "contract", "covered", "twin-newer"} {
 		if d, err := db.GetDraft(id); err != nil || d.ValidationNotes != held {
 			t.Fatalf("%s changed: %+v %v", id, d, err)
 		}
@@ -128,8 +137,16 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 	if err := p.recoverPublicationIntents(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(pub.queued, ",") != "cleared,corroborated" || intentIDs() != "" {
+	if strings.Join(pub.queued, ",") != "twin-older,cleared,corroborated" || intentIDs() != "" {
 		t.Fatalf("published %v, intents left %q", pub.queued, intentIDs())
+	}
+	// The older twin is queued and waits for its feed commit: the newer one
+	// stays held, also in a later cycle.
+	if err := p.releaseClearedEditorialHolds(now); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := db.GetDraft("twin-newer"); err != nil || d.ValidationNotes != held || intentIDs() != "" {
+		t.Fatalf("second brief for one CVE: %+v %v, intents %q", d, err, intentIDs())
 	}
 
 	// A corrected check can clear many holds at once: one cycle releases a
@@ -152,12 +169,65 @@ func TestClearedEditorialHoldsAreReleasedOnce(t *testing.T) {
 		t.Fatalf("second wave left %d of %d drafts queued", len(all), editorialReleaseBatch+3)
 	}
 
-	off := New(Config{DB: db, Publisher: pub, AutoPublish: false, Logger: quietLogger()})
 	add("publication-off", clean("publication-off"), held, time.Minute)
-	if err := off.releaseClearedEditorialHolds(now); err != nil {
+	for name, off := range map[string]*Pipeline{
+		"switched off": New(Config{DB: db, Publisher: pub, AutoPublish: false, Logger: quietLogger()}),
+		"no publisher": New(Config{DB: db, AutoPublish: true, Logger: quietLogger()}),
+	} {
+		if err := off.releaseClearedEditorialHolds(now); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(intentIDs(), "publication-off") {
+			t.Fatalf("a draft was released with publication %s", name)
+		}
+	}
+}
+
+// A draft whose first publication is queued can change before the queue
+// accepts it, by an update that queues nothing itself. Ways this can go wrong,
+// each checked below:
+//   - the queued publication is discarded and nothing publishes the draft
+//     again: it stays pending with no hold and no publication (the defect);
+//   - the stale content is published instead of the current content;
+//   - current content the gate refuses is published, or is left without a
+//     hold an operator and the release can see;
+//   - a superseded update of an approved brief is published a second time.
+func TestSupersededFirstPublicationFollowsTheDraft(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	pub := &gatedPublisher{refuse: "RefusedWidget"}
+	p := New(Config{DB: db, Publisher: pub, AutoPublish: true, Logger: quietLogger()})
+	first := func(id, queued, current string) {
+		t.Helper()
+		if err := db.CreateDraftWithPublication(&storage.Draft{ID: id, Status: storage.StatusPending, Source: "fixture", BriefYAML: queued, CreatedAt: time.Now()}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateDraftYAML(id, current); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first("follows", "queued snapshot", "current snapshot")
+	first("refused", "queued snapshot", "current RefusedWidget snapshot")
+	if err := db.CreateDraft(&storage.Draft{ID: "approved", Status: storage.StatusApproved, Source: "fixture", BriefYAML: "published", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(intentIDs(), "publication-off") {
-		t.Fatal("a draft was released while publication is switched off")
+	if err := db.UpdateDraftYAMLWithPublication("approved", "queued update", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateDraftYAML("approved", "later update"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.recoverPublicationIntents(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(pub.queued, ",") != "follows" || pub.payload != "current snapshot" || pub.updates != 0 {
+		t.Fatalf("published drafts %v payload %q updates %d", pub.queued, pub.payload, pub.updates)
+	}
+	if intents, err := db.ListPublicationIntents(); err != nil || len(intents) != 0 {
+		t.Fatalf("intents left: %+v %v", intents, err)
+	}
+	refused, err := db.GetDraft("refused")
+	if err != nil || refused.Status != storage.StatusPending || !strings.Contains(refused.ValidationNotes, `"`+storage.EditorialHoldNotePrefix) {
+		t.Fatalf("refused content is not held: %+v %v", refused, err)
 	}
 }

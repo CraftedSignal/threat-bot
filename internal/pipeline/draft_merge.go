@@ -665,7 +665,7 @@ func (p *Pipeline) holdMergedBriefForReview(draftID string, item scraper.RawItem
 	if strings.TrimSpace(item.SourceID) == "" {
 		return false, &syntheticPublicationHold{draftID: draftID, candidate: merged, reason: reason}
 	}
-	if err := p.quarantine(item, merged, reason); err != nil {
+	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, merged, reason); err != nil {
 		return false, err
 	}
 	if err := p.markSeen(item); err != nil {

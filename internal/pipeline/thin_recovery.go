@@ -43,7 +43,7 @@ func (p *Pipeline) holdDraftRebuild(key string, state processingCandidate, candi
 		return err
 	}
 	reason = fmt.Sprintf("canonical draft %s requires editorial correction review: %s", state.RebuildDraftID, reason)
-	if err := p.quarantine(state.Item, candidate, reason); err != nil {
+	if err := p.db.QuarantinePipelineItem(state.Item.SourceID, state.Item.Source, state.Item.Title, candidate, reason); err != nil {
 		return err
 	}
 	p.logger.Warn("canonical rebuild held for editorial correction review", "draft_id", state.RebuildDraftID, "source_id", state.Item.SourceID, "reason", reason)
@@ -84,7 +84,7 @@ func (p *Pipeline) ensureDraftRebuildVisible(state processingCandidate) error {
 		return err
 	}
 	reason := fmt.Sprintf("canonical draft %s requires editorial correction review: saved candidate requires review", state.RebuildDraftID)
-	return p.quarantine(state.Item, state.BriefYAML, reason)
+	return p.db.QuarantinePipelineItem(state.Item.SourceID, state.Item.Source, state.Item.Title, state.BriefYAML, reason)
 }
 
 // finishDraftRebuild is reached only after the fresh candidate passed the full

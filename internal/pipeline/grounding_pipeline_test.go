@@ -241,6 +241,15 @@ func TestPipelineQuarantinesAfterMaxGroundingAttempts(t *testing.T) {
 	}
 	pipe := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 3, RetryBackoff: -time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	item := scraper.RawItem{SourceID: "kev:cap", Source: "cisa-kev", Title: "Vendor security advisory", Content: strings.Repeat("Confirmed vendor notice. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
+	// Queue the item as the runner does before the pipeline sees it.
+	item.Revision = item.ContentRevision()
+	payload, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: item.Source, Revision: item.Revision, Payload: string(payload)}}); err != nil {
+		t.Fatal(err)
+	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 			t.Fatal(err)
@@ -260,13 +269,9 @@ func TestPipelineQuarantinesAfterMaxGroundingAttempts(t *testing.T) {
 	if !strings.Contains(reason, "ungrounded after 1 attempts") {
 		t.Errorf("reason = %q", reason)
 	}
-	// The item is kept with its quarantine, so a replay does not depend on
-	// the source returning it again.
-	var kept scraper.RawItem
-	if raw, ok, err := db.KeptQuarantinedItem(item.SourceID); err != nil || !ok || json.Unmarshal([]byte(raw), &kept) != nil {
-		t.Fatalf("no readable copy of the quarantined item: ok=%v err=%v", ok, err)
-	}
-	if kept.SourceID != item.SourceID || kept.Source != item.Source || kept.Title != item.Title || !strings.HasPrefix(kept.Content, item.Content) || kept.SigmaRule == nil {
-		t.Errorf("kept item differs from the item the pipeline stopped on: %+v", kept)
+	// The queued item is kept with its quarantine, as the source delivered it,
+	// so a replay does not depend on the source returning it again.
+	if kept, ok, err := db.KeptQuarantinedItem(item.SourceID); err != nil || !ok || kept != string(payload) {
+		t.Errorf("kept copy = %q ok=%v err=%v, want the queued payload %q", kept, ok, err, payload)
 	}
 }

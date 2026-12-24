@@ -17,13 +17,14 @@ type polledSource struct {
 	name  string
 	items []scraper.RawItem
 	since time.Time
+	err   error
 }
 
 func (s *polledSource) Name() string { return s.name }
 
 func (s *polledSource) Poll(_ context.Context, since time.Time) ([]scraper.RawItem, error) {
 	s.since = since
-	return s.items, nil
+	return s.items, s.err
 }
 
 // fetchedSource fetches items by ID, so a replay must not poll it.
@@ -86,7 +87,8 @@ func TestPlanReplay(t *testing.T) {
 	runner.RegisterWithInterval(nvd, time.Hour)
 
 	ids := []string{"bsi:wanted", "bsi:stale", "bsi:gone", "nvd:CVE-2026-118252", "nvd:CVE-2026-999999", "elastic:rule"}
-	plan, err := planReplay(context.Background(), runner, ids, cutoff)
+	noCopy := func(string) (string, bool, error) { return "", false, nil }
+	plan, err := planReplay(context.Background(), runner, ids, cutoff, noCopy)
 	if err == nil || !strings.Contains(err.Error(), "elastic") {
 		t.Fatalf("err = %v, want the unregistered source reported", err)
 	}
@@ -100,8 +102,11 @@ func TestPlanReplay(t *testing.T) {
 	if !slices.Equal(plan.tooOld, []string{"bsi:stale"}) {
 		t.Errorf("tooOld %q, want the item published before the cutoff", plan.tooOld)
 	}
-	if !slices.Equal(plan.missing, []string{"bsi:gone", "nvd:CVE-2026-999999", "elastic:rule"}) {
-		t.Errorf("missing %q, want the items no source returned", plan.missing)
+	if !slices.Equal(plan.missing, []string{"bsi:gone", "nvd:CVE-2026-999999"}) {
+		t.Errorf("missing %q, want the items their source did not return", plan.missing)
+	}
+	if !slices.Equal(plan.unasked, []string{"elastic:rule"}) {
+		t.Errorf("unasked %q, want the item of the source that is not enabled", plan.unasked)
 	}
 	if !bsi.since.Equal(cutoff) {
 		t.Errorf("bsi polled since %s, want the cutoff %s", bsi.since, cutoff)
@@ -114,59 +119,70 @@ func TestPlanReplay(t *testing.T) {
 // A source lists an item for a limited time, so `sources replay` reported an
 // item the pipeline had stopped on a day earlier as "not returned by their
 // source" and queued nothing: a fix could not be applied to the item it was
-// made for. The pipeline now keeps the item with its quarantine.
+// made for. The item is now kept with its quarantine.
 //
 // What can go wrong in the replay, and is tested here:
 //
 //   - an item its source no longer returns is not replayed although its copy
 //     is kept (the defect);
-//   - the kept copy replaces the item as its source returns it now;
+//   - the kept copy replaces the item as its source returns it now, or is
+//     read although the source returned the item;
+//   - a source whose fetch failed is taken to no longer list the item, and a
+//     stale copy is queued;
+//   - the same for a source that is not enabled;
+//   - a fetch error is not returned;
 //   - a kept item published before the cutoff is queued, and the runner then
 //     skips it without a word;
-//   - a copy that cannot be read, or that is another item's, is queued;
+//   - a copy that cannot be decoded, or that is another item's, is queued or
+//     is dropped without an error;
 //   - an item with no copy is reported as anything but missing;
-//   - a failing store is not reported;
-//   - the report does not say which items came from a kept copy.
+//   - a failing store is not reported.
 func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 	now := time.Now().UTC()
 	cutoff := now.Add(-14 * 24 * time.Hour)
 	feed := &polledSource{name: "feed", items: []scraper.RawItem{
 		{SourceID: "feed:listed", Source: "feed", Content: "as the source returns it now", PublishedAt: now.Add(-time.Hour)},
 	}}
+	down := &polledSource{name: "down", err: errors.New("fetch refused")}
 	runner := scraper.NewRunner(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 14*24*time.Hour)
 	runner.RegisterWithInterval(feed, time.Hour)
+	runner.RegisterWithInterval(down, time.Hour)
 	stored := map[string]string{
 		"feed:listed":   `{"SourceID":"feed:listed","Source":"feed","Content":"the kept copy"}`,
 		"feed:gone":     `{"SourceID":"feed:gone","Source":"feed","Content":"the kept copy","PublishedAt":"` + now.Add(-48*time.Hour).Format(time.RFC3339) + `"}`,
 		"feed:old":      `{"SourceID":"feed:old","Source":"feed","PublishedAt":"` + now.Add(-20*24*time.Hour).Format(time.RFC3339) + `"}`,
 		"feed:garbled":  `{"SourceID":`,
 		"feed:mistaken": `{"SourceID":"feed:other","Source":"feed"}`,
+		"down:held":     `{"SourceID":"down:held","Source":"down"}`,
+		"off:held":      `{"SourceID":"off:held","Source":"off"}`,
 	}
-	lookups := 0
+	var lookups []string
 	kept := func(id string) (string, bool, error) {
-		lookups++
+		lookups = append(lookups, id)
 		if id == "feed:failing" {
 			return "", false, errors.New("store unavailable")
 		}
 		item, ok := stored[id]
 		return item, ok, nil
 	}
-	ids := []string{"feed:listed", "feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing"}
-	plan, err := planReplay(context.Background(), runner, ids, cutoff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = plan.useKeptItems(kept, cutoff)
-	for _, id := range []string{"feed:garbled", "feed:mistaken", "feed:failing"} {
-		if err == nil || !strings.Contains(err.Error(), id) {
-			t.Errorf("err = %v, want %s reported", err, id)
+	ids := []string{"feed:listed", "feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "down:held", "off:held"}
+	plan, err := planReplay(context.Background(), runner, ids, cutoff, kept)
+	for _, want := range []string{
+		"feed:garbled: decoding the kept copy",
+		`feed:mistaken: the kept copy is of another item, "feed:other"`,
+		"feed:failing: reading the kept copy: store unavailable",
+		"fetch refused",
+		"off: no enabled source",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q reported", err, want)
 		}
 	}
 	queued := map[string]string{}
 	for _, item := range plan.queue {
 		queued[item.SourceID] = item.Content
 	}
-	if len(queued) != 2 || queued["feed:listed"] != "as the source returns it now" || queued["feed:gone"] != "the kept copy" {
+	if len(plan.queue) != 2 || queued["feed:listed"] != "as the source returns it now" || queued["feed:gone"] != "the kept copy" {
 		t.Errorf("queued %q, want the listed item as its source returns it and the kept copy of the item that is gone", queued)
 	}
 	if !slices.Equal(plan.fromKept, []string{"feed:gone"}) {
@@ -176,9 +192,12 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 		t.Errorf("tooOld %q, want the kept item published before the cutoff", plan.tooOld)
 	}
 	if !slices.Equal(plan.missing, []string{"feed:garbled", "feed:mistaken", "feed:never", "feed:failing"}) {
-		t.Errorf("missing %q, want every item with no usable copy", plan.missing)
+		t.Errorf("missing %q, want every item its source no longer lists with no usable copy", plan.missing)
 	}
-	if lookups != len(ids)-1 {
-		t.Errorf("%d lookups, want one for each item its source did not return", lookups)
+	if !slices.Equal(plan.unasked, []string{"down:held", "off:held"}) {
+		t.Errorf("unasked %q, want the items whose source could not be asked", plan.unasked)
+	}
+	if !slices.Equal(lookups, []string{"feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing"}) {
+		t.Errorf("looked up %q, want only the items their source answered without", lookups)
 	}
 }

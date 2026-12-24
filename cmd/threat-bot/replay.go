@@ -27,49 +27,19 @@ const replayPollInterval = time.Hour
 type replayPlan struct {
 	queue    []scraper.RawItem // found and recent enough for the runner to accept
 	tooOld   []string          // published before the runner's lookback, so it would skip them
-	missing  []string          // no enabled source returned them and no copy of them is kept
+	missing  []string          // their source answered without them and no usable copy is kept
+	unasked  []string          // their source is not enabled or could not be asked
 	fromKept []string          // queued from the copy kept with their quarantine
-}
-
-// useKeptItems queues, for each requested item that no source returned, the
-// copy the pipeline kept when it stopped on the item. A source lists an item
-// for a limited time, and a replay is asked for after the fix, which can be
-// days later. An item its source still returns is never taken from a copy.
-// A copy that cannot be used leaves its item missing and is reported.
-func (plan *replayPlan) useKeptItems(kept func(sourceID string) (string, bool, error), cutoff time.Time) error {
-	var errs []error
-	var missing []string
-	for _, id := range plan.missing {
-		itemJSON, ok, err := kept(id)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: reading the kept copy: %w", id, err))
-		}
-		if err != nil || !ok {
-			missing = append(missing, id)
-			continue
-		}
-		var item scraper.RawItem
-		if err := json.Unmarshal([]byte(itemJSON), &item); err != nil || item.SourceID != id {
-			errs = append(errs, fmt.Errorf("%s: the kept copy is not this item (decoding: %v)", id, err))
-			missing = append(missing, id)
-			continue
-		}
-		if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
-			plan.tooOld = append(plan.tooOld, id)
-			continue
-		}
-		plan.queue = append(plan.queue, item)
-		plan.fromKept = append(plan.fromKept, id)
-	}
-	plan.missing = missing
-	return errors.Join(errs...)
 }
 
 // planReplay fetches the requested items as their sources serve them now. A
 // source that can fetch items by ID does so; any other source is polled back
-// to the cutoff and its items are matched by ID. Fetch errors are joined and
-// returned with the plan.
-func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutoff time.Time) (replayPlan, error) {
+// to the cutoff and its items are matched by ID. An item its source answered
+// without is queued from its kept copy, which kept looks up. An item whose
+// source is not enabled or failed is not: a failed fetch does not show that
+// the source dropped the item. Fetch errors and unusable copies are joined
+// and returned with the plan.
+func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutoff time.Time, kept func(sourceID string) (string, bool, error)) (replayPlan, error) {
 	var sources []string
 	bySource := make(map[string][]string)
 	for _, id := range ids {
@@ -83,6 +53,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 	var plan replayPlan
 	var errs []error
 	found := make(map[string]bool, len(ids))
+	answered := make(map[string]bool, len(sources))
 	for _, source := range sources {
 		s, ok := runner.Scraper(source)
 		if !ok {
@@ -99,6 +70,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", source, err))
 		}
+		answered[source] = err == nil
 		wanted := make(map[string]bool, len(bySource[source]))
 		for _, id := range bySource[source] {
 			wanted[id] = true
@@ -115,12 +87,55 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 			plan.queue = append(plan.queue, item)
 		}
 	}
+	var gone []string
 	for _, id := range ids {
-		if !found[id] {
-			plan.missing = append(plan.missing, id)
+		source, _, _ := strings.Cut(id, ":")
+		switch {
+		case found[id]:
+		case !answered[source]:
+			plan.unasked = append(plan.unasked, id)
+		default:
+			gone = append(gone, id)
 		}
 	}
+	errs = append(errs, plan.useKeptItems(gone, kept, cutoff))
 	return plan, errors.Join(errs...)
+}
+
+// useKeptItems queues, for each item its source no longer lists, the copy kept
+// with its quarantine. A source lists an item for a limited time, and a replay
+// is asked for after the fix, which can be days later. An item without a
+// usable copy is missing; a copy that cannot be used is also reported.
+func (plan *replayPlan) useKeptItems(gone []string, kept func(sourceID string) (string, bool, error), cutoff time.Time) error {
+	var errs []error
+	for _, id := range gone {
+		itemJSON, ok, err := kept(id)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: reading the kept copy: %w", id, err))
+		}
+		if err != nil || !ok {
+			plan.missing = append(plan.missing, id)
+			continue
+		}
+		var item scraper.RawItem
+		if err := json.Unmarshal([]byte(itemJSON), &item); err != nil {
+			errs = append(errs, fmt.Errorf("%s: decoding the kept copy: %w", id, err))
+			plan.missing = append(plan.missing, id)
+			continue
+		}
+		if item.SourceID != id {
+			errs = append(errs, fmt.Errorf("%s: the kept copy is of another item, %q", id, item.SourceID))
+			plan.missing = append(plan.missing, id)
+			continue
+		}
+		if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
+			plan.tooOld = append(plan.tooOld, id)
+			continue
+		}
+		plan.queue = append(plan.queue, item)
+		plan.fromKept = append(plan.fromKept, id)
+	}
+	return errors.Join(errs...)
 }
 
 // readReplayIDs returns the source IDs given as arguments, or read one per
@@ -187,8 +202,7 @@ func runSourcesReplay(args []string) {
 	registerScrapers(runner, cfg, ghTokenFn, nil, logger)
 
 	cutoff := time.Now().Add(-runner.Lookback())
-	plan, fetchErr := planReplay(context.Background(), runner, ids, cutoff)
-	fetchErr = errors.Join(fetchErr, plan.useKeptItems(db.KeptQuarantinedItem, cutoff))
+	plan, fetchErr := planReplay(context.Background(), runner, ids, cutoff, db.KeptQuarantinedItem)
 	if !*dryRun {
 		for _, item := range plan.queue {
 			itemJSON, err := json.Marshal(item)
@@ -223,6 +237,7 @@ func runSourcesReplay(args []string) {
 	printReplayIDs("of those, from the copy kept with their quarantine (their source no longer returns them)", plan.fromKept)
 	printReplayIDs("too old to replay (published before "+cutoff.Format(time.RFC3339)+")", plan.tooOld)
 	printReplayIDs("not returned by their source", plan.missing)
+	printReplayIDs("their source could not be asked, so they were not replayed (see the fetch errors)", plan.unasked)
 	if fetchErr != nil {
 		fmt.Printf("fetch errors:\n%v\n", fetchErr)
 	}

@@ -5,70 +5,119 @@ import (
 	"time"
 )
 
-// The pipeline kept nothing of an item it stopped on but its title and the
-// brief it had written. A replay then depended on the source returning the
-// item again, and a feed lists an entry for a day or two: a fix that came
-// later could not be applied to the item it was made for.
+// A replay depended on the source returning the item again, and a feed lists
+// an entry for a day or two: a fix that came later could not be applied to the
+// item it was made for. A quarantine now keeps the item as it was queued.
 //
 // What can go wrong in the store, and is tested here:
 //
-//   - the copy of an item is not kept, or is kept under another ID;
-//   - a later quarantine of the item keeps the first copy, not the item as
-//     the pipeline last read it;
-//   - an item without a readable copy erases the copy that is kept;
-//   - copies are never removed, or a copy is removed before its time;
-//   - an item the pipeline never stopped on has a copy.
+//   - the copy is not the queued payload, or is kept under another ID;
+//   - of two queued revisions the earlier one is kept;
+//   - an item that was never queued gets a copy, or gets no quarantine record;
+//   - a second quarantine of the item keeps the first copy because the record
+//     is kept;
+//   - an editorial hold keeps no copy;
+//   - the record is written although the copy failed;
+//   - an expired copy is returned before it is pruned;
+//   - copies are never removed, or a copy is removed before its time.
 func TestKeptQuarantinedItem(t *testing.T) {
 	db, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	kept := func(id string) string {
+	queue := func(id, revision, payload string) {
 		t.Helper()
-		item, ok, err := db.KeptQuarantinedItem(id)
+		if err := db.CommitIngestion("", time.Time{}, []IngestionCandidate{{SourceID: id, Source: "feed", Revision: revision, Payload: payload}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	quarantine := func(id string) {
+		t.Helper()
+		if err := db.QuarantinePipelineItem(id, "feed", "title", "brief", "held"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantKept := func(id, want string) {
+		t.Helper()
+		got, ok, err := db.KeptQuarantinedItem(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !ok {
-			return ""
+		if got != want || ok != (want != "") {
+			t.Errorf("copy of %s = %q ok=%v, want %q", id, got, ok, want)
 		}
-		return item
 	}
-	keep := func(id, item string) {
+	wantRecord := func(id string, want bool) {
 		t.Helper()
-		if err := db.KeepQuarantinedItem(id, item); err != nil {
+		_, ok, err := db.PipelineQuarantineReason(id)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if ok != want {
+			t.Errorf("quarantine record of %s: %v, want %v", id, ok, want)
+		}
 	}
-	if got := kept("feed:a"); got != "" {
-		t.Fatalf("an item that was never kept has the copy %q", got)
-	}
-	keep("feed:a", `{"SourceID":"feed:a","Content":"first"}`)
-	keep("feed:b", `{"SourceID":"feed:b"}`)
-	if kept("feed:a") != `{"SourceID":"feed:a","Content":"first"}` || kept("feed:b") != `{"SourceID":"feed:b"}` {
-		t.Fatalf("copies: a=%q b=%q", kept("feed:a"), kept("feed:b"))
-	}
-	keep("feed:a", `{"SourceID":"feed:a","Content":"second"}`)
-	if got := kept("feed:a"); got != `{"SourceID":"feed:a","Content":"second"}` {
-		t.Fatalf("a later quarantine kept %q, want the item as it was last read", got)
-	}
-	keep("feed:a", "")
-	if got := kept("feed:a"); got != `{"SourceID":"feed:a","Content":"second"}` {
-		t.Fatalf("an item without a copy erased the kept one: %q", got)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	// Copies leave with the next one that is kept after their retention.
+	// The revision queued last by time wins, not the one inserted last.
+	queue("feed:a", "r1", `{"Content":"later"}`)
+	queue("feed:a", "r2", `{"Content":"earlier"}`)
+	exec(`UPDATE ingestion_candidates SET queued_at = ? WHERE revision = 'r2'`, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano))
+	queue("feed:b", "r1", `{"Content":"b"}`)
+	wantKept("feed:a", "")
+	quarantine("feed:a")
+	quarantine("feed:b")
+	wantKept("feed:a", `{"Content":"later"}`)
+	wantKept("feed:b", `{"Content":"b"}`)
+
+	quarantine("feed:unqueued")
+	wantRecord("feed:unqueued", true)
+	wantKept("feed:unqueued", "")
+
+	queue("feed:a", "r3", `{"Content":"newest"}`)
+	quarantine("feed:a")
+	wantKept("feed:a", `{"Content":"newest"}`)
+
+	queue("feed:merge", "r1", `{"Content":"merge"}`)
+	if _, err := db.EnsureMergeReviewHold(MergeReviewHold{SourceID: "feed:merge", Source: "feed", Title: "title", RawOutput: "brief", Reason: "held", InputKey: "input", AttemptID: "attempt"}); err != nil {
+		t.Fatal(err)
+	}
+	wantKept("feed:merge", `{"Content":"merge"}`)
+
+	exec(`CREATE TRIGGER refuse_copy BEFORE INSERT ON quarantined_items BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	queue("feed:refused", "r1", `{}`)
+	if err := db.QuarantinePipelineItem("feed:refused", "feed", "title", "brief", "held"); err == nil {
+		t.Error("a failed copy was not reported")
+	}
+	wantRecord("feed:refused", false)
+	exec(`DROP TRIGGER refuse_copy`)
+
 	age := func(id string, d time.Duration) {
 		t.Helper()
-		if _, err := db.db.Exec(`UPDATE quarantined_items SET stored_at = ? WHERE source_id = ?`, time.Now().UTC().Add(-d), id); err != nil {
+		exec(`UPDATE quarantined_items SET stored_at = ? WHERE source_id = ?`, time.Now().UTC().Add(-d), id)
+	}
+	rows := func(id string) (n int) {
+		t.Helper()
+		if err := db.db.QueryRow(`SELECT COUNT(*) FROM quarantined_items WHERE source_id = ?`, id).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
+		return n
 	}
 	age("feed:a", quarantinedItemRetention+time.Hour)
 	age("feed:b", quarantinedItemRetention-time.Hour)
-	keep("feed:c", `{"SourceID":"feed:c"}`)
-	if kept("feed:a") != "" || kept("feed:b") == "" || kept("feed:c") == "" {
-		t.Fatalf("after the retention: a=%q b=%q c=%q, want only a removed", kept("feed:a"), kept("feed:b"), kept("feed:c"))
+	wantKept("feed:a", "")
+	wantKept("feed:b", `{"Content":"b"}`)
+	if rows("feed:a") != 1 {
+		t.Fatal("the expired copy was removed before a quarantine")
+	}
+	quarantine("feed:unqueued")
+	if rows("feed:a") != 0 || rows("feed:b") != 1 {
+		t.Errorf("after the next quarantine: a=%d b=%d rows, want only a removed", rows("feed:a"), rows("feed:b"))
 	}
 }

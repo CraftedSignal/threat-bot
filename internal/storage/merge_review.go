@@ -67,6 +67,9 @@ func (d *DB) ensureEditorialHold(hold MergeReviewHold, stage, expectedCheckpoint
 		WHERE ?`, hold.SourceID, hold.Source, hold.Title, hold.RawOutput, hold.Reason, now, n != 0 || expectedCheckpoint != ""); err != nil {
 		return false, err
 	}
+	if err := keepQuarantinedItem(tx, hold.SourceID); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}

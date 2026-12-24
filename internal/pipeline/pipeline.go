@@ -544,7 +544,7 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 }
 
 func (p *Pipeline) dropAbandonedBatchItem(item scraper.RawItem) error {
-	if err := p.quarantine(item, "", "paid batch work abandoned by an operator; the item was not processed"); err != nil {
+	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, "", "paid batch work abandoned by an operator; the item was not processed"); err != nil {
 		return err
 	}
 	if err := p.markSeen(item); err != nil {

@@ -18,37 +18,37 @@ func migrateQuarantinedItems(db *sql.DB) error {
 	return err
 }
 
-// KeepQuarantinedItem keeps the source item the pipeline stopped on, as the
-// pipeline last read it, and removes the copies that have outlived their
-// retention. A feed lists an entry for a day or two: without the copy, a
-// replay that is asked for after a fix finds nothing to replay. An empty item
-// keeps nothing and leaves an earlier copy in place.
-func (d *DB) KeepQuarantinedItem(sourceID, itemJSON string) error {
+// keepQuarantinedItem keeps the item a quarantine record is written for, in
+// the caller's transaction, and removes the copies that have outlived their
+// retention. The copy is the payload of the item's most recently queued
+// revision, which is the item as its source delivered it: the pipeline's own
+// copy already carries the fetched article and social context, and a replay
+// would add them again. An item with no queued revision gets no copy.
+func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 	now := time.Now().UTC()
-	tx, err := d.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM quarantined_items WHERE stored_at < ?`, now.Add(-quarantinedItemRetention)); err != nil {
 		return fmt.Errorf("removing expired quarantined items: %w", err)
 	}
-	if itemJSON != "" {
-		if _, err := tx.Exec(
-			`INSERT INTO quarantined_items (source_id, item_json, stored_at) VALUES (?, ?, ?)
-			 ON CONFLICT(source_id) DO UPDATE SET item_json = excluded.item_json, stored_at = excluded.stored_at`,
-			sourceID, itemJSON, now,
-		); err != nil {
-			return fmt.Errorf("keeping quarantined item: %w", err)
-		}
+	if _, err := tx.Exec(
+		`INSERT INTO quarantined_items (source_id, item_json, stored_at)
+		 SELECT source_id, payload, ? FROM ingestion_candidates WHERE source_id = ?
+		 ORDER BY julianday(queued_at) DESC, rowid DESC LIMIT 1
+		 ON CONFLICT(source_id) DO UPDATE SET item_json = excluded.item_json, stored_at = excluded.stored_at`,
+		now, sourceID,
+	); err != nil {
+		return fmt.Errorf("keeping quarantined item: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
-// KeptQuarantinedItem returns the kept copy of a quarantined item.
+// KeptQuarantinedItem returns the kept copy of a quarantined item, unless it
+// has outlived its retention and only awaits removal.
 func (d *DB) KeptQuarantinedItem(sourceID string) (string, bool, error) {
 	var itemJSON string
-	err := d.db.QueryRow(`SELECT item_json FROM quarantined_items WHERE source_id = ?`, sourceID).Scan(&itemJSON)
+	err := d.db.QueryRow(
+		`SELECT item_json FROM quarantined_items WHERE source_id = ? AND stored_at >= ?`,
+		sourceID, time.Now().UTC().Add(-quarantinedItemRetention),
+	).Scan(&itemJSON)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}

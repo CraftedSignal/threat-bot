@@ -37,16 +37,18 @@ func TestPublicationQualityCannotBeBypassedByStoredBriefRender(t *testing.T) {
 	}
 }
 
-func TestPublicationChecksDetectionCoverageAfterInvalidRulesAreRemoved(t *testing.T) {
+// A brief whose only detector is an invalid rule is published without the
+// rule. Missing detection coverage is noted at assembly; it is not a reason to
+// withhold a brief.
+func TestPublicationKeepsBriefWhoseOnlyRuleIsInvalid(t *testing.T) {
 	b := BundleBrief{ID: "brief-server", Slug: "2026-11-server", Title: "Server abuse", Summary: "The source reports server abuse.", Content: "An observed attack targets a server application.", Severity: "high", PublishedAt: "2026-11-14T06:23:40Z", References: []string{"https://vendor.example/advisory"}, TTPs: []BundleTTP{{TacticID: "TA0001", TacticName: "Initial Access", TechniqueID: "T1190", TechniqueName: "Exploit Public-Facing Application", Evidence: "Observed server abuse"}}, Rules: []BundleRule{{Title: "Invalid rule"}}}
 	raw, _ := yaml.Marshal(b)
 	p := &Publisher{logger: slog.Default()}
-	err := p.Publish(string(raw))
-	if err == nil || !strings.Contains(err.Error(), "rule or hunt lead") {
-		t.Fatalf("rule removal bypassed coverage gate: %v", err)
+	if err := p.Publish(string(raw)); err != nil {
+		t.Fatalf("a brief without detection coverage was refused: %v", err)
 	}
-	if len(p.pending) != 0 {
-		t.Fatal("brief buffered after losing sole detector")
+	if len(p.pending) != 1 || len(p.pending[0].Rules) != 0 || len(p.pending[0].TTPs) != 1 {
+		t.Fatalf("buffered briefs: %+v, want the brief with its TTP and without the invalid rule", p.pending)
 	}
 }
 

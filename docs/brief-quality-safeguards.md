@@ -19,10 +19,19 @@ separate live-experiment workflow.
 
 All publication routes apply the same final semantic contract to the normalized
 snapshot. Summary-only bodies, empty operational guidance, marketplace product
-slogans, invalid detection coverage and blocking QA findings require review.
+slogans and blocking QA findings require review.
 Canonical product names remain separate from affected-version qualifiers.
 The deterministic narrative and action-plan checks live in `pkg/publicfeed` so
 pipeline decisions and public-feed validation use the same readiness contract.
+
+Detection coverage is not part of that contract. A brief that names TTPs is
+asked for a way to look for them: when it has no valid rule and no hunt lead,
+assembly has a model write a hunt lead, once, and keeps the lead only if it
+passes its own fact check. A brief that ends with neither is published with the
+note `no grounded detection rule or hunt lead covers the source-supported
+TTPs`. An empty lead or an invalid rule does not count as coverage. Dedup treats
+a brief without coverage as thin, so a later source about the same subject is
+merged into it and can add the coverage.
 
 A new brief these checks object to is stored as a pending draft with an
 `editorial review: ...` note. Each processing cycle reads the held drafts of the

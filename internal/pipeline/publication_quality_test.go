@@ -110,15 +110,15 @@ func TestPublicationRequiresSubstantiveContentAndResponse(t *testing.T) {
 
 func TestPublicationDoesNotCountEmptyHuntLeadsAsCoverage(t *testing.T) {
 	raw := "title: Observed server abuse\ncontent: The source reports server abuse.\nttps:\n  - technique_id: T1190\naction_plan:\n  hunt_leads: [{}]\n"
-	if issues := strings.Join(ValidatePublicationConsistency(raw), "; "); !strings.Contains(issues, "rule or hunt lead") {
-		t.Fatalf("empty lead bypassed coverage check: %s", issues)
+	if !lacksDetectionCoverageYAML(raw) {
+		t.Fatal("an empty lead counts as detection coverage")
 	}
 }
 
 func TestPublicationDoesNotCountInvalidRulesAsCoverage(t *testing.T) {
 	raw := "title: Observed server abuse\ncontent: The source reports server abuse.\nttps:\n  - technique_id: T1190\nrules: [{}]\n"
-	if issues := strings.Join(ValidatePublicationConsistency(raw), "; "); !strings.Contains(issues, "rule or hunt lead") {
-		t.Fatalf("empty rule bypassed coverage check: %s", issues)
+	if !lacksDetectionCoverageYAML(raw) {
+		t.Fatal("an invalid rule counts as detection coverage")
 	}
 }
 

@@ -49,30 +49,30 @@ func groundedHuntLeadPipeline(t *testing.T, grounded bool, groundingErr error, g
 	return New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 }
 
-func TestHuntLeadRepairIsGroundedBeforeItClearsReview(t *testing.T) {
+func TestHuntLeadRepairIsGroundedBeforeItIsKept(t *testing.T) {
 	item := scraper.RawItem{Title: "Loader", URL: "https://example.com/a", Content: "The loader creates a scheduled task named Updater."}
 
 	calls := 0
 	p := groundedHuntLeadPipeline(t, true, nil, &calls)
 	got, ok := p.repairMissingHuntLeadGrounded(context.Background(), item, ttpsOnlyBriefYAML)
-	if !ok || calls != 1 || len(ValidatePublicationConsistency(got)) != 0 {
-		t.Fatalf("grounded repair: ok=%v calls=%d issues=%v", ok, calls, ValidatePublicationConsistency(got))
+	if !ok || calls != 1 || lacksDetectionCoverageYAML(got) || len(ValidatePublicationConsistency(got)) != 0 {
+		t.Fatalf("grounded repair: ok=%v calls=%d covered=%v issues=%v", ok, calls, !lacksDetectionCoverageYAML(got), ValidatePublicationConsistency(got))
 	}
 
 	calls = 0
 	p = groundedHuntLeadPipeline(t, false, nil, &calls)
 	got, ok = p.repairMissingHuntLeadGrounded(context.Background(), item, ttpsOnlyBriefYAML)
 	if ok || calls != 1 || got != ttpsOnlyBriefYAML {
-		t.Fatalf("ungrounded repair: ok=%v calls=%d changed=%v; the brief must stay as it was and held", ok, calls, got != ttpsOnlyBriefYAML)
+		t.Fatalf("ungrounded repair: ok=%v calls=%d changed=%v; the brief must stay as it was", ok, calls, got != ttpsOnlyBriefYAML)
 	}
-	if len(ValidatePublicationConsistency(got)) == 0 {
-		t.Fatal("an ungrounded repair cleared the review issue")
+	if !lacksDetectionCoverageYAML(got) {
+		t.Fatal("an ungrounded repair counts as detection coverage")
 	}
 
 	calls = 0
 	p = groundedHuntLeadPipeline(t, true, errors.New("model down"), &calls)
 	if got, ok = p.repairMissingHuntLeadGrounded(context.Background(), item, ttpsOnlyBriefYAML); ok || got != ttpsOnlyBriefYAML {
-		t.Fatal("a failed grounding check must leave the brief held")
+		t.Fatal("a failed grounding check must leave the brief as it was")
 	}
 }
 

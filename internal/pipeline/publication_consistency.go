@@ -77,16 +77,14 @@ func ValidatePublicationConsistency(rawYAML string) []string {
 		}
 	}
 
-	// The assembler is instructed to emit TTPs only for source-supported
-	// behavior. If that behavior cannot ground a portable Sigma rule, it still
-	// needs an operational hunt lead; otherwise the brief tells defenders what
-	// happened without giving them a way to look for it.
-	ttps := briefTTPs(brief)
-	if lacksDetectionCoverage(brief) {
-		issues = append(issues, "source-supported TTPs require at least one grounded detection rule or hunt lead")
-	}
-
-	for _, entry := range ttps {
+	// A brief that names TTPs without a rule or a hunt lead tells defenders
+	// what happened without a way to look for it. That is a gap, not a
+	// finding here: assembly asks for a hunt lead and notes the gap when it
+	// gets none (noDetectionCoverageNote). As a finding it withheld a
+	// fact-checked brief for good, from the release of cleared holds and from
+	// an operator's approval alike, because the model-written lead had failed
+	// its own check.
+	for _, entry := range briefTTPs(brief) {
 		ttp, ok := asStringMap(entry)
 		if !ok || publicationString(ttp["technique_id"]) != "T1203" {
 			continue
@@ -310,6 +308,11 @@ func briefTTPs(brief map[string]any) []any {
 	}
 	return ttps
 }
+
+// noDetectionCoverageNote is the validation note of a brief that names TTPs
+// and is published with neither a rule nor a hunt lead to look for them. It
+// does not hold the draft.
+const noDetectionCoverageNote = "no grounded detection rule or hunt lead covers the source-supported TTPs"
 
 // lacksDetectionCoverage reports whether a brief names TTPs but offers neither
 // a rule nor a hunt lead to look for them.

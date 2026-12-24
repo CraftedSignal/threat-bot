@@ -99,7 +99,6 @@ action_plan:
     - action: Audit roles with the schedule_search capability.
       evidence: Vendor safeguard documentation.
 `,
-			contains: "rule or hunt lead",
 		},
 		{
 			name: "Splunk behavior with operational hunt",

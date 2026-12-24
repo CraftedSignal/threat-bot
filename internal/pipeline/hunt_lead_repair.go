@@ -32,8 +32,8 @@ type huntLeadRepairResult struct {
 
 // repairMissingHuntLead makes one attempt to give a brief that names TTPs but
 // has no rule or hunt lead a hunt lead covering them. It reports whether the
-// brief was changed. Any failure leaves the brief as it was, so the caller
-// holds it for review as before; there is no second attempt.
+// brief was changed. Any failure leaves the brief as it was, without a lead;
+// there is no second attempt.
 func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil || !lacksDetectionCoverage(brief) {
@@ -63,7 +63,7 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 
 	var result huntLeadRepairResult
 	if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_repair"}), prompt, huntLeadRepairSystem, &result); err != nil {
-		p.logger.Info("hunt lead repair unavailable; holding brief for review", "source_id", item.SourceID, "error", err)
+		p.logger.Info("hunt lead repair unavailable; brief keeps no hunt lead", "source_id", item.SourceID, "error", err)
 		return briefYAML, false
 	}
 
@@ -84,7 +84,7 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 		leads = append(leads, lead)
 	}
 	if len(leads) == 0 {
-		p.logger.Info("hunt lead repair produced no lead covering the TTPs; holding brief for review", "source_id", item.SourceID)
+		p.logger.Info("hunt lead repair produced no lead covering the TTPs; brief keeps no hunt lead", "source_id", item.SourceID)
 		return briefYAML, false
 	}
 
@@ -100,7 +100,7 @@ func (p *Pipeline) repairMissingHuntLead(ctx context.Context, item scraper.RawIt
 	}
 	validated, _, err := p.validator.Validate(string(encoded))
 	if err != nil || lacksDetectionCoverageYAML(validated) {
-		p.logger.Info("hunt lead repair did not validate; holding brief for review", "source_id", item.SourceID)
+		p.logger.Info("hunt lead repair did not validate; brief keeps no hunt lead", "source_id", item.SourceID)
 		return briefYAML, false
 	}
 	return validated, true
@@ -116,9 +116,8 @@ func lacksDetectionCoverageYAML(briefYAML string) bool {
 
 // repairMissingHuntLeadGrounded is repairMissingHuntLead plus a grounding check
 // of the repaired brief against the same source. The lead, evidence and
-// data_needed text is model-written, so it must not clear the review hold
-// unless it is grounded. When the check fails or errors, the brief is returned
-// exactly as it was and is held for review.
+// data_needed text is model-written, so it is kept only if it is grounded.
+// When the check fails or errors, the brief is returned exactly as it was.
 func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scraper.RawItem, briefYAML string) (string, bool) {
 	repaired, ok := p.repairMissingHuntLead(ctx, item, briefYAML)
 	if !ok {
@@ -130,7 +129,7 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 		if result != nil {
 			issues = result.Issues
 		}
-		p.logger.Info("hunt lead repair not grounded; holding brief for review", "source_id", item.SourceID, "error", err, "issues", issues)
+		p.logger.Info("hunt lead repair not grounded; brief keeps no hunt lead", "source_id", item.SourceID, "error", err, "issues", issues)
 		return briefYAML, false
 	}
 	return repaired, true

@@ -53,8 +53,8 @@ func TestRepairMissingHuntLeadAddsLeadCoveringTTPs(t *testing.T) {
 		}}
 		return nil
 	})
-	if issues := ValidatePublicationConsistency(ttpsOnlyBriefYAML); len(issues) == 0 {
-		t.Fatal("fixture should start with a TTP coverage issue")
+	if !lacksDetectionCoverageYAML(ttpsOnlyBriefYAML) {
+		t.Fatal("fixture should start without detection coverage")
 	}
 	got, repaired := p.repairMissingHuntLead(context.Background(), scraper.RawItem{Title: "Loader", Content: "The loader creates a scheduled task named Updater."}, ttpsOnlyBriefYAML)
 	if !repaired || calls != 1 {
@@ -63,8 +63,8 @@ func TestRepairMissingHuntLeadAddsLeadCoveringTTPs(t *testing.T) {
 	if !strings.Contains(got, "Scheduled tasks named Updater") {
 		t.Fatalf("hunt lead missing from brief:\n%s", got)
 	}
-	if issues := ValidatePublicationConsistency(got); len(issues) != 0 {
-		t.Fatalf("repaired brief still has issues: %v", issues)
+	if issues := ValidatePublicationConsistency(got); len(issues) != 0 || lacksDetectionCoverageYAML(got) {
+		t.Fatalf("repaired brief: issues %v, still without detection coverage=%v", issues, lacksDetectionCoverageYAML(got))
 	}
 }
 

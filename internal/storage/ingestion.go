@@ -153,11 +153,13 @@ const dueRetrySQL = `SELECT c.source_id,c.source,c.revision,c.payload FROM inges
 // moves it behind all currently waiting work, even under continuous arrivals.
 // Byte-limited batches retain the same order and single-candidate escape hatch.
 //
-// A retry that has fallen due does not wait for that rotation: with thousands
-// of held candidates a turn comes round once a day, long after a retry saved
-// for minutes or hours. Due retries are served first, in at most half of the
-// batch so that the rotation is never starved, and once each: delivery moves
-// a candidate behind its retry time until the pipeline saves a later one.
+// A retry whose saved retry time has passed does not wait for that rotation:
+// with thousands of held candidates a turn comes round once a day, long after
+// a retry saved for minutes or hours. Due retries are served first, in at most
+// half of the batch and half of its bytes so that the rotation is never
+// starved, and once each: delivery moves a candidate behind its retry time
+// until the pipeline saves a later one. A candidate that is deferred without
+// a later retry time waits for the rotation, as before.
 func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("ingestion delivery limit must be positive")
@@ -181,18 +183,21 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 		return nil, err
 	}
 	var out []IngestionCandidate
-	payloadBytes, full := 0, false
 	taken := map[IngestionCandidate]bool{}
 	// take appends the rows of one query until out holds upTo candidates or
-	// the byte budget is spent.
-	take := func(upTo int, query string, args ...any) error {
-		if full || len(out) >= upTo {
-			return nil
+	// the rows it added reach byteBudget, and returns the bytes it added. Its
+	// first row is always delivered, even if it alone exceeds the soft byte
+	// budget: that row remains bounded by the ingestion/event read limits, and
+	// neither the due retries nor the rotation can keep the other waiting.
+	take := func(upTo, byteBudget int, query string, args ...any) (int, error) {
+		if len(out) >= upTo {
+			return 0, nil
 		}
 		rows, err := tx.Query(query, args...)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		added, first := 0, true
 		for rows.Next() && len(out) < upTo {
 			var c IngestionCandidate
 			if err = rows.Scan(&c.SourceID, &c.Source, &c.Revision, &c.Payload); err != nil {
@@ -202,15 +207,13 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 			if taken[key] {
 				continue
 			}
-			// Deliver at least one candidate, even if it alone exceeds the soft
-			// byte budget. It remains bounded by the ingestion/event read limits.
-			if len(out) > 0 && payloadBytes+len(c.Payload) > maxIngestionDeliveryBytes {
-				full = true
+			if !first && added+len(c.Payload) > byteBudget {
 				break
 			}
+			first = false
 			taken[key] = true
 			out = append(out, c)
-			payloadBytes += len(c.Payload)
+			added += len(c.Payload)
 		}
 		if err == nil {
 			err = rows.Err()
@@ -218,13 +221,14 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 		if closeErr := rows.Close(); err == nil {
 			err = closeErr
 		}
-		return err
+		return added, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if err = take(limit/2, dueRetrySQL, now, limit/2); err != nil {
+	dueBytes, err := take(limit/2, maxIngestionDeliveryBytes/2, dueRetrySQL, now, limit/2)
+	if err != nil {
 		return nil, err
 	}
-	if err = take(limit, rotationSQL, limit+len(out)); err != nil {
+	if _, err = take(limit, maxIngestionDeliveryBytes-dueBytes, rotationSQL, limit+len(out)); err != nil {
 		return nil, err
 	}
 	for _, c := range out {

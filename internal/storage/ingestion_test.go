@@ -324,3 +324,114 @@ func TestIngestionDeliverySupersedesOlderRevisionsOfASource(t *testing.T) {
 		}
 	}
 }
+
+// A candidate whose retry time has passed must not wait for a whole rotation
+// of the queue. Ways this can go wrong, each checked below:
+//  1. a due retry is served after candidates that only wait (the defect: in
+//     production the configured two-hour retry took a median of 26 hours);
+//  2. a retry that is not due yet jumps the queue;
+//  3. a due retry keeps its priority after it was served (a hot loop);
+//  4. due retries take the whole batch and starve the rotation;
+//  5. a hold saved with the zero retry time counts as due;
+//  6. several due retries are not served oldest due first;
+//  7. a candidate processed straight from its poll, never delivered by the
+//     queue, gets no priority when its retry is due;
+//  8. one batch delivers a candidate twice, or more than the limit;
+//  9. a batch of one stops rotating.
+func TestIngestionDeliveryServesDueRetriesBeforeTheRotation(t *testing.T) {
+	db, err := Open(t.TempDir() + "/queue.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	stamp := func(at time.Time) string { return at.Format(time.RFC3339Nano) }
+	queue := func(id string, queued time.Time, delivered string) {
+		t.Helper()
+		if _, err := db.db.Exec(`INSERT INTO ingestion_candidates(source_id,revision,source,payload,payload_bytes,queued_at,delivered_at) VALUES(?,?,?,?,?,?,?)`, id, "r", "stream", "p", 1, stamp(queued), delivered); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint := func(id string, retry time.Time) {
+		t.Helper()
+		if err := db.PutProcessingCheckpoint(ProcessingCheckpoint{SourceID: id, InputKey: "k", Payload: "state", RetryAt: retry}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Twenty holds, served between 40 and 21 hours ago: the rotation.
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("hold-%02d", i)
+		queue(id, now.Add(-72*time.Hour), stamp(now.Add(-time.Duration(40-i)*time.Hour)))
+		checkpoint(id, time.Time{})
+	}
+	// Served two hours ago, retry due one hour ago and half an hour ago.
+	queue("due-later", now.Add(-50*time.Hour), stamp(now.Add(-2*time.Hour)))
+	checkpoint("due-later", now.Add(-30*time.Minute))
+	queue("due-first", now.Add(-50*time.Hour), stamp(now.Add(-2*time.Hour)))
+	checkpoint("due-first", now.Add(-time.Hour))
+	// Processed straight from its poll three hours ago, retry due since.
+	queue("due-undelivered", now.Add(-3*time.Hour), "")
+	checkpoint("due-undelivered", now.Add(-2*time.Hour))
+	// Served two hours ago, retry only due in an hour.
+	queue("not-due", now.Add(-50*time.Hour), stamp(now.Add(-2*time.Hour)))
+	checkpoint("not-due", now.Add(time.Hour))
+
+	ids := func(batch []IngestionCandidate) []string {
+		out := make([]string, len(batch))
+		for i, c := range batch {
+			out[i] = c.SourceID
+		}
+		return out
+	}
+	first, err := db.NextIngestionCandidates(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ids(first)
+	want := []string{"due-undelivered", "due-first", "due-later", "hold-00", "hold-01", "hold-02", "hold-03", "hold-04"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("first batch\n got %v\nwant %v", got, want)
+	}
+	// Served once, a due retry is ordinary waiting work again, and the retry
+	// that is not due never left the rotation.
+	second, err := db.NextIngestionCandidates(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids(second) {
+		if strings.HasPrefix(id, "due-") || id == "not-due" {
+			t.Fatalf("second batch serves %q ahead of the rotation: %v", id, ids(second))
+		}
+	}
+	if len(second) != 8 || second[0].SourceID != "hold-05" {
+		t.Fatalf("rotation did not continue where it stopped: %v", ids(second))
+	}
+
+	// More due retries than half a batch: the rotation keeps its half.
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("flood-%02d", i)
+		queue(id, now.Add(-50*time.Hour), stamp(now.Add(-2*time.Hour)))
+		checkpoint(id, now.Add(-time.Duration(60-i)*time.Minute))
+	}
+	third, err := db.NextIngestionCandidates(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = ids(third)
+	want = []string{"flood-00", "flood-01", "flood-02", "flood-03", "hold-13", "hold-14", "hold-15", "hold-16"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("flooded batch\n got %v\nwant %v", got, want)
+	}
+	seen := map[string]bool{}
+	for _, id := range got {
+		if seen[id] {
+			t.Fatalf("batch delivers %q twice: %v", id, got)
+		}
+		seen[id] = true
+	}
+	// A batch of one has no room for a priority share and still rotates.
+	one, err := db.NextIngestionCandidates(1)
+	if err != nil || len(one) != 1 || one[0].SourceID != "hold-17" {
+		t.Fatalf("batch of one: %v %v", ids(one), err)
+	}
+}

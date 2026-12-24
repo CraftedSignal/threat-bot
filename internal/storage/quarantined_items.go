@@ -13,7 +13,7 @@ const quarantinedItemRetention = 7 * 24 * time.Hour
 
 func migrateQuarantinedItems(db *sql.DB) error {
 	_, err := db.Exec(`
- CREATE TABLE IF NOT EXISTS quarantined_items (source_id TEXT PRIMARY KEY, item_json TEXT NOT NULL, stored_at DATETIME NOT NULL);
+ CREATE TABLE IF NOT EXISTS quarantined_items (source_id TEXT PRIMARY KEY, revision TEXT NOT NULL, item_json TEXT NOT NULL, stored_at DATETIME NOT NULL);
  CREATE INDEX IF NOT EXISTS idx_quarantined_items_stored_at ON quarantined_items(stored_at);`)
 	return err
 }
@@ -30,10 +30,10 @@ func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 		return fmt.Errorf("removing expired quarantined items: %w", err)
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO quarantined_items (source_id, item_json, stored_at)
-		 SELECT source_id, payload, ? FROM ingestion_candidates WHERE source_id = ?
+		`INSERT INTO quarantined_items (source_id, revision, item_json, stored_at)
+		 SELECT source_id, revision, payload, ? FROM ingestion_candidates WHERE source_id = ?
 		 ORDER BY julianday(queued_at) DESC, rowid DESC LIMIT 1
-		 ON CONFLICT(source_id) DO UPDATE SET item_json = excluded.item_json, stored_at = excluded.stored_at`,
+		 ON CONFLICT(source_id) DO UPDATE SET revision = excluded.revision, item_json = excluded.item_json, stored_at = excluded.stored_at`,
 		now, sourceID,
 	); err != nil {
 		return fmt.Errorf("keeping quarantined item: %w", err)

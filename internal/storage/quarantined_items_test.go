@@ -20,7 +20,12 @@ import (
 //   - an editorial hold keeps no copy;
 //   - the record is written although the copy failed;
 //   - an expired copy is returned before it is pruned;
-//   - copies are never removed, or a copy is removed before its time.
+//   - copies are never removed, or a copy is removed before its time;
+//   - the retention is much shorter or longer than the seven days promised;
+//   - a source review hold keeps no copy;
+//   - a copy outlives the processing of another revision of its item;
+//   - a copy is removed when its own revision is marked processed, as the
+//     give-up path does, or when another item is.
 func TestKeptQuarantinedItem(t *testing.T) {
 	db, err := Open(":memory:")
 	if err != nil {
@@ -108,6 +113,48 @@ func TestKeptQuarantinedItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantKept("feed:merge", `{"Content":"merge"}`)
+
+	queue("feed:source", "r1", `{"Content":"source"}`)
+	if err := db.PutProcessingCheckpoint(ProcessingCheckpoint{SourceID: "feed:source", InputKey: "input", Payload: "checkpoint", RetryAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnsureSourceReviewHold(MergeReviewHold{SourceID: "feed:source", Source: "feed", Title: "title", RawOutput: "brief", Reason: "held", InputKey: "input", AttemptID: "attempt"}, "checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	wantKept("feed:source", `{"Content":"source"}`)
+
+	// The give-up path quarantines a revision and then marks it processed.
+	seen := func(id, revision string) {
+		t.Helper()
+		if err := db.MarkSeenRevision(id, "feed", "title", revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue("feed:seen", "r1", `{"Content":"r1"}`)
+	quarantine("feed:seen")
+	seen("feed:seen", "r1")
+	seen("feed:other", "r2")
+	wantKept("feed:seen", `{"Content":"r1"}`)
+	seen("feed:seen", "r2")
+	wantKept("feed:seen", "")
+
+	// A later quarantine of a newer revision keeps that revision's copy.
+	queue("feed:moved", "r1", `{"Content":"r1"}`)
+	quarantine("feed:moved")
+	queue("feed:moved", "r2", `{"Content":"r2"}`)
+	quarantine("feed:moved")
+	seen("feed:moved", "r2")
+	wantKept("feed:moved", `{"Content":"r2"}`)
+
+	const day = 24 * time.Hour
+	queue("feed:young", "r1", `{"Content":"young"}`)
+	queue("feed:aged", "r1", `{"Content":"aged"}`)
+	quarantine("feed:young")
+	quarantine("feed:aged")
+	age("feed:young", 6*day)
+	age("feed:aged", 8*day)
+	wantKept("feed:young", `{"Content":"young"}`)
+	wantKept("feed:aged", "")
 
 	exec(`CREATE TRIGGER refuse_copy BEFORE INSERT ON quarantined_items BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 	queue("feed:refused", "r1", `{}`)

@@ -38,17 +38,19 @@ func (d *DB) HuntLeadRetries(build string) (map[string]HuntLeadRetry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	retries := map[string]HuntLeadRetry{}
 	for rows.Next() {
 		var draftID string
 		var retry HuntLeadRetry
 		if err := rows.Scan(&draftID, &retry.AskedAt, &retry.Unanswered); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		retries[draftID] = retry
 	}
-	return retries, rows.Err()
+	err = rows.Err()
+	_ = rows.Close()
+	return retries, err
 }
 
 // RecordHuntLeadRetry records a request of build for the hunt lead of the held

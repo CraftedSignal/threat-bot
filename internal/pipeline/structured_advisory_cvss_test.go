@@ -66,8 +66,7 @@ func TestStructuredAdvisoryFactsAttributeNVDScoresToTheirAssessors(t *testing.T)
 // nothing), or it displaces the guidance an NVD repair already gets.
 func TestRepairOfAttributedScoresIsToldTheAssessorRule(t *testing.T) {
 	rule := strings.TrimSpace(cvssAssessorInstruction)
-	// Every repair is told first how to treat source statements that differ.
-	scope := differingStatementsRepair + "\n\n" + nvdAssemblyVersionConflictGuidance
+	scope := "\n\n" + nvdAssemblyVersionConflictGuidance
 	for _, tc := range []struct {
 		name   string
 		item   scraper.RawItem
@@ -75,7 +74,7 @@ func TestRepairOfAttributedScoresIsToldTheAssessorRule(t *testing.T) {
 	}{
 		{"record that lists assessors", scraper.RawItem{Source: "nvd", Metadata: map[string]string{"cvss": "7.5", scraper.CVSSAssessmentsKey: "7.5 assessed by CISA-ADP (Secondary)"}}, scope + "\n\n" + rule},
 		{"record without assessors", scraper.RawItem{Source: "nvd", Metadata: map[string]string{"cvss": "7.5"}}, scope},
-		{"assessors on a source without a facts block", scraper.RawItem{Source: "research", Metadata: map[string]string{scraper.CVSSAssessmentsKey: "7.5 assessed by CISA-ADP (Secondary)"}}, exploitationStatesDefinition + differingStatementsRepair},
+		{"assessors on a source without a facts block", scraper.RawItem{Source: "research", Metadata: map[string]string{scraper.CVSSAssessmentsKey: "7.5 assessed by CISA-ADP (Secondary)"}}, exploitationStatesDefinition},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var request string

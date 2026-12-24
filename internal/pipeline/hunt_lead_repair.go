@@ -136,22 +136,31 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 	return repaired, true
 }
 
-// huntLeadGroundingView is the grounding view of only what the repair added:
-// the brief title and its action_plan.hunt_leads. The rest of the enriched
-// brief carries fields the pipeline added deterministically (CVE data,
-// references, severity), which are not in the source text and would fail a
-// whole-brief check even though the repair did not write them.
+// huntLeadGroundingView is the grounding view of what the repair wrote and
+// nothing else: the hunt leads, without their technique. The brief's title
+// and its technique mapping were judged with the whole brief, against the CVE
+// record as well as the item, and a lead's technique is one of the brief's
+// own. Shown here, they were judged a second time against the item's text
+// alone, and a sound lead was thrown away for a title it did not write. The
+// rest of the enriched brief carries fields the pipeline added
+// deterministically (CVE data, references, severity), which are not in the
+// source text and would fail a whole-brief check even though the repair did
+// not write them.
 func huntLeadGroundingView(repairedYAML, itemURL string) string {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(repairedYAML), &brief); err != nil || brief == nil {
 		return groundingView(repairedYAML, itemURL)
 	}
 	plan, _ := asStringMap(brief["action_plan"])
-	minimal := map[string]any{
-		"title":       brief["title"],
-		"action_plan": map[string]any{"hunt_leads": plan["hunt_leads"]},
+	var leads []any
+	for _, entry := range yamlAnyList(plan["hunt_leads"]) {
+		if lead, ok := asStringMap(entry); ok {
+			delete(lead, "technique_id")
+			entry = lead
+		}
+		leads = append(leads, entry)
 	}
-	out, err := yaml.Marshal(minimal)
+	out, err := yaml.Marshal(map[string]any{"action_plan": map[string]any{"hunt_leads": leads}})
 	if err != nil {
 		return groundingView(repairedYAML, itemURL)
 	}

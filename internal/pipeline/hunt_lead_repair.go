@@ -136,22 +136,37 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 	return repaired, true
 }
 
-// huntLeadGroundingView is the grounding view of only what the repair added:
-// the brief title and its action_plan.hunt_leads. The rest of the enriched
-// brief carries fields the pipeline added deterministically (CVE data,
-// references, severity), which are not in the source text and would fail a
-// whole-brief check even though the repair did not write them.
+// huntLeadGroundingView is the grounding view of the text the repair wrote
+// and nothing else: the hunt leads, without their technique.
+//
+// The brief's title was judged with the whole brief, against the CVE record as
+// well as the item. Shown here, it was judged a second time against the item's
+// text alone, and a sound lead was thrown away because the title names a
+// vendor that only the record names. A lead's technique is the model's choice
+// among the brief's own techniques, and code refuses any other. Shown here, the
+// brief's mapping was disputed a second time, without the evidence the brief
+// gives for it. Which of the brief's techniques a lead is filed under is not
+// judged by any check.
+//
+// The rest of the enriched brief carries fields the pipeline added
+// deterministically (CVE data, references, severity), which are not in the
+// source text and would fail a whole-brief check even though the repair did
+// not write them.
 func huntLeadGroundingView(repairedYAML, itemURL string) string {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(repairedYAML), &brief); err != nil || brief == nil {
 		return groundingView(repairedYAML, itemURL)
 	}
 	plan, _ := asStringMap(brief["action_plan"])
-	minimal := map[string]any{
-		"title":       brief["title"],
-		"action_plan": map[string]any{"hunt_leads": plan["hunt_leads"]},
+	var leads []any
+	for _, entry := range yamlAnyList(plan["hunt_leads"]) {
+		if lead, ok := asStringMap(entry); ok {
+			delete(lead, "technique_id")
+			entry = lead
+		}
+		leads = append(leads, entry)
 	}
-	out, err := yaml.Marshal(minimal)
+	out, err := yaml.Marshal(map[string]any{"action_plan": map[string]any{"hunt_leads": leads}})
 	if err != nil {
 		return groundingView(repairedYAML, itemURL)
 	}

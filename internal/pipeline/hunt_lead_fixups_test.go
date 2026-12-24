@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -170,6 +171,13 @@ func TestHuntLeadCheckJudgesOnlyWhatTheRepairWrote(t *testing.T) {
 	}
 	if len(doc) != 1 || len(doc["action_plan"]) != 1 || len(doc["action_plan"]["hunt_leads"]) != 2 {
 		t.Errorf("the view holds more or less than the two leads the repair wrote:\n%s", view)
+	}
+	for _, lead := range doc["action_plan"]["hunt_leads"] {
+		for key := range lead {
+			if !slices.Contains([]string{"lead", "evidence", "data_needed", "priority", "confidence", "disposition"}, key) {
+				t.Errorf("a lead in the view carries %q, which the repair did not write", key)
+			}
+		}
 	}
 	if strings.Contains(view, "Example Corp") {
 		t.Error("the brief's title is judged again by the check of the lead")

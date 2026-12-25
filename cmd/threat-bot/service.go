@@ -177,7 +177,7 @@ func runScraper() {
 	if len(statusProviders) > 0 {
 		socialProvider = scraper.NewProviderChain(statusProviders)
 	}
-	// The build allows one retry of what an earlier one gave up.
+	// The build allows one retry of what another one gave up.
 	build := version + " " + revision
 	pipe := pipeline.New(pipeline.Config{
 		DB:                     db,

@@ -14,7 +14,8 @@ package pipeline
 //	    a second draft
 //	 5. an unusable copy is queued (too old, or too old by the time the replay
 //	    source is polled: the runner drops it and record and copy are gone; of
-//	    another item; garbled; none; of a source not enabled), or the copy of
+//	    another item; garbled; none; of a source not enabled; without a
+//	    publication date and last updated before the cutoff), or the copy of
 //	    a source that fetches by ID is not
 //	 6. an item that is not given up (queued, saved mid-way, finished) is
 //	    replayed, or a copy is replayed over an unfinished queued revision
@@ -34,6 +35,11 @@ package pipeline
 //	15. an item of two CVEs is replayed twice, or one of them alerts in the
 //	    same check because it was judged before the other replayed the item
 //	16. a suppressed CVE uses up a report slot or stores a re-alert time
+//	17. a replay makes the item stop counting for a CVE of its record (the
+//	    source item does not name it itself), and the CVE is never reported
+//	    while the item is stuck
+//	18. an item saved mid-way or held, whose record still reads as a give-up,
+//	    is replayed and its checkpoint deleted
 
 import (
 	"context"
@@ -244,6 +250,14 @@ func TestUnbriefedCVEReplay_OncePerBuild(t *testing.T) { // modes 2, 3
 	}
 	if got := ofLevel(f.check(f.replayMonitor("build-3"), 41), "INFO"); len(got) != 1 {
 		t.Fatalf("the build after it did not replay: %v", got)
+	}
+	// A rollback: a build other than the one that gave up replays, once.
+	f.regive("build-2", id, replayCVE)
+	if got := ofLevel(f.check(f.replayMonitor("build-1"), 42), "INFO"); len(got) != 1 {
+		t.Fatalf("the earlier build did not replay after a rollback: %v", got)
+	}
+	if got := ofLevel(f.check(f.replayMonitor("build-1"), 43), "INFO"); len(got) != 0 {
+		t.Fatalf("replayed twice after the rollback: %v", got)
 	}
 }
 
@@ -473,11 +487,12 @@ func TestUnbriefedCVEReplay_WaitingDraftStopsReplay(t *testing.T) { // mode 4
 func TestUnbriefedCVEReplay_UnusableCopies(t *testing.T) { // mode 5
 	old := time.Now().Add(-replayLookback - 24*time.Hour)
 	for name, tc := range map[string]struct{ id, payload string }{
-		"too old":            {"src-c:x", `{"SourceID":"src-c:x","Source":"src-c","PublishedAt":"` + old.Format(time.RFC3339) + `"}`},
-		"of another item":    {"src-c:x", `{"SourceID":"src-c:other","Source":"src-c"}`},
-		"garbled":            {"src-c:x", `{"SourceID":`},
-		"source not enabled": {"off:x", `{"SourceID":"off:x","Source":"off"}`},
-		"no copy":            {"src-c:x", ""},
+		"too old":              {"src-c:x", `{"SourceID":"src-c:x","Source":"src-c","Title":"` + replayCVE + `","PublishedAt":"` + old.Format(time.RFC3339) + `"}`},
+		"updated too long ago": {"src-c:x", `{"SourceID":"src-c:x","Source":"src-c","Title":"` + replayCVE + `","UpdatedAt":"` + old.Format(time.RFC3339) + `"}`},
+		"of another item":      {"src-c:x", `{"SourceID":"src-c:other","Source":"src-c","Title":"` + replayCVE + `"}`},
+		"garbled":              {"src-c:x", `{"SourceID":`},
+		"source not enabled":   {"off:x", `{"SourceID":"off:x","Source":"off","Title":"` + replayCVE + `"}`},
+		"no copy":              {"src-c:x", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newUnbriefedFixture(t)
@@ -514,7 +529,7 @@ func TestUnbriefedCVEReplay_PickupMargin(t *testing.T) { // mode 5
 			f := newUnbriefedFixture(t)
 			f.reject("src-a:1", "src-a", replayCVE+" one")
 			f.reject("src-b:1", "src-b", replayCVE+" two")
-			f.giveUpCopy("src-c:x", "src-c", replayCVE+" three", itemPayload(t, scraper.RawItem{SourceID: "src-c:x", Source: "src-c", Revision: "r1", PublishedAt: f.at(7).Add(tc.inside - replayLookback)}))
+			f.giveUpCopy("src-c:x", "src-c", replayCVE+" three", itemPayload(t, scraper.RawItem{SourceID: "src-c:x", Source: "src-c", Title: replayCVE, Revision: "r1", PublishedAt: f.at(7).Add(tc.inside - replayLookback)}))
 			f.check(f.replayMonitor("build-1"), 7)
 			if p := f.pending(); len(p) != tc.queued {
 				t.Fatalf("queued %v, want %d", p, tc.queued)
@@ -536,7 +551,7 @@ func TestUnbriefedCVEReplay_SourceThatFetchesByID(t *testing.T) { // mode 5
 
 func TestUnbriefedCVEReplay_UnfinishedRevision(t *testing.T) { // mode 6
 	const id = "src-c:x"
-	payload := `{"SourceID":"` + id + `","Source":"src-c","Revision":"r1"}`
+	payload := `{"SourceID":"` + id + `","Source":"src-c","Title":"` + replayCVE + `","Revision":"r1"}`
 	for name, seed := range map[string]func(f *unbriefedFixture) string{
 		// Given up, then a newer revision arrived and is being processed.
 		"newer revision": func(f *unbriefedFixture) string {
@@ -794,5 +809,113 @@ func TestUnbriefedCVEReplay_ItemOfTwoCVEs(t *testing.T) { // modes 4, 15
 				t.Fatalf("got %v, queued %v", got, f.pending())
 			}
 		})
+	}
+}
+
+// briefListing is a brief candidate that lists the CVEs.
+func briefListing(cves ...string) string {
+	return "title: x\ncves:\n  - " + strings.Join(cves, "\n  - ") + "\n"
+}
+
+// giveUpNaming gives an item up through the pipeline of an earlier build: the
+// source delivered item, the brief lists listed.
+func (f *unbriefedFixture) giveUpNaming(item scraper.RawItem, listed ...string) {
+	f.t.Helper()
+	item.Revision = "r1"
+	f.ingest(item.SourceID, item.Source, "r1", itemPayload(f.t, item))
+	if err := f.pipelineOf(earlierBuild).quarantineUngrounded(item, briefListing(listed...), &UngroundedBriefError{Attempts: 3}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A queued item counts only for the CVEs its source item names itself.
+func TestUnbriefedCVEReplay_CVEOnlyInTheRecord(t *testing.T) { // mode 17
+	other := "CVE-2099-0002"
+	for name, tc := range map[string]struct {
+		title    string
+		finished []string // further finished sources
+		alerts   []string
+	}{
+		"the item is one of three sources":  {"A headline", []string{"src-a", "src-b"}, []string{replayCVE}},
+		"the item is the only stuck one":    {"A headline", []string{"src-a", "src-b", "src-d"}, []string{replayCVE}},
+		"one of two CVEs only in the brief": {"Flaw " + other, []string{"src-a", "src-b"}, []string{replayCVE, other}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnbriefedFixture(t)
+			for _, source := range tc.finished {
+				f.reject(source+":1", source, strings.Join(tc.alerts, " "))
+			}
+			listed := tc.alerts
+			f.giveUpNaming(scraper.RawItem{SourceID: "src-c:x", Source: "src-c", Title: tc.title}, listed...)
+			reason, _, err := f.db.PipelineQuarantineReason("src-c:x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept, _, err := f.db.KeptQuarantinedItem("src-c:x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := f.check(f.replayMonitor("build-1"), 7)
+			if len(ofLevel(got, "INFO")) != 0 || !slices.Equal(alertedCVEs(got), tc.alerts) || len(f.pending()) != 0 || f.mark("src-c:x") != nil {
+				t.Fatalf("want only the alerts %v: %v, queued %v", tc.alerts, got, f.pending())
+			}
+			after, held, err := f.db.PipelineQuarantineReason("src-c:x")
+			keptAfter, _, err2 := f.db.KeptQuarantinedItem("src-c:x")
+			if err != nil || err2 != nil || !held || after != reason || kept == "" || keptAfter != kept {
+				t.Fatalf("record or copy changed: held=%v %q %q %v %v", held, after, keptAfter, err, err2)
+			}
+		})
+	}
+}
+
+func TestUnbriefedCVEReplay_StillCountsAfterTheReplay(t *testing.T) { // mode 17
+	for name, item := range map[string]scraper.RawItem{
+		"CVE in the feed metadata": {Title: "A headline", Metadata: map[string]string{"cve": replayCVE}},
+		"CVE in an advisory body":  {Title: "A headline", Content: "Fixes " + replayCVE, BodyCVEsAreSubjects: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			item.SourceID, item.Source = "src-c:x", "src-c"
+			f := newUnbriefedFixture(t)
+			f.reject("src-a:1", "src-a", replayCVE+" one")
+			f.reject("src-b:1", "src-b", replayCVE+" two")
+			f.giveUpNaming(item, replayCVE)
+			m := f.replayMonitor("build-1")
+			if got := ofLevel(f.check(m, 7), "INFO"); len(got) != 1 {
+				t.Fatalf("not replayed: %v", got)
+			}
+			cases, err := m.Qualifying(context.Background(), f.at(14))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cases) != 1 || cases[0].items != 3 || !slices.Contains(cases[0].sources, "src-c") || cases[0].states != "queued=1 seen=2" {
+				t.Fatalf("the replayed item stopped counting: %v", cases)
+			}
+		})
+	}
+}
+
+// A held rebuild whose record write was lost leaves the give-up record of an
+// earlier run beside the checkpoint.
+func TestUnbriefedCVEReplay_HeldCheckpointBesideAGiveUp(t *testing.T) { // mode 18
+	f := newUnbriefedFixture(t)
+	f.reject("src-a:1", "src-a", replayCVE+" one")
+	f.reject("src-b:1", "src-b", replayCVE+" two")
+	item := scraper.RawItem{SourceID: "src-c:x", Source: "src-c", Title: replayCVE}
+	f.giveUpNaming(item, replayCVE)
+	p := f.pipelineOf("build-1")
+	item.Revision = "r2" // never queued
+	state := processingCandidate{Item: item, RebuildDraftID: "d1", BriefYAML: "title: rebuilt", ReviewHold: true}
+	if err := p.saveCandidate("k", state, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ensureDraftRebuildVisible(state); err != nil {
+		t.Fatal(err)
+	}
+	got := f.check(f.replayMonitor("build-2"), 7)
+	if len(ofLevel(got, "INFO")) != 0 || len(f.pending()) != 0 || f.mark(item.SourceID) != nil {
+		t.Fatalf("a held item was replayed: %v, queued %v", got, f.pending())
+	}
+	if cp, err := f.db.GetProcessingCheckpoint(item.SourceID); err != nil || cp == nil {
+		t.Fatalf("checkpoint gone: %v %v", cp, err)
 	}
 }

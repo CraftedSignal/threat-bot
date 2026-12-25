@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,7 +22,7 @@ const (
 	unbriefedCVEMaxReplaysPerCheck = 10
 )
 
-// EnableReplay makes Check replay the items of a CVE that an earlier build gave
+// EnableReplay makes Check replay the items of a CVE that another build gave
 // up before it reports the CVE. The runner says which sources are enabled and
 // how far back a replayed item is still accepted; pickup is how long a queued
 // replay may wait until the service polls it.
@@ -62,7 +63,8 @@ func (m *UnbriefedCVEMonitor) replayGivenUp(ctx context.Context, cases []Unbrief
 }
 
 // replayItem queues one item from its kept copy, unless a CVE it names has a
-// waiting draft, its source is not enabled, there is no usable copy or
+// waiting draft or is not named by the source item itself, its source is not
+// enabled, there is no usable copy or
 // storage.ReplayGivenUpItem refuses it. A source that fetches by ID is not asked
 // live, unlike by `sources replay`: a copy exists only while it is the latest
 // revision the bot processed, and an unfinished queued one is refused.
@@ -85,6 +87,14 @@ func (m *UnbriefedCVEMonitor) replayItem(cve string, given quarantinedItem, cuto
 	if unusable != nil || tooOld {
 		return false, nil
 	}
+	// Once queued, the item counts only for the CVEs it names itself; for any
+	// other CVE of its record the check would lose sight of it.
+	subjects := subjectCVEs(item)
+	for _, named := range given.cves {
+		if !slices.Contains(subjects, named) {
+			return false, nil
+		}
+	}
 	itemJSON, err := json.Marshal(item)
 	if err != nil {
 		return false, err
@@ -102,9 +112,9 @@ func (m *UnbriefedCVEMonitor) replayItem(cve string, given quarantinedItem, cuto
 	return true, nil
 }
 
-// replayUnderWay reports whether the first replay of an item of the case is less
-// than MinAge ago: the alert waits once for the bot's own attempt. A mark is
-// written once, so no later replay extends the wait.
+// replayUnderWay reports whether the earliest first replay among the items that
+// count for the case's CVE is less than MinAge ago: the alert waits for the
+// bot's own attempt. An item's mark is written once and never moved.
 func (m *UnbriefedCVEMonitor) replayUnderWay(c UnbriefedCVE, now time.Time) (bool, error) {
 	var earliest time.Time
 	for _, id := range c.ids {

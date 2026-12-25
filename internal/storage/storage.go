@@ -291,7 +291,7 @@ func (d *DB) QuarantinePipelineItem(sourceID, source, title, rawOutput, errorMes
 }
 
 // QuarantineGivenUpItem is QuarantinePipelineItem for an item the pipeline could
-// not make a publishable brief of. build names the build that gave up: a later
+// not make a publishable brief of. build names the build that gave up: another
 // build may replay the item by itself (ReplayGivenUpItem), this one does not.
 // A record that waits for a person stays one.
 func (d *DB) QuarantineGivenUpItem(sourceID, source, title, rawOutput, errorMessage, build string) error {

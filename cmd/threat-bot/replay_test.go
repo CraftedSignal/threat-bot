@@ -102,7 +102,7 @@ func TestPlanReplay(t *testing.T) {
 
 	ids := []string{"bsi:wanted", "bsi:stale", "bsi:gone", "nvd:CVE-2026-118252", "nvd:CVE-2026-999999", "elastic:rule"}
 	noCopy := func(string) (string, bool, error) { return "", false, nil }
-	plan, err := planReplay(context.Background(), runner, ids, cutoff, noCopy)
+	plan, err := planReplay(context.Background(), runner, ids, cutoff, cutoff, noCopy)
 	if err == nil || !strings.Contains(err.Error(), "elastic") {
 		t.Fatalf("err = %v, want the unregistered source reported", err)
 	}
@@ -200,7 +200,7 @@ func TestReplayUsesTheKeptCopyOfAnItemItsSourceNoLongerReturns(t *testing.T) {
 		return item, ok, nil
 	}
 	ids := []string{"feed:listed", "feed:gone", "feed:old", "feed:garbled", "feed:mistaken", "feed:never", "feed:failing", "down:held", "off:held", "feed:undated", "partial:listed", "partial:held", "byid:rejected", "byiddown:held"}
-	plan, err := planReplay(context.Background(), runner, ids, cutoff, kept)
+	plan, err := planReplay(context.Background(), runner, ids, cutoff, cutoff, kept)
 	for _, want := range []string{
 		"feed:garbled: decoding the kept copy",
 		`feed:mistaken: the kept copy is of another item, "feed:other"`,
@@ -359,13 +359,24 @@ func TestReplaySourcesLeavesPickupMargin(t *testing.T) {
 	const lookback = 14 * 24 * time.Hour
 	published := func(inside time.Duration) time.Time { return time.Now().Add(inside - lookback) }
 	runner := scraper.NewRunner(db, slog.New(slog.NewTextHandler(io.Discard, nil)), lookback)
-	runner.RegisterWithInterval(&polledSource{name: "feed", items: []scraper.RawItem{
+	source := &polledSource{name: "feed", items: []scraper.RawItem{
 		{SourceID: "feed:leaving", Source: "feed", PublishedAt: published(replayPollInterval)},
 		{SourceID: "feed:staying", Source: "feed", PublishedAt: published(3 * replayPollInterval)},
-	}}, time.Hour)
+	}}
+	runner.RegisterWithInterval(source, time.Hour)
 
-	if err := replaySources(context.Background(), db, runner, []string{"feed:leaving", "feed:staying"}, replayOptions{}, io.Discard); err != nil {
+	var out strings.Builder
+	start := time.Now()
+	if err := replaySources(context.Background(), db, runner, []string{"feed:leaving", "feed:staying"}, replayOptions{}, &out); err != nil {
 		t.Fatal(err)
+	}
+	// The source is asked back to the lookback, not only to the margin, so that
+	// an item inside the margin is returned and reported as too old.
+	if source.since.Before(start.Add(-lookback)) || source.since.After(time.Now().Add(-lookback)) {
+		t.Fatalf("polled since %v, want the lookback", source.since)
+	}
+	if !strings.Contains(out.String(), "too old to replay") || !strings.Contains(out.String(), "  feed:leaving\n") {
+		t.Fatalf("output:\n%s", out.String())
 	}
 	pending, err := db.PendingReplays(time.Time{})
 	if err != nil {

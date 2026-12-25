@@ -7,8 +7,8 @@ package storage
 //  2. a later give-up does not take over the build, or changes the record's text
 //  3. a database of the released schema cannot be opened, or its records read
 //     as give-ups
-//  4. a replay is queued without one of its four conditions, or over a kept
-//     copy that changed since the caller read it
+//  4. a replay is queued without one of its conditions, over a kept copy that
+//     changed since the caller read it, or over a saved checkpoint
 //  5. a refused replay writes something; the mark is written without a queued
 //     replay, or moves with a later one
 
@@ -148,6 +148,9 @@ func TestReplayGivenUpItem(t *testing.T) { // modes 4, 5
 			must(t, err)
 		}},
 		"a changed copy": {edit: func(r *GivenUpReplay) { r.KeptJSON = `{}` }},
+		"a saved checkpoint": {change: func(t *testing.T, db *DB, _ *sql.DB) {
+			must(t, db.PutProcessingCheckpoint(ProcessingCheckpoint{SourceID: givenUpID, InputKey: "k", Payload: "{}"}))
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db, conn := seed(t)
@@ -162,6 +165,11 @@ func TestReplayGivenUpItem(t *testing.T) { // modes 4, 5
 			reason, queued, err := db.ReplayGivenUpItem(r)
 			if err != nil || queued || reason != "" || state(t, conn) != before {
 				t.Fatalf("queued=%v reason=%q err=%v state %v then %v", queued, reason, err, before, state(t, conn))
+			}
+			if name == "a saved checkpoint" {
+				if cp, err := db.GetProcessingCheckpoint(givenUpID); err != nil || cp == nil {
+					t.Fatalf("checkpoint gone: %v %v", cp, err)
+				}
 			}
 		})
 	}

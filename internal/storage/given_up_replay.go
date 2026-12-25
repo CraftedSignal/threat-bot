@@ -22,7 +22,7 @@ func migrateGivenUpBuild(db *sql.DB) error {
 	return err
 }
 
-// GivenUpReplay is the service's own replay of an item an earlier build gave up.
+// GivenUpReplay is the service's own replay of an item another build gave up.
 type GivenUpReplay struct {
 	SourceID, Source string
 	KeptJSON         string // the kept copy as the caller read it
@@ -40,6 +40,8 @@ type GivenUpReplay struct {
 //   - r.Build is not empty;
 //   - no queued revision of the item is unfinished, as HasUnfinishedRevision
 //     reports it;
+//   - no processing checkpoint is saved for the item: it is not saved mid-way
+//     or held;
 //   - the kept copy exists, is within its retention, and equals r.KeptJSON.
 func (d *DB) ReplayGivenUpItem(r GivenUpReplay) (reason string, queued bool, err error) {
 	if r.Build == "" {
@@ -63,6 +65,14 @@ func (d *DB) ReplayGivenUpItem(r GivenUpReplay) (reason string, queued bool, err
 	}
 	if unfinished, err := hasUnfinishedRevision(tx, r.SourceID); err != nil || unfinished {
 		return "", false, err
+	}
+	// A give-up leaves no checkpoint, and the replay would delete one.
+	var saved int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM processing_checkpoints WHERE source_id = ?`, r.SourceID).Scan(&saved); err != nil {
+		return "", false, fmt.Errorf("reading the checkpoint: %w", err)
+	}
+	if saved > 0 {
+		return "", false, nil
 	}
 	if kept, ok, err := keptQuarantinedItem(tx, r.SourceID); err != nil || !ok || kept != r.KeptJSON {
 		return "", false, err

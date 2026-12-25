@@ -84,12 +84,13 @@ func (plan replayPlan) report(w io.Writer, verb string, requested int, useKept b
 
 // planReplay fetches the requested items as their sources serve them now. A
 // source that can fetch items by ID does so; any other source is polled back
-// to the cutoff and its items are matched by ID. For an item a polled source
+// to since and its items are matched by ID. An item, fetched or kept, that
+// would be lost at cutoff is too old. For an item a polled source
 // answered without, the copy kept with its quarantine is planned, if there is
 // one. A source that fetches by ID gives a final answer, so no copy is looked
 // up for it.
 // Fetch errors and unusable copies are joined and returned with the plan.
-func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutoff time.Time, kept func(sourceID string) (string, bool, error)) (replayPlan, error) {
+func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, since, cutoff time.Time, kept func(sourceID string) (string, bool, error)) (replayPlan, error) {
 	var sources []string
 	bySource := make(map[string][]string)
 	for _, id := range ids {
@@ -118,7 +119,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 		if fetchesByID {
 			items, err = fetcher.FetchItems(ctx, bySource[source])
 		} else {
-			items, err = s.Poll(ctx, cutoff)
+			items, err = s.Poll(ctx, since)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", source, err))
@@ -133,7 +134,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 				continue
 			}
 			found[item.SourceID] = true
-			if scraper.PublishedBefore(item, cutoff) {
+			if scraper.TooOldToReplay(item, cutoff) {
 				plan.tooOld = append(plan.tooOld, item.SourceID)
 				continue
 			}
@@ -270,8 +271,9 @@ type replayOptions struct {
 // opts.useKept.
 func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, opts replayOptions, w io.Writer) error {
 	dryRun, useKept := opts.dryRun, opts.useKept
-	cutoff := time.Now().Add(replayPickupMargin - runner.Lookback())
-	plan, fetchErr := planReplay(ctx, runner, ids, cutoff, db.KeptQuarantinedItem)
+	since := time.Now().Add(-runner.Lookback())
+	cutoff := since.Add(replayPickupMargin)
+	plan, fetchErr := planReplay(ctx, runner, ids, since, cutoff, db.KeptQuarantinedItem)
 	if !dryRun {
 		for _, item := range plan.items(useKept) {
 			itemJSON, err := json.Marshal(item)

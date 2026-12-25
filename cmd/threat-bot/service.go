@@ -177,11 +177,13 @@ func runScraper() {
 	if len(statusProviders) > 0 {
 		socialProvider = scraper.NewProviderChain(statusProviders)
 	}
+	// The build allows one retry of what another one gave up.
+	build := version + " " + revision
 	pipe := pipeline.New(pipeline.Config{
 		DB:                     db,
 		PaidAdmission:          admission,
 		BeforePaidWork:         smoke.Check,
-		Build:                  version + " " + revision,
+		Build:                  build,
 		LLMClient:              llmClient,
 		FastLLMClient:          fastLLMClient,
 		RepairLLMClient:        repairLLMClient,
@@ -260,6 +262,7 @@ func runScraper() {
 	}
 	feedFreshness := newFeedFreshnessMonitor(cfg.Monitoring, newestPublic, logger)
 	unbriefedCVE := pipeline.NewUnbriefedCVEMonitor(db, cfg.Monitoring.UnbriefedCVE, logger)
+	unbriefedCVE.EnableReplay(runner, build, replayPickupMargin)
 
 	// Until this load succeeds every CVE's kev_status stays unknown, never
 	// false. A failure is logged here once; a later KEV poll retries it.

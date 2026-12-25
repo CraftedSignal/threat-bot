@@ -53,6 +53,7 @@ import (
 type unbriefedFixture struct {
 	t     *testing.T
 	db    *storage.DB
+	path  string
 	log   *bytes.Buffer
 	start time.Time
 	cfg   config.UnbriefedCVEConfig
@@ -69,12 +70,13 @@ func newUnbriefedFixture(t *testing.T) *unbriefedFixture {
 
 func newUnactivatedFixture(t *testing.T) *unbriefedFixture {
 	t.Helper()
-	db, err := storage.Open(t.TempDir() + "/bot.db")
+	path := t.TempDir() + "/bot.db"
+	db, err := storage.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return &unbriefedFixture{t: t, db: db, log: &bytes.Buffer{}, start: time.Now(), cfg: config.UnbriefedCVEConfig{}.WithDefaults()}
+	return &unbriefedFixture{t: t, db: db, path: path, log: &bytes.Buffer{}, start: time.Now(), cfg: config.UnbriefedCVEConfig{}.WithDefaults()}
 }
 
 func (f *unbriefedFixture) at(hours float64) time.Time {
@@ -99,14 +101,20 @@ func (f *unbriefedFixture) check(m *UnbriefedCVEMonitor, hoursLater float64) []m
 	if err := m.Check(context.Background(), f.at(hoursLater)); err != nil {
 		f.t.Fatalf("check failed: %v", err)
 	}
+	return logLines(f.t, f.log.String())
+}
+
+// logLines parses the JSON log lines of a check.
+func logLines(t *testing.T, log string) []map[string]any {
+	t.Helper()
 	var out []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(f.log.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(log), "\n") {
 		if line == "" {
 			continue
 		}
 		var rec map[string]any
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			f.t.Fatalf("log line is not JSON: %q", line)
+			t.Fatalf("log line is not JSON: %q", line)
 		}
 		out = append(out, rec)
 	}

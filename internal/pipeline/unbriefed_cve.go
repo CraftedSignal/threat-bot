@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -48,6 +49,11 @@ type UnbriefedCVEMonitor struct {
 	nextRun time.Time
 	running atomic.Bool
 	failing atomic.Bool
+	// runner, build and pickup are set by EnableReplay; without a runner or
+	// a build nothing is replayed.
+	runner *scraper.Runner
+	build  string
+	pickup time.Duration
 }
 
 func NewUnbriefedCVEMonitor(db *storage.DB, cfg config.UnbriefedCVEConfig, logger *slog.Logger) *UnbriefedCVEMonitor {
@@ -87,7 +93,26 @@ type UnbriefedCVE struct {
 	itemIDs       []string
 	publicExploit bool
 	heldDrafts    []string
+	// ids are all the case's items, quarantined the quarantined ones among
+	// them, both in the order of itemIDs, which names only the first few.
+	ids         []string
+	quarantined []quarantinedItem
 }
+
+// quarantinedItem is a quarantined item of a case and the CVEs it names.
+type quarantinedItem struct {
+	id   string
+	cves []string
+}
+
+// listingDrafts is what the drafts that list one CVE say about it.
+type listingDrafts struct {
+	waiting  []storage.IndexedDraft
+	approved bool
+}
+
+// draftCache holds the listingDrafts read during one check.
+type draftCache map[string]listingDrafts
 
 func (c UnbriefedCVE) CVE() string { return c.cve }
 
@@ -184,6 +209,10 @@ func rowCVEs(row storage.EvidenceRow) []string {
 // distinct sources first, ignoring the activation baseline, the re-alert
 // interval and the enabled flag. It writes nothing.
 func (m *UnbriefedCVEMonitor) Qualifying(ctx context.Context, now time.Time) ([]UnbriefedCVE, error) {
+	return m.qualifying(ctx, now, draftCache{})
+}
+
+func (m *UnbriefedCVEMonitor) qualifying(ctx context.Context, now time.Time, drafts draftCache) ([]UnbriefedCVE, error) {
 	cfg := m.cfg
 	items := map[string]*evidenceItem{}
 	err := m.db.StreamCVEEvidence(now.Add(-cfg.Window), func(row storage.EvidenceRow) error {
@@ -220,7 +249,7 @@ func (m *UnbriefedCVEMonitor) Qualifying(ctx context.Context, now time.Time) ([]
 		if len(g.sources) < cfg.MinSources {
 			continue
 		}
-		c, ok, err := m.assess(cve, g.ids, items, now)
+		c, ok, err := m.assess(cve, g.ids, items, now, drafts)
 		if err != nil {
 			return nil, err
 		}
@@ -237,27 +266,41 @@ func (m *UnbriefedCVEMonitor) Qualifying(ctx context.Context, now time.Time) ([]
 	return out, nil
 }
 
-// assess applies the no-brief and stuck conditions to one CVE that enough
-// sources report.
-func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]*evidenceItem, now time.Time) (UnbriefedCVE, bool, error) {
+// listing reads which drafts list the CVE and wait, and whether an approved one
+// lists it.
+func (m *UnbriefedCVEMonitor) listing(cve string, cache draftCache) (listingDrafts, error) {
+	if l, ok := cache[cve]; ok {
+		return l, nil
+	}
 	drafts, err := m.db.NonRejectedDraftsIndexedForCVE(cve)
 	if err != nil {
+		return listingDrafts{}, err
+	}
+	var l listingDrafts
+	for _, d := range drafts {
+		switch {
+		case !briefListsCVE(d.BriefYAML, cve):
+		case d.Status == storage.StatusApproved:
+			l.approved = true
+		default:
+			l.waiting = append(l.waiting, d)
+		}
+	}
+	cache[cve] = l
+	return l, nil
+}
+
+// assess applies the no-brief and stuck conditions to one CVE that enough
+// sources report.
+func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]*evidenceItem, now time.Time, cache draftCache) (UnbriefedCVE, bool, error) {
+	drafts, err := m.listing(cve, cache)
+	if err != nil || drafts.approved {
 		return UnbriefedCVE{}, false, err
 	}
 	// Every draft that waits is named, because it is what the operator acts
 	// on. Only one that has waited MinAge makes the CVE stuck by itself.
-	var held []storage.IndexedDraft
-	stuck := false
-	for _, d := range drafts {
-		if !briefListsCVE(d.BriefYAML, cve) {
-			continue
-		}
-		if d.Status == storage.StatusApproved {
-			return UnbriefedCVE{}, false, nil
-		}
-		held = append(held, d)
-		stuck = stuck || now.Sub(d.CreatedAt) >= m.cfg.MinAge
-	}
+	held := slices.Clone(drafts.waiting)
+	stuck := slices.ContainsFunc(held, func(d storage.IndexedDraft) bool { return now.Sub(d.CreatedAt) >= m.cfg.MinAge })
 	c := UnbriefedCVE{cve: cve}
 	counts := map[string]int{}
 	seenSource := map[string]bool{}
@@ -280,7 +323,13 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	sort.Strings(c.sources)
 	c.items, c.age = len(ids), now.Sub(c.first)
 	c.states = stateCounts(counts)
-	c.itemIDs = pickItemIDs(ids, items, unbriefedCVEMaxItemIDs)
+	c.ids = pickItemIDs(ids, items, len(ids))
+	c.itemIDs = c.ids[:min(len(c.ids), unbriefedCVEMaxItemIDs)]
+	for _, id := range c.ids {
+		if items[id].state == storage.EvidenceQuarantined {
+			c.quarantined = append(c.quarantined, quarantinedItem{id: id, cves: items[id].cves})
+		}
+	}
 	// The newest first: a line names a few, and the draft a replay just made
 	// is the one the operator is looking for.
 	sort.Slice(held, func(i, j int) bool {
@@ -297,14 +346,17 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	return c, true, nil
 }
 
-// Check logs one error for each qualifying CVE that is newer than the
-// activation baseline and was not reported within the re-alert interval, at
-// most unbriefedCVEMaxPerCheck per call.
+// Check first replays the given-up items of each qualifying CVE that is newer
+// than the activation baseline, if EnableReplay was called. It then logs one
+// error for each such CVE that has no replay under way and was not reported
+// within the re-alert interval, at most unbriefedCVEMaxPerCheck per call. A CVE
+// whose replays were cut off, and those after it, wait for the next check.
 func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	if m == nil || !m.cfg.On() {
 		return nil
 	}
-	cases, err := m.Qualifying(ctx, now)
+	drafts := draftCache{}
+	cases, err := m.qualifying(ctx, now, drafts)
 	if err != nil {
 		return err
 	}
@@ -312,12 +364,22 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	cases = slices.DeleteFunc(cases, func(c UnbriefedCVE) bool { return c.first.Before(activated) })
+	// Every replay comes before any report: a CVE that shares an item with a
+	// later one must not be reported in the check that replays the item.
+	// A failed replay step is returned after the reports: the alert must not
+	// depend on it.
+	reportable, replayErr := m.replayGivenUp(ctx, cases, now, drafts)
 	reported := 0
-	for _, c := range cases {
+	for _, c := range cases[:reportable] {
 		if reported == unbriefedCVEMaxPerCheck {
 			break
 		}
-		if c.first.Before(activated) {
+		waiting, err := m.replayUnderWay(c, now)
+		if err != nil {
+			return err
+		}
+		if waiting {
 			continue
 		}
 		key := unbriefedCVEStatePrefix + c.cve
@@ -336,7 +398,7 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 		m.logger.Error(c.Message(), c.Fields()...)
 		reported++
 	}
-	return nil
+	return replayErr
 }
 
 // activation returns the stored activation time, storing now on the first

@@ -24,9 +24,15 @@ import (
 // regular source re-fetches it at its own interval.
 const replayPollInterval = time.Hour
 
-// keptCopyFlag asks `sources replay` to queue kept copies too. A copy is never
-// replayed unasked: a source that no longer lists an item may have withdrawn or
-// changed it, or may not have looked for it in this poll.
+// replayPickupMargin is how long a replayed item must stay inside the lookback
+// after it is queued: it must still be inside when the service picks the replay
+// up, or the runner drops it and marks it seen, with its quarantine record and
+// copy already gone.
+const replayPickupMargin = 2 * replayPollInterval
+
+// keptCopyFlag asks `sources replay` to queue kept copies too. This command
+// never replays a copy unasked: a source that no longer lists an item may have
+// withdrawn or changed it, or may not have looked for it in this poll.
 const keptCopyFlag = "kept-copy"
 
 // The headings `sources replay` prints above its lists of source IDs.
@@ -78,12 +84,13 @@ func (plan replayPlan) report(w io.Writer, verb string, requested int, useKept b
 
 // planReplay fetches the requested items as their sources serve them now. A
 // source that can fetch items by ID does so; any other source is polled back
-// to the cutoff and its items are matched by ID. For an item a polled source
+// to since and its items are matched by ID. An item, fetched or kept, that
+// would be lost at cutoff is too old. For an item a polled source
 // answered without, the copy kept with its quarantine is planned, if there is
 // one. A source that fetches by ID gives a final answer, so no copy is looked
 // up for it.
 // Fetch errors and unusable copies are joined and returned with the plan.
-func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutoff time.Time, kept func(sourceID string) (string, bool, error)) (replayPlan, error) {
+func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, since, cutoff time.Time, kept func(sourceID string) (string, bool, error)) (replayPlan, error) {
 	var sources []string
 	bySource := make(map[string][]string)
 	for _, id := range ids {
@@ -112,7 +119,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 		if fetchesByID {
 			items, err = fetcher.FetchItems(ctx, bySource[source])
 		} else {
-			items, err = s.Poll(ctx, cutoff)
+			items, err = s.Poll(ctx, since)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", source, err))
@@ -127,7 +134,7 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 				continue
 			}
 			found[item.SourceID] = true
-			if !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
+			if scraper.TooOldToReplay(item, cutoff) {
 				plan.tooOld = append(plan.tooOld, item.SourceID)
 				continue
 			}
@@ -156,20 +163,19 @@ func planReplay(ctx context.Context, runner *scraper.Runner, ids []string, cutof
 func (plan *replayPlan) useKeptItem(id string, kept func(sourceID string) (string, bool, error), cutoff time.Time) error {
 	itemJSON, ok, err := kept(id)
 	var item scraper.RawItem
+	var tooOld bool
 	switch {
 	case err != nil:
 		err = fmt.Errorf("%s: reading the kept copy: %w", id, err)
 	case ok:
-		if decodeErr := json.Unmarshal([]byte(itemJSON), &item); decodeErr != nil {
-			err = fmt.Errorf("%s: decoding the kept copy: %w", id, decodeErr)
-		} else if item.SourceID != id {
-			err = fmt.Errorf("%s: the kept copy is of another item, %q", id, item.SourceID)
+		if item, tooOld, err = scraper.ReadKeptItem(itemJSON, id, cutoff); err != nil {
+			err = fmt.Errorf("%s: %w", id, err)
 		}
 	}
 	switch {
 	case err != nil || !ok:
 		plan.missing = append(plan.missing, id)
-	case !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff):
+	case tooOld:
 		plan.tooOld = append(plan.tooOld, id)
 	default:
 		plan.kept = append(plan.kept, item)
@@ -265,8 +271,9 @@ type replayOptions struct {
 // opts.useKept.
 func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, opts replayOptions, w io.Writer) error {
 	dryRun, useKept := opts.dryRun, opts.useKept
-	cutoff := time.Now().Add(-runner.Lookback())
-	plan, fetchErr := planReplay(ctx, runner, ids, cutoff, db.KeptQuarantinedItem)
+	since := time.Now().Add(-runner.Lookback())
+	cutoff := since.Add(replayPickupMargin)
+	plan, fetchErr := planReplay(ctx, runner, ids, since, cutoff, db.KeptQuarantinedItem)
 	if !dryRun {
 		for _, item := range plan.items(useKept) {
 			itemJSON, err := json.Marshal(item)

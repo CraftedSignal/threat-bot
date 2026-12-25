@@ -108,7 +108,7 @@ func confirmedExploitationEvidence(rawYAML string) bool {
 }
 
 func (p *Pipeline) quarantineInvalidBrief(item scraper.RawItem, invalid *InvalidBriefYAMLError) error {
-	if err := p.db.QuarantinePipelineItem(item.SourceID, item.Source, item.Title, invalid.Raw, invalid.Error()); err != nil {
+	if err := p.db.QuarantineGivenUpItem(item.SourceID, item.Source, item.Title, invalid.Raw, invalid.Error(), p.build); err != nil {
 		return fmt.Errorf("persisting malformed brief quarantine: %w", err)
 	}
 	if err := p.markSeen(item); err != nil {

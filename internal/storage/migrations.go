@@ -323,6 +323,9 @@ func migrate(db *sql.DB) error {
 	if err := migrateQuarantinedItems(db); err != nil {
 		return err
 	}
+	if err := migrateGivenUpBuild(db); err != nil {
+		return err
+	}
 	if err := migratePublicationJournal(db); err != nil {
 		return err
 	}

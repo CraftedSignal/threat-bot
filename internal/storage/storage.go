@@ -282,20 +282,38 @@ VALUES(?,?,?) ON CONFLICT(cache_key) DO NOTHING`, key, response, time.Now().UTC(
 	return rows == 1, nil
 }
 
-// QuarantinePipelineItem durably records a terminal malformed brief. The
-// source ID is unique so retries or restarts cannot create alerting loops.
+// QuarantinePipelineItem durably records an item that waits for a person: the
+// service never replays it by itself. The source ID is unique so retries or
+// restarts cannot create alerting loops; an existing record keeps its text.
 // The item's copy for a replay is refreshed also when the record exists.
 func (d *DB) QuarantinePipelineItem(sourceID, source, title, rawOutput, errorMessage string) error {
+	return d.quarantine(sourceID, source, title, rawOutput, errorMessage, "")
+}
+
+// QuarantineGivenUpItem is QuarantinePipelineItem for an item the pipeline could
+// not make a publishable brief of. build names the build that gave up: another
+// build may replay the item by itself (ReplayGivenUpItem), this one does not.
+// A record that waits for a person stays one.
+func (d *DB) QuarantineGivenUpItem(sourceID, source, title, rawOutput, errorMessage, build string) error {
+	return d.quarantine(sourceID, source, title, rawOutput, errorMessage, build)
+}
+
+func (d *DB) quarantine(sourceID, source, title, rawOutput, errorMessage, build string) error {
 	tx, err := d.db.Begin()
 	if err != nil {
 		return fmt.Errorf("quarantining pipeline item: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// An existing record keeps its text and time. One that waits for a person
+	// stays one. A give-up takes the build of a new give-up, and waits for a
+	// person once a hold is recorded for the item.
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO pipeline_quarantine
-			(source_id, source, title, raw_output, error_message, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, sourceID, source, title, rawOutput, errorMessage, time.Now().UTC()); err != nil {
+		INSERT INTO pipeline_quarantine
+			(source_id, source, title, raw_output, error_message, created_at, given_up_build)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(source_id) DO UPDATE SET given_up_build =
+			CASE WHEN pipeline_quarantine.given_up_build <> '' THEN excluded.given_up_build ELSE '' END
+	`, sourceID, source, title, rawOutput, errorMessage, time.Now().UTC(), build); err != nil {
 		return fmt.Errorf("quarantining pipeline item: %w", err)
 	}
 	if err := keepQuarantinedItem(tx, sourceID); err != nil {

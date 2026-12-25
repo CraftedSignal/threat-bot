@@ -330,9 +330,9 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	cases = slices.DeleteFunc(cases, func(c UnbriefedCVE) bool { return c.first.Before(activated) })
 	// Every replay comes before any report: a CVE that shares an item with a
 	// later one must not be reported in the check that replays the item.
-	if err := m.replayGivenUp(ctx, cases, now); err != nil {
-		return err
-	}
+	// A failed replay step is returned after the reports: the alert must not
+	// depend on it.
+	replayErr := m.replayGivenUp(ctx, cases, now)
 	reported := 0
 	for _, c := range cases {
 		if reported == unbriefedCVEMaxPerCheck {
@@ -361,7 +361,7 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 		m.logger.Error(c.Message(), c.Fields()...)
 		reported++
 	}
-	return nil
+	return replayErr
 }
 
 // activation returns the stored activation time, storing now on the first

@@ -55,21 +55,24 @@ func (m *UnbriefedCVEMonitor) replayGivenUp(ctx context.Context, cases []Unbrief
 }
 
 // replayItem queues one item from its kept copy, unless this build has done so
-// before or there is no copy that `sources replay` would use.
+// before, a queued revision of the item is not finished, its source is not
+// enabled or there is no usable copy. A source that fetches by ID is not asked
+// live, unlike by `sources replay`: a copy exists only while it is the latest
+// revision the bot processed, and an unfinished queued one is checked here.
 func (m *UnbriefedCVEMonitor) replayItem(cve, id string, cutoff, now time.Time) (bool, error) {
 	key := unbriefedCVEReplayedPrefix + id
 	mark, err := m.db.GetDigestState(key)
 	if err != nil || (mark != nil && mark.Period == m.build) {
 		return false, err
 	}
-	name, _, _ := strings.Cut(id, ":")
-	source, enabled := m.runner.Scraper(name)
-	if !enabled {
+	source, _, _ := strings.Cut(id, ":")
+	if _, enabled := m.runner.Scraper(source); !enabled {
 		return false, nil
 	}
-	// A source that fetches by ID gives a final answer; its copy is not used.
-	if _, fetchesByID := source.(scraper.ItemFetcher); fetchesByID {
-		return false, nil
+	// A replay would put the copy in place of that revision and delete its
+	// checkpoint. This also leaves an item held for review alone.
+	if unfinished, err := m.db.HasUnfinishedRevision(id); err != nil || unfinished {
+		return false, err
 	}
 	kept, ok, err := m.db.KeptQuarantinedItem(id)
 	if err != nil || !ok {

@@ -10,7 +10,7 @@ package pipeline
 //	 3. a replay while a draft waits (of any age): a second draft
 //	 4. an unusable copy is queued (too old: the runner skips it and the item
 //	    vanishes from the check; of another item; garbled; none; of a source
-//	    that fetches by ID, whose answer is final; of a source not enabled)
+//	    not enabled), or the copy of a source that fetches by ID is not
 //	 5. an item that is not given up (queued, saved mid-way, finished) is
 //	    replayed
 //	 6. the alert fires while the replay is under way
@@ -26,6 +26,10 @@ package pipeline
 //	14. an item of two CVEs is replayed twice, or one of them alerts in the
 //	    same check because it was judged before the other replayed the item
 //	15. a suppressed CVE uses up a report slot or stores a re-alert time
+//	16. an older copy is replayed over a queued revision that is not finished,
+//	    or over an item held for review, deleting its checkpoint; a skipped
+//	    item is marked
+//	17. a failing replay step keeps the CVEs from being reported
 
 import (
 	"context"
@@ -229,7 +233,6 @@ func TestUnbriefedCVEReplay_UnusableCopies(t *testing.T) { // mode 4
 		"too old":            {"src-c:x", `{"SourceID":"src-c:x","Source":"src-c","PublishedAt":"` + old.Format(time.RFC3339) + `"}`},
 		"of another item":    {"src-c:x", `{"SourceID":"src-c:other","Source":"src-c"}`},
 		"garbled":            {"src-c:x", `{"SourceID":`},
-		"fetched by ID":      {"byid:x", `{"SourceID":"byid:x","Source":"byid"}`},
 		"source not enabled": {"off:x", `{"SourceID":"off:x","Source":"off"}`},
 		"no copy":            {"src-c:x", ""},
 	} {
@@ -249,6 +252,63 @@ func TestUnbriefedCVEReplay_UnusableCopies(t *testing.T) { // mode 4
 			}
 			if _, held, err := f.db.PipelineQuarantineReason(tc.id); err != nil || !held || len(f.pending()) != 0 || f.mark(tc.id) != nil {
 				t.Fatalf("an unusable copy was used: held=%v queued=%v err=%v", held, f.pending(), err)
+			}
+		})
+	}
+}
+
+func TestUnbriefedCVEReplay_SourceThatFetchesByID(t *testing.T) { // mode 4
+	f := newUnbriefedFixture(t)
+	f.reject("src-a:1", "src-a", replayCVE+" one")
+	f.reject("src-b:1", "src-b", replayCVE+" two")
+	f.giveUp("byid:x", replayCVE)
+	f.check(f.replayMonitor("build-1"), 7)
+	if p := f.pending(); len(p) != 1 || p[0] != "byid:x" {
+		t.Fatalf("queued %v", p)
+	}
+}
+
+func TestUnbriefedCVEReplay_UnfinishedRevision(t *testing.T) { // mode 16
+	const id = "src-c:x"
+	payload := `{"SourceID":"` + id + `","Source":"src-c","Revision":"r1"}`
+	for name, seed := range map[string]func(f *unbriefedFixture) string{
+		// Given up, then a newer revision arrived and is being processed.
+		"newer revision": func(f *unbriefedFixture) string {
+			f.giveUpCopy(id, "src-c", replayCVE+" three", payload)
+			if err := f.db.CommitIngestion("src-c", time.Time{}, []storage.IngestionCandidate{{SourceID: id, Source: "src-c", Revision: "r2", Payload: payload}}); err != nil {
+				f.t.Fatal(err)
+			}
+			return "r2"
+		},
+		// Held for review: a quarantine record, and the revision is not seen.
+		"held for review": func(f *unbriefedFixture) string {
+			if err := f.db.CommitIngestion("src-c", time.Time{}, []storage.IngestionCandidate{{SourceID: id, Source: "src-c", Revision: "r1", Payload: payload}}); err != nil {
+				f.t.Fatal(err)
+			}
+			f.quarantine(id, "src-c", replayCVE+" three", "")
+			return "r1"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnbriefedFixture(t)
+			f.reject("src-a:1", "src-a", replayCVE+" one")
+			f.reject("src-b:1", "src-b", replayCVE+" two")
+			revision := seed(f)
+			if err := f.db.PutProcessingCheckpoint(storage.ProcessingCheckpoint{SourceID: id, InputKey: "k", Payload: "{}", RetryAt: f.start.Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			got := f.check(f.replayMonitor("build-1"), 7)
+			if len(got) != 1 || got[0]["level"] != "ERROR" || len(f.pending()) != 0 || f.mark(id) != nil {
+				t.Fatalf("want only the alert: %v, queued %v", got, f.pending())
+			}
+			cp, err := f.db.GetProcessingCheckpoint(id)
+			if err != nil || cp == nil {
+				t.Fatalf("checkpoint gone: %v %v", cp, err)
+			}
+			queued, err := f.db.HasIngestionCandidate(id, revision)
+			unfinished, err2 := f.db.HasUnfinishedRevision(id)
+			if err != nil || err2 != nil || !queued || !unfinished {
+				t.Fatalf("queue row changed: queued=%v unfinished=%v %v %v", queued, unfinished, err, err2)
 			}
 		})
 	}
@@ -296,7 +356,7 @@ func TestUnbriefedCVEReplay_WritesNothing(t *testing.T) { // mode 10
 	unchanged("a disabled check")
 }
 
-func TestUnbriefedCVEReplay_MarkStoreFails(t *testing.T) { // mode 11
+func TestUnbriefedCVEReplay_MarkStoreFails(t *testing.T) { // modes 11, 17
 	f := newUnbriefedFixture(t)
 	f.oneGivenUp(replayCVE)
 	conn, err := sql.Open("sqlite", f.path)
@@ -308,10 +368,19 @@ func TestUnbriefedCVEReplay_MarkStoreFails(t *testing.T) { // mode 11
 		t.Fatal(err)
 	}
 	m := f.replayMonitor("build-1")
-	for range 2 {
-		if err := m.Check(context.Background(), f.at(7)); err == nil {
-			t.Fatal("a failed mark store was not reported")
-		}
+	f.log.Reset()
+	if err := m.Check(context.Background(), f.at(7)); err == nil {
+		t.Fatal("a failed mark store was not returned")
+	}
+	// The CVE is reported in the same check all the same (mode 17).
+	if !strings.Contains(f.log.String(), `"level":"ERROR","msg":"widely reported CVE has no published brief: `+replayCVE) {
+		t.Fatalf("a failing replay step hid the alert: %q", f.log.String())
+	}
+	if state, err := f.db.GetDigestState(unbriefedCVEStatePrefix + replayCVE); err != nil || state == nil || !state.LastPublished.Equal(f.at(7)) {
+		t.Fatalf("re-alert state not stored: %+v %v", state, err)
+	}
+	if err := m.Check(context.Background(), f.at(7.1)); err == nil {
+		t.Fatal("a failed mark store was not returned again")
 	}
 	if _, held, _ := f.db.PipelineQuarantineReason("src-c:" + replayCVE); !held || len(f.pending()) != 0 {
 		t.Fatalf("replayed without a mark: %v", f.pending())

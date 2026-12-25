@@ -45,8 +45,12 @@ func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 // has outlived its retention and only awaits removal. The copy of an item that
 // was processed since without a quarantine is gone: see completeSeenRevision.
 func (d *DB) KeptQuarantinedItem(sourceID string) (string, bool, error) {
+	return keptQuarantinedItem(d.db, sourceID)
+}
+
+func keptQuarantinedItem(q rowQueryer, sourceID string) (string, bool, error) {
 	var itemJSON string
-	err := d.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT item_json FROM quarantined_items WHERE source_id = ? AND stored_at >= ?`,
 		sourceID, time.Now().UTC().Add(-quarantinedItemRetention),
 	).Scan(&itemJSON)

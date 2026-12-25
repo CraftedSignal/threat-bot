@@ -24,6 +24,12 @@ import (
 // regular source re-fetches it at its own interval.
 const replayPollInterval = time.Hour
 
+// replayPickupMargin is how long a replayed item must stay inside the lookback
+// after it is queued: it must still be inside when the service picks the replay
+// up, or the runner drops it and marks it seen, with its quarantine record and
+// copy already gone.
+const replayPickupMargin = 2 * replayPollInterval
+
 // keptCopyFlag asks `sources replay` to queue kept copies too. A copy is never
 // replayed unasked: a source that no longer lists an item may have withdrawn or
 // changed it, or may not have looked for it in this poll.
@@ -264,7 +270,7 @@ type replayOptions struct {
 // opts.useKept.
 func replaySources(ctx context.Context, db *storage.DB, runner *scraper.Runner, ids []string, opts replayOptions, w io.Writer) error {
 	dryRun, useKept := opts.dryRun, opts.useKept
-	cutoff := time.Now().Add(-runner.Lookback())
+	cutoff := time.Now().Add(replayPickupMargin - runner.Lookback())
 	plan, fetchErr := planReplay(ctx, runner, ids, cutoff, db.KeptQuarantinedItem)
 	if !dryRun {
 		for _, item := range plan.items(useKept) {

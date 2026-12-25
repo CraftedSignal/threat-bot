@@ -347,3 +347,31 @@ func TestReplaySources(t *testing.T) {
 		})
 	}
 }
+
+// The service picks a queued replay up later; an item that has left the
+// lookback by then is dropped, so the command counts it as too old.
+func TestReplaySourcesLeavesPickupMargin(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	const lookback = 14 * 24 * time.Hour
+	published := func(inside time.Duration) time.Time { return time.Now().Add(inside - lookback) }
+	runner := scraper.NewRunner(db, slog.New(slog.NewTextHandler(io.Discard, nil)), lookback)
+	runner.RegisterWithInterval(&polledSource{name: "feed", items: []scraper.RawItem{
+		{SourceID: "feed:leaving", Source: "feed", PublishedAt: published(replayPollInterval)},
+		{SourceID: "feed:staying", Source: "feed", PublishedAt: published(3 * replayPollInterval)},
+	}}, time.Hour)
+
+	if err := replaySources(context.Background(), db, runner, []string{"feed:leaving", "feed:staying"}, replayOptions{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := db.PendingReplays(time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || !strings.Contains(pending[0], "feed:staying") {
+		t.Fatalf("pending replays %q", pending)
+	}
+}

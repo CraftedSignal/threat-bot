@@ -3,82 +3,85 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
+	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
 const (
-	// unbriefedCVEReplayedPrefix keys, per source item, the time the check last
-	// replayed it and the build that did, in digest_state.
+	// unbriefedCVEReplayedPrefix keys, per source item, the time the check
+	// first replayed it, in digest_state.
 	unbriefedCVEReplayedPrefix = "unbriefed-cve:replayed:"
 	// unbriefedCVEMaxReplaysPerCheck bounds one check's replays, each of which
 	// costs model calls; the rest wait for the next check.
 	unbriefedCVEMaxReplaysPerCheck = 10
 )
 
-// EnableReplay makes Check replay the given-up items of a CVE before it reports
-// the CVE, once per item and build. The runner says which sources are enabled
-// and how far back a replayed item is still accepted.
-func (m *UnbriefedCVEMonitor) EnableReplay(runner *scraper.Runner, build string) {
-	m.runner, m.build = runner, build
+// EnableReplay makes Check replay the items of a CVE that an earlier build gave
+// up before it reports the CVE. The runner says which sources are enabled and
+// how far back a replayed item is still accepted; pickup is how long a queued
+// replay may wait until the service polls it.
+func (m *UnbriefedCVEMonitor) EnableReplay(runner *scraper.Runner, build string, pickup time.Duration) {
+	m.runner, m.build, m.pickup = runner, build, pickup
 }
 
-// replayGivenUp queues the kept copies of the cases' quarantined items. A case
-// with a waiting draft is left alone: a replay could create a second one.
-func (m *UnbriefedCVEMonitor) replayGivenUp(ctx context.Context, cases []UnbriefedCVE, now time.Time) error {
-	if m.runner == nil {
-		return nil
+// replayGivenUp queues the kept copies of the cases' given-up items. A case with
+// a waiting draft is left alone: a replay could create a second one. One item
+// that fails does not stop the others. It returns how many of the cases, from
+// the first, may be reported: all of them unless the bound or a cancelled
+// context stopped it in one.
+func (m *UnbriefedCVEMonitor) replayGivenUp(ctx context.Context, cases []UnbriefedCVE, now time.Time, drafts draftCache) (int, error) {
+	if m.runner == nil || m.build == "" {
+		return len(cases), nil
 	}
-	cutoff := now.Add(-m.runner.Lookback())
+	cutoff := now.Add(m.pickup - m.runner.Lookback())
 	replayed := 0
-	for _, c := range cases {
+	var errs []error
+	for i, c := range cases {
 		if len(c.heldDrafts) > 0 {
 			continue
 		}
-		for _, id := range c.quarantined {
+		for _, item := range c.quarantined {
 			if replayed == unbriefedCVEMaxReplaysPerCheck || ctx.Err() != nil {
-				return ctx.Err()
+				return i, errors.Join(append(errs, ctx.Err())...)
 			}
-			queued, err := m.replayItem(c.cve, id, cutoff, now)
+			queued, err := m.replayItem(c.cve, item, cutoff, now, drafts)
 			if err != nil {
-				return fmt.Errorf("replaying %s: %w", id, err)
+				errs = append(errs, fmt.Errorf("replaying %s: %w", item.id, err))
 			}
 			if queued {
 				replayed++
 			}
 		}
 	}
-	return nil
+	return len(cases), errors.Join(errs...)
 }
 
-// replayItem queues one item from its kept copy, unless this build has done so
-// before, a queued revision of the item is not finished, its source is not
-// enabled or there is no usable copy. A source that fetches by ID is not asked
+// replayItem queues one item from its kept copy, unless a CVE it names has a
+// waiting draft, its source is not enabled, there is no usable copy or
+// storage.ReplayGivenUpItem refuses it. A source that fetches by ID is not asked
 // live, unlike by `sources replay`: a copy exists only while it is the latest
-// revision the bot processed, and an unfinished queued one is checked here.
-func (m *UnbriefedCVEMonitor) replayItem(cve, id string, cutoff, now time.Time) (bool, error) {
-	key := unbriefedCVEReplayedPrefix + id
-	mark, err := m.db.GetDigestState(key)
-	if err != nil || (mark != nil && mark.Period == m.build) {
-		return false, err
+// revision the bot processed, and an unfinished queued one is refused.
+func (m *UnbriefedCVEMonitor) replayItem(cve string, given quarantinedItem, cutoff, now time.Time, drafts draftCache) (bool, error) {
+	for _, named := range given.cves {
+		l, err := m.listing(named, drafts)
+		if err != nil || len(l.waiting) > 0 {
+			return false, err
+		}
 	}
-	source, _, _ := strings.Cut(id, ":")
+	source, _, _ := strings.Cut(given.id, ":")
 	if _, enabled := m.runner.Scraper(source); !enabled {
 		return false, nil
 	}
-	// A replay would put the copy in place of that revision and delete its
-	// checkpoint. This also leaves an item held for review alone.
-	if unfinished, err := m.db.HasUnfinishedRevision(id); err != nil || unfinished {
-		return false, err
-	}
-	kept, ok, err := m.db.KeptQuarantinedItem(id)
+	kept, ok, err := m.db.KeptQuarantinedItem(given.id)
 	if err != nil || !ok {
 		return false, err
 	}
-	item, tooOld, unusable := scraper.ReadKeptItem(kept, id, cutoff)
+	item, tooOld, unusable := scraper.ReadKeptItem(kept, given.id, cutoff)
 	if unusable != nil || tooOld {
 		return false, nil
 	}
@@ -86,35 +89,32 @@ func (m *UnbriefedCVEMonitor) replayItem(cve, id string, cutoff, now time.Time) 
 	if err != nil {
 		return false, err
 	}
-	// The replay removes the quarantine record, so its reason is read first.
-	reason, _, err := m.db.PipelineQuarantineReason(id)
-	if err != nil {
-		return false, err
-	}
-	// Marked before queued: a store that fails ends in one WARN from Run, never
-	// in a replay every check.
-	if err := m.db.SaveDigestState(key, now, m.build); err != nil {
-		return false, fmt.Errorf("saving replay mark: %w", err)
-	}
-	if err := m.db.QueueReplay(item.Source, item.SourceID, string(itemJSON)); err != nil {
+	reason, queued, err := m.db.ReplayGivenUpItem(storage.GivenUpReplay{
+		SourceID: item.SourceID, Source: item.Source,
+		KeptJSON: kept, ItemJSON: string(itemJSON),
+		Build: m.build, MarkKey: unbriefedCVEReplayedPrefix + given.id, Now: now,
+	})
+	if err != nil || !queued {
 		return false, err
 	}
 	m.logger.Info("widely reported CVE has no brief: replaying its given-up item",
-		"cve", cve, "source_id", id, "build", m.build, "reason", reason)
+		"cve", cve, "source_id", given.id, "build", m.build, "reason", reason)
 	return true, nil
 }
 
-// replayUnderWay reports whether an item of the case was replayed less than
-// MinAge ago: the alert waits for the bot's own attempt.
+// replayUnderWay reports whether the first replay of an item of the case is less
+// than MinAge ago: the alert waits once for the bot's own attempt. A mark is
+// written once, so no later replay extends the wait.
 func (m *UnbriefedCVEMonitor) replayUnderWay(c UnbriefedCVE, now time.Time) (bool, error) {
+	var earliest time.Time
 	for _, id := range c.ids {
 		mark, err := m.db.GetDigestState(unbriefedCVEReplayedPrefix + id)
 		if err != nil {
 			return false, fmt.Errorf("reading replay mark of %s: %w", id, err)
 		}
-		if mark != nil && now.Sub(mark.LastPublished) < m.cfg.MinAge {
-			return true, nil
+		if mark != nil && (earliest.IsZero() || mark.LastPublished.Before(earliest)) {
+			earliest = mark.LastPublished
 		}
 	}
-	return false, nil
+	return !earliest.IsZero() && now.Sub(earliest) < m.cfg.MinAge, nil
 }

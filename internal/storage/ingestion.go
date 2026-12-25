@@ -40,8 +40,17 @@ const unfinishedRevisionSQL = `NOT EXISTS (SELECT 1 FROM seen_items s JOIN seen_
 // queued that the pipeline has not finished: one it has not reached yet, or
 // one it keeps for a retry or for review.
 func (d *DB) HasUnfinishedRevision(sourceID string) (bool, error) {
+	return hasUnfinishedRevision(d.db, sourceID)
+}
+
+// rowQueryer is the database or a transaction on it.
+type rowQueryer interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func hasUnfinishedRevision(q rowQueryer, sourceID string) (bool, error) {
 	var n int
-	err := d.db.QueryRow(`SELECT COUNT(*) FROM ingestion_candidates c WHERE c.source_id=? AND `+unfinishedRevisionSQL, sourceID).Scan(&n)
+	err := q.QueryRow(`SELECT COUNT(*) FROM ingestion_candidates c WHERE c.source_id=? AND `+unfinishedRevisionSQL, sourceID).Scan(&n)
 	return n > 0, err
 }
 

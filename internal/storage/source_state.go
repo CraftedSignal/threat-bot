@@ -144,6 +144,14 @@ func (d *DB) QueueReplay(source, sourceID, itemJSON string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := queueReplay(tx, source, sourceID, itemJSON); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// queueReplay is QueueReplay inside the caller's transaction.
+func queueReplay(tx *sql.Tx, source, sourceID, itemJSON string) error {
 	if _, err := tx.Exec("DELETE FROM seen_items WHERE source = ? AND source_id = ?", source, sourceID); err != nil {
 		return err
 	}
@@ -163,7 +171,7 @@ func (d *DB) QueueReplay(source, sourceID, itemJSON string) error {
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // PendingReplays returns the queued replay items, oldest first. It first

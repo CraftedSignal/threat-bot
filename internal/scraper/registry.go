@@ -133,9 +133,11 @@ func (r *Runner) Lookback() time.Duration { return r.initialLookback }
 
 // Scraper returns the registered scraper with the given name.
 func (r *Runner) Scraper(name string) (Scraper, bool) {
-	for _, entry := range r.entries {
-		if entry.scraper.Name() == name {
-			return entry.scraper, true
+	// By index, and reading only the scraper: PollAll writes the rest of an
+	// entry while other goroutines look a source up.
+	for i := range r.entries {
+		if s := r.entries[i].scraper; s.Name() == name {
+			return s, true
 		}
 	}
 	return nil, false

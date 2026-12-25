@@ -67,6 +67,10 @@ func (d *DB) ensureEditorialHold(hold MergeReviewHold, stage, expectedCheckpoint
 		WHERE ?`, hold.SourceID, hold.Source, hold.Title, hold.RawOutput, hold.Reason, now, n != 0 || expectedCheckpoint != ""); err != nil {
 		return false, err
 	}
+	// The item waits for a person now, also if the pipeline had given it up.
+	if _, err := tx.Exec(`UPDATE pipeline_quarantine SET given_up_build='' WHERE source_id=?`, hold.SourceID); err != nil {
+		return false, err
+	}
 	if err := keepQuarantinedItem(tx, hold.SourceID); err != nil {
 		return false, err
 	}

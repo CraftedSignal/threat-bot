@@ -14,7 +14,8 @@ func PublishedBefore(item RawItem, cutoff time.Time) bool {
 
 // ReadKeptItem reads the copy kept with an item's quarantine. The copy can be
 // replayed when err is nil and tooOld is false: it decodes, it is of this item,
-// and the runner would not skip it as older than the cutoff.
+// and it was not published before the cutoff. The runner skips by the later of
+// PublishedAt and UpdatedAt, so this is at least as strict.
 func ReadKeptItem(itemJSON, sourceID string, cutoff time.Time) (item RawItem, tooOld bool, err error) {
 	if err := json.Unmarshal([]byte(itemJSON), &item); err != nil {
 		return RawItem{}, false, fmt.Errorf("decoding the kept copy: %w", err)

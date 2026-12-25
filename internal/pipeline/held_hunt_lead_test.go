@@ -75,6 +75,8 @@ const (
 	// heldLeadSecondText is the lead the writer gives once it is told what
 	// the check refused in its first answer.
 	heldLeadSecondText = "Task creation events for a task named Updater"
+	// heldLeadData is the data both leads need.
+	heldLeadData = "Task creation events"
 )
 
 // heldLeadModel answers for a pipeline whose assembled brief names a
@@ -88,11 +90,15 @@ type heldLeadModel struct {
 	asked    []string // the first requests given to the hunt lead writer
 	checked  []string // the prompts given to the check of a first lead
 
-	firstLead string // the first lead, heldLeadText when empty
+	firstLead string   // the first lead, heldLeadText when empty
+	firstData []string // the data the first lead needs, heldLeadData when empty
+	// firstLabel is the disposition of the first lead, when set.
+	firstLabel string
 
 	// The second attempt: the writer is told what the check refused in its
 	// first answer, and that lead is checked too.
 	secondLead     string   // the second lead, heldLeadSecondText when empty
+	secondLabel    string   // the disposition of the second lead, when set
 	secondGrounded bool     // the verdict of the check on the second lead
 	secondWriteErr error    // what the writer fails with when asked again, when set
 	secondCheckErr error    // what the check of the second lead fails with, when set
@@ -126,8 +132,8 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 						lead = heldLeadSecondText
 					}
 					out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
-						Lead: lead, TechniqueID: "T1053",
-						DataNeeded: []string{"Task creation events"}, Evidence: "The loader creates a scheduled task named Updater.",
+						Lead: lead, TechniqueID: "T1053", Disposition: m.secondLabel,
+						DataNeeded: []string{heldLeadData}, Evidence: "The loader creates a scheduled task named Updater.",
 					}}
 					return nil
 				}
@@ -138,13 +144,16 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				if m.fails(prompt) {
 					return m.writeErr
 				}
-				lead := m.firstLead
+				lead, data := m.firstLead, m.firstData
 				if lead == "" {
 					lead = heldLeadText
 				}
+				if data == nil {
+					data = []string{heldLeadData}
+				}
 				out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
-					Lead: lead, TechniqueID: "T1053",
-					DataNeeded: []string{"Task creation events"}, Evidence: "The loader creates a scheduled task named Updater.",
+					Lead: lead, TechniqueID: "T1053", Disposition: m.firstLabel,
+					DataNeeded: data, Evidence: "The loader creates a scheduled task named Updater.",
 				}}
 				return nil
 			case groundingClaimsSystem:

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -65,64 +66,70 @@ type refusedStatement struct {
 }
 
 // newRefusedHuntLead keeps the findings of a check that refused the hunt leads
-// of a brief, and the statements it refused: the quotes of the check that are
-// words of those leads. The check quotes the YAML it was shown, so a quote may
-// carry more than the words of a lead: its key, or several values with what
-// stands between them. Every value that is whole inside such a quote is
-// refused, unless it is part of a larger value that is. A quote that is neither
-// names no statement of the leads: the check sometimes quotes the source.
+// of a brief, and the statements it refused: what the check quoted of one
+// thing a lead states (its lead, its evidence, an entry of the data it needs).
+//
+// The check quotes the YAML it was shown, so a quote is read line by line, and
+// a line without the list marker and the key that may stand before the words
+// of a value (see leadQuoteLine). What is left names a statement when one
+// value of the leads holds it as whole words. Anything else names none: the
+// check sometimes quotes the source, or puts words of its own into the quote.
 func newRefusedHuntLead(briefYAML string, check *GroundingResult) *refusedHuntLead {
 	refused := &refusedHuntLead{findings: check.Issues}
-	values := huntLeadValues(briefYAML)
-	stated := normalizeTitleText(strings.Join(values, "\n"))
+	var stated []string
+	for _, value := range huntLeadValues(briefYAML, false) {
+		stated = append(stated, normalizeTitleText(value))
+	}
 	for _, quote := range check.Quotes {
-		quoted := normalizeTitleText(quote)
-		if hasWords(stated, quoted) {
-			refused.add(quote, quoted)
-			continue
-		}
-		var inside []refusedStatement
-		for _, value := range values {
-			if words := normalizeTitleText(value); hasWords(quoted, words) {
-				inside = append(inside, refusedStatement{text: value, words: words})
+		for _, line := range strings.Split(quote, "\n") {
+			quoted := leadQuoteLine.FindStringSubmatch(line)
+			if slices.Contains(huntLeadLabels, quoted[1]) {
+				continue
 			}
-		}
-		for _, statement := range inside {
-			if !slices.ContainsFunc(inside, func(other refusedStatement) bool {
-				return other.words != statement.words && hasWords(other.words, statement.words)
-			}) {
-				refused.add(statement.text, statement.words)
+			text := strings.TrimSpace(quoted[2])
+			words := normalizeTitleText(text)
+			if anyHasWords(stated, words) && !slices.ContainsFunc(refused.statements, func(s refusedStatement) bool { return s.words == words }) {
+				refused.statements = append(refused.statements, refusedStatement{text: text, words: words})
 			}
 		}
 	}
 	return refused
 }
 
-func (r *refusedHuntLead) add(text, words string) {
-	if !slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return s.words == words }) {
-		r.statements = append(r.statements, refusedStatement{text: text, words: words})
-	}
-}
+// huntLeadLabels are the keys of a hunt lead whose value is picked from a
+// list, or from the techniques of the brief. They state nothing, so what the
+// check quotes of them is no statement.
+var huntLeadLabels = []string{"priority", "confidence", "disposition", "technique_id"}
+
+// leadQuoteLine splits a line of the YAML of hunt leads into the key it starts
+// with, if any, and what follows the key: the words of a value.
+var leadQuoteLine = regexp.MustCompile(`^\s*(?:-\s+)?(?:(action_plan|hunt_leads|lead|evidence|data_needed|` + strings.Join(huntLeadLabels, "|") + `):)?(.*)$`)
 
 // repeatedIn reports whether the hunt leads of a brief state again something
-// the check refused.
+// the check refused. Their labels are read too: nothing holds a model to the
+// list they are picked from.
 func (r *refusedHuntLead) repeatedIn(briefYAML string) bool {
-	stated := normalizeTitleText(strings.Join(huntLeadValues(briefYAML), "\n"))
-	return slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return hasWords(stated, s.words) })
+	var stated []string
+	for _, value := range huntLeadValues(briefYAML, true) {
+		stated = append(stated, normalizeTitleText(value))
+	}
+	return slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return anyHasWords(stated, s.words) })
 }
 
-// hasWords reports whether text holds words in their order and as whole words:
-// "version 3 5 4" is not in "version 3 5 40". Both are in the form
+// anyHasWords reports whether one of the texts holds words in their order and
+// as whole words: "version 3 5 4" is not in "version 3 5 40", and words that
+// end one text and start the next are in neither. All are in the form
 // normalizeTitleText gives.
-func hasWords(text, words string) bool {
-	return words != "" && strings.Contains(" "+text+" ", " "+words+" ")
+func anyHasWords(texts []string, words string) bool {
+	return words != "" && slices.ContainsFunc(texts, func(text string) bool {
+		return strings.Contains(" "+text+" ", " "+words+" ")
+	})
 }
 
 // huntLeadValues are what the hunt leads of a brief state in words of their
-// own: each lead, its evidence and the data it needs. The labels of a lead
-// (priority, confidence, disposition) are picked from a list and its technique
-// from the brief, so they state nothing.
-func huntLeadValues(briefYAML string) []string {
+// own: each lead, its evidence and each entry of the data it needs. With
+// labels, the priority, confidence and disposition of each lead are added.
+func huntLeadValues(briefYAML string, labels bool) []string {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil {
 		return nil
@@ -137,6 +144,9 @@ func huntLeadValues(briefYAML string) []string {
 		values = append(values, publicationString(lead["lead"]), publicationString(lead["evidence"]))
 		for _, data := range yamlAnyList(lead["data_needed"]) {
 			values = append(values, publicationString(data))
+		}
+		if labels {
+			values = append(values, publicationString(lead["priority"]), publicationString(lead["confidence"]), publicationString(lead["disposition"]))
 		}
 	}
 	return values
@@ -330,9 +340,11 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 // A second lead that states again something the check refused is not checked
 // again: a second verdict on the same statement would be a second chance for
 // it, not a correction. What counts as the same statement is what the check
-// quoted from the words of the first lead (see newRefusedHuntLead), found by
-// its letters and digits. The same thing said in other words is for the check
-// to judge, as is a statement the check refused without quoting it.
+// quoted of one thing the first lead states (see newRefusedHuntLead), found
+// by its letters and digits. This is a guard against the plain repeat, not a
+// second fact check: the same thing said in other words is for the check to
+// judge, and so is a statement the check refused without quoting it, or
+// quoted in a form that is not read here.
 //
 // Each call that leaves the brief without a lead logs one line that ends in
 // "holding brief for review", and says there what stopped it.

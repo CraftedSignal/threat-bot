@@ -45,14 +45,20 @@ the check and the statements it refused, and the second lead has to pass the
 same check against the same text. There is no third request. A second lead that
 states again something the check refused is not checked again, so that no
 statement gets a second verdict. A refused statement is what the check quoted
-from the words of the first lead (its lead, evidence and data needed), also
-where the quote carries YAML of the lead around them, and it is found again by
-its letters and digits, as whole words, whatever its case, punctuation and line
-breaks. The same thing said in other words is for the check to judge, and so is
-a statement the check refused without quoting it. The request names at most
-eight findings and eight statements and says how many more there are. A brief
-left without a grounded lead is held for that finding. For a draft held for
-nothing
+of one thing the first lead states: its lead, its evidence, or an entry of the
+data it needs. The check quotes the YAML it was shown, so a quote is read line
+by line, without the list marker and the key that may stand before the words,
+and the line of a label (priority, confidence, disposition) is left out. A
+statement is found again by its letters and digits, as whole words inside one
+value of the second lead, its labels included, whatever the case, punctuation
+and line breaks. This guard stops the plain repeat and is no second fact check.
+The same thing said in other words is for the check to judge, and so is a
+statement the check refused without quoting it or quoted in another form, such
+as several lines joined into one or with words of its own. A quote without
+letters or digits names nothing, and `.NET` is found as `net`. The request
+names at most eight findings and eight statements and says how many more there
+are. A brief left without a grounded lead is held for that finding. For a draft
+held for nothing
 else, each cycle asks again: once per build of the bot, newest first and at most
 one flush batch per cycle, after the checks that precede paid work. The source
 item is gone by then, so the lead is written from the facts of the brief, as the
@@ -64,12 +70,13 @@ run is stopping, the provider failed or the answer does not decode, does not
 count as the attempt of its build. The draft is asked about again two hours
 later at the earliest, after the drafts not asked about yet, and six such
 requests in a row end the attempt. Three of them end the pass of a cycle. An
-answer the provider cut off or blocked counts at once, and so does every answer
-that leaves the draft without a lead: one the check refused twice, and a second
-answer that brings no usable lead or repeats a refused statement. A refusal
-whose second request has to wait because paid work is deferred does not count.
-A draft the release would leave with the operator is not asked about, and
-neither is a draft that was updated since it was created.
+answer the provider cut off or blocked counts at once, and so does a lead the
+check refused twice, a second answer without a usable lead, and a second lead
+that repeats a refused statement. A second request or check that got no usable
+answer does not count, and neither does a refusal whose second request has to
+wait because paid work is deferred: each is one of the six requests in a row
+that end the attempt. A draft the release would leave with the operator is not
+asked about, and neither is a draft that was updated since it was created.
 
 A queued first publication follows its draft: when an update that queues nothing
 itself changes a pending draft before the queue accepted it, the publication is

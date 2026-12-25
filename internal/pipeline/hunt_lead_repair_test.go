@@ -71,7 +71,7 @@ func TestRepairMissingHuntLeadAddsLeadCoveringTTPs(t *testing.T) {
 // repairMissingHuntLead is one attempt of the ungrounded writer on an item,
 // and whether it changed the brief.
 func repairMissingHuntLead(p *Pipeline, item scraper.RawItem, briefYAML string) (string, bool) {
-	repaired, outcome := p.writeHuntLead(context.Background(), itemHuntLeadEvidence(item), briefYAML)
+	repaired, outcome := p.writeHuntLead(context.Background(), itemHuntLeadEvidence(item), briefYAML, nil)
 	return repaired, outcome == huntLeadAdded
 }
 

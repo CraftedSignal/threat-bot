@@ -60,8 +60,9 @@ lines joined into one or with words of its own. A quote without letters or
 digits names nothing, and `.NET` is found as `net`. The request names at most
 eight findings and eight statements and says how many more there are. A brief
 left without a grounded lead is held for that finding. For a draft held for
-nothing else, each cycle asks again: once per build of the bot, newest first and at most
-one flush batch per cycle, after the checks that precede paid work. The source
+nothing else, each cycle asks again: once per build of the bot, newest first and
+at most one flush batch per cycle, after the checks that precede paid work. The
+source
 item is gone by then, so the lead is written from the facts of the brief, as the
 fact checker accepted them, and checked against the same text. A lead that
 passes is stored on the draft with the note `hunt lead generated to cover

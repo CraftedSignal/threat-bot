@@ -76,10 +76,7 @@ type refusedStatement struct {
 // check sometimes quotes the source, or puts words of its own into the quote.
 func newRefusedHuntLead(briefYAML string, check *GroundingResult) *refusedHuntLead {
 	refused := &refusedHuntLead{findings: check.Issues}
-	var stated []string
-	for _, value := range huntLeadValues(briefYAML, false) {
-		stated = append(stated, normalizeTitleText(value))
-	}
+	stated := huntLeadWords(briefYAML)
 	for _, quote := range check.Quotes {
 		for _, line := range strings.Split(quote, "\n") {
 			quoted := leadQuoteLine.FindStringSubmatch(line)
@@ -96,23 +93,23 @@ func newRefusedHuntLead(briefYAML string, check *GroundingResult) *refusedHuntLe
 	return refused
 }
 
-// huntLeadLabels are the keys of a hunt lead whose value is picked from a
-// list, or from the techniques of the brief. They state nothing, so what the
-// check quotes of them is no statement.
+// huntLeadLabels are the keys of a hunt lead whose value is a word of a list,
+// or a technique of the brief: writeHuntLead keeps nothing else there. They
+// state nothing, so what the check quotes of them is no statement.
 var huntLeadLabels = []string{"priority", "confidence", "disposition", "technique_id"}
+
+// huntLeadSchema is the brief schema of one hunt lead. It names the list each
+// label is picked from, for the lead writer, which answers without a schema.
+var huntLeadSchema = llm.MustSchemaOf[generatedHuntLead]()
 
 // leadQuoteLine splits a line of the YAML of hunt leads into the key it starts
 // with, if any, and what follows the key: the words of a value.
 var leadQuoteLine = regexp.MustCompile(`^\s*(?:-\s+)?(?:(action_plan|hunt_leads|lead|evidence|data_needed|` + strings.Join(huntLeadLabels, "|") + `):)?(.*)$`)
 
 // repeatedIn reports whether the hunt leads of a brief state again something
-// the check refused. Their labels are read too: nothing holds a model to the
-// list they are picked from.
+// the check refused.
 func (r *refusedHuntLead) repeatedIn(briefYAML string) bool {
-	var stated []string
-	for _, value := range huntLeadValues(briefYAML, true) {
-		stated = append(stated, normalizeTitleText(value))
-	}
+	stated := huntLeadWords(briefYAML)
 	return slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return anyHasWords(stated, s.words) })
 }
 
@@ -126,30 +123,27 @@ func anyHasWords(texts []string, words string) bool {
 	})
 }
 
-// huntLeadValues are what the hunt leads of a brief state in words of their
-// own: each lead, its evidence and each entry of the data it needs. With
-// labels, the priority, confidence and disposition of each lead are added.
-func huntLeadValues(briefYAML string, labels bool) []string {
+// huntLeadWords are what the hunt leads of a brief state in words of their
+// own, each by its letters and digits (normalizeTitleText): every lead, its
+// evidence and every entry of the data it needs.
+func huntLeadWords(briefYAML string) []string {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil {
 		return nil
 	}
 	plan, _ := asStringMap(brief["action_plan"])
-	var values []string
+	var stated []string
 	for _, entry := range yamlAnyList(plan["hunt_leads"]) {
 		lead, ok := asStringMap(entry)
 		if !ok {
 			continue
 		}
-		values = append(values, publicationString(lead["lead"]), publicationString(lead["evidence"]))
-		for _, data := range yamlAnyList(lead["data_needed"]) {
-			values = append(values, publicationString(data))
-		}
-		if labels {
-			values = append(values, publicationString(lead["priority"]), publicationString(lead["confidence"]), publicationString(lead["disposition"]))
+		values := append([]any{lead["lead"], lead["evidence"]}, yamlAnyList(lead["data_needed"])...)
+		for _, value := range values {
+			stated = append(stated, normalizeTitleText(publicationString(value)))
 		}
 	}
-	return values
+	return stated
 }
 
 // huntLeadEvidence is the text a hunt lead is written from and checked
@@ -238,9 +232,14 @@ func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence,
 			continue
 		}
 		lead := map[string]any{"lead": strings.TrimSpace(s.Lead), "technique_id": strings.ToUpper(strings.TrimSpace(s.TechniqueID))}
-		for key, value := range map[string]string{"priority": s.Priority, "confidence": s.Confidence, "disposition": s.Disposition, "evidence": s.Evidence} {
-			if strings.TrimSpace(value) != "" {
-				lead[key] = strings.TrimSpace(value)
+		if evidence := strings.TrimSpace(s.Evidence); evidence != "" {
+			lead["evidence"] = evidence
+		}
+		// A label is kept as a word of its list. Any other text there would
+		// be a statement of the model that no reader takes for one.
+		for key, value := range map[string]string{"priority": s.Priority, "confidence": s.Confidence, "disposition": s.Disposition} {
+			if label := strings.ToLower(strings.TrimSpace(value)); slices.Contains(huntLeadSchema.Properties[key].Enum, label) {
+				lead[key] = label
 			}
 		}
 		if len(s.DataNeeded) > 0 {

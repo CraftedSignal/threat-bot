@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"gopkg.in/yaml.v3"
 )
 
 // A hunt lead is written by a model and fact-checked. The check refused about
@@ -41,15 +44,17 @@ import (
 //     (an apostrophe, a colon), a short one (a file name, one word), the
 //     evidence of the lead, the statement of a second finding, one the check
 //     quoted as lines of the YAML (a key before it, part of a value, a label
-//     after it, two entries of a list, a list and the lead), and one the
-//     second lead moves into a label;
+//     after it, two entries of a list, a list and the lead);
+//   - a label of a lead carries text of the model's own in place of a word of
+//     its list, so that a refused statement can come back there, unread;
 //   - a second lead is refused unchecked for something that is no repeat: the
 //     words of a refused statement inside another word or number, or ending
 //     one value and starting the next, a statement that stands elsewhere in
 //     the brief, a quote that is not words of the first lead, a sentence of
 //     the source that holds a value of the lead, a value of the lead that is
 //     part of the one the check quoted, the quote of a finding the check's
-//     own rules drop, a label of the first lead or the line of one;
+//     own rules drop, a label of a lead, as a value or as a quoted line,
+//     and the line of the technique;
 //   - the writer is not told a statement it is held to;
 //   - a second lead the check refuses changes the brief;
 //   - a second request or check that got no answer counts as a refusal, and
@@ -348,6 +353,7 @@ func TestSecondHuntLeadThatRepeatsARefusedStatementIsNotCheckedAgain(t *testing.
 		findings    []groundingIssue // the findings, when not one per quote
 		secondLead  string
 		secondLabel string   // the disposition of the second lead
+		notStored   string   // what the brief may not hold afterwards, when set
 		inSummary   string   // put into the summary of the brief, when set
 		told        []string // the statements the writer is told
 		want        huntLeadOutcome
@@ -363,7 +369,11 @@ func TestSecondHuntLeadThatRepeatsARefusedStatementIsNotCheckedAgain(t *testing.
 		"the statement is one word":         {quotes: []string{"Updater"}, secondLead: heldLeadSecondText, told: []string{"Updater"}, want: huntLeadRejected, checks: 1},
 		"the statement is the evidence":     {quotes: []string{leadEvidence}, secondLead: heldLeadSecondText, told: []string{leadEvidence}, want: huntLeadRejected, checks: 1},
 		"the second finding is repeated":    {quotes: []string{ofTheSource, heldLeadText}, secondLead: "Hosts with " + heldLeadText, told: []string{heldLeadText}, want: huntLeadRejected, checks: 1},
-		"the statement moves into a label":  {firstLead: "Look for w3wp.exe starting a shell", quotes: []string{"w3wp.exe"}, secondLead: "Child processes of the web server", secondLabel: "hunt for w3wp.exe now", told: []string{"w3wp.exe"}, want: huntLeadRejected, checks: 1},
+		// A label is a word of its list or it is not kept, so a refused
+		// statement cannot come back there, and a label states nothing, also
+		// when the check refused its word in the text of the first lead.
+		"the statement moves into a label":               {firstLead: "Look for w3wp.exe starting a shell", quotes: []string{"w3wp.exe"}, secondLead: "Child processes of the web server", secondLabel: "hunt for w3wp.exe now", notStored: "w3wp.exe", told: []string{"w3wp.exe"}, want: huntLeadAdded, checks: 2},
+		"the label of the second lead is a refused word": {firstLead: "Tasks that defer their start, named Updater", quotes: []string{"defer"}, secondLead: "Tasks of a service account named Updater", secondLabel: "defer", told: []string{"defer"}, want: huntLeadAdded, checks: 2},
 		// The check quotes lines of the YAML it was shown.
 		"the quote starts with the key of the lead":   {quotes: []string{"lead: " + heldLeadText}, secondLead: "Hosts with " + heldLeadText, told: []string{heldLeadText}, want: huntLeadRejected, checks: 1},
 		"the quote is a key and part of the lead":     {firstLead: shellLead, quotes: []string{"lead: Look for w3wp.exe spawning cmd.exe"}, secondLead: shellLead, told: []string{"Look for w3wp.exe spawning cmd.exe"}, want: huntLeadRejected, checks: 1},
@@ -387,6 +397,7 @@ func TestSecondHuntLeadThatRepeatsARefusedStatementIsNotCheckedAgain(t *testing.
 		"the source sentence holds a value":          {firstData: []string{"scheduled task"}, quotes: []string{"The loader creates a scheduled task named Updater for persistence."}, secondLead: heldLeadSecondText, want: huntLeadAdded, checks: 2},
 		"the quote runs from one value into another": {quotes: []string{"named Updater The loader creates"}, secondLead: "Hosts with " + heldLeadText, want: huntLeadAdded, checks: 2},
 		"the check quoted the line of a label":       {firstLead: "Tasks with high privileges named Updater", quotes: []string{"priority: high"}, secondLead: "Hosts under high load with tasks named Updater", want: huntLeadAdded, checks: 2},
+		"the check quoted the line of the technique": {firstLead: "Scheduled tasks of technique ID T1053 named Updater", quotes: []string{"technique_id: T1053"}, secondLead: "Tasks of technique ID T1053 that a service account created", want: huntLeadAdded, checks: 2},
 		"the check quoted a label of the first lead": {firstLabel: "hunt_now", quotes: []string{"hunt_now"}, secondLead: "Hunt now for tasks named Updater", want: huntLeadAdded, checks: 2},
 		"the check quoted nothing":                   {quotes: []string{""}, secondLead: heldLeadSecondText, want: huntLeadAdded, checks: 2},
 		"the finding with the quote is dropped": {findings: []groundingIssue{
@@ -421,8 +432,71 @@ func TestSecondHuntLeadThatRepeatsARefusedStatementIsNotCheckedAgain(t *testing.
 		if (outcome == huntLeadAdded) != (got != brief) {
 			t.Errorf("%s: outcome=%v but brief changed=%v", name, outcome, got != brief)
 		}
+		if tc.notStored != "" && strings.Contains(got, tc.notStored) {
+			t.Errorf("%s: the brief holds %q:\n%s", name, tc.notStored, got)
+		}
 		if held := heldLines(t, &logs); (outcome == huntLeadRejected) != slices.Equal(held, []string{logLeadHeld}) {
 			t.Errorf("%s: held lines %q for outcome %v", name, held, outcome)
+		}
+	}
+}
+
+// The lead writer answers without a schema, so nothing holds it to the lists
+// the brief schema gives the labels of a hunt lead. A label outside its list
+// is text of the model's own: the fact check would have to read it as a
+// statement, and a reader of the brief gets a label that means nothing.
+func TestHuntLeadKeepsOnlyTheLabelsOfTheBriefSchema(t *testing.T) {
+	for name, tc := range map[string]struct {
+		priority, confidence, disposition string
+		want                              map[string]any // the labels the stored lead carries
+	}{
+		"words of the lists":     {priority: "medium", confidence: "low", disposition: "close_gap_first", want: map[string]any{"priority": "medium", "confidence": "low", "disposition": "close_gap_first"}},
+		"another case and space": {priority: " High ", confidence: "LOW", disposition: "Hunt_Now", want: map[string]any{"priority": "high", "confidence": "low", "disposition": "hunt_now"}},
+		"text of its own":        {priority: "high for w3wp.exe", confidence: "certain", disposition: "hunt for w3wp.exe now", want: map[string]any{}},
+		// Each label has its own list.
+		"a word of another list": {priority: "hunt_now", confidence: "defer", disposition: "high", want: map[string]any{}},
+		"no labels":              {want: map[string]any{}},
+	} {
+		m := &heldLeadModel{grounded: true}
+		client := m.client()
+		write := client.generateJSON
+		client.generateJSON = func(ctx context.Context, prompt, system string, out any) error {
+			err := write(ctx, prompt, system, out)
+			if result, ok := out.(*huntLeadRepairResult); ok && err == nil {
+				lead := &result.HuntLeads[0]
+				lead.Priority, lead.Confidence, lead.Disposition = tc.priority, tc.confidence, tc.disposition
+			}
+			return err
+		}
+		db := mustOpenTestDB(t)
+		p := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		got, outcome := p.writeGroundedHuntLead(context.Background(), itemHuntLeadEvidence(heldLeadItem()), tacticBrief())
+		db.Close()
+		if outcome != huntLeadAdded || len(m.checked) != 1 {
+			t.Errorf("%s: outcome=%v after %d checks, want a grounded lead after one", name, outcome, len(m.checked))
+			continue
+		}
+		var brief struct {
+			ActionPlan struct {
+				HuntLeads []map[string]any `yaml:"hunt_leads"`
+			} `yaml:"action_plan"`
+		}
+		if err := yaml.Unmarshal([]byte(got), &brief); err != nil || len(brief.ActionPlan.HuntLeads) != 1 {
+			t.Errorf("%s: hunt leads of the brief: %v\n%s", name, err, got)
+			continue
+		}
+		labels := map[string]any{}
+		for _, key := range []string{"priority", "confidence", "disposition"} {
+			if value, ok := brief.ActionPlan.HuntLeads[0][key]; ok {
+				labels[key] = value
+			}
+		}
+		if !maps.Equal(labels, tc.want) {
+			t.Errorf("%s: the stored lead carries the labels %v, want %v", name, labels, tc.want)
+		}
+		// The check reads what is stored, nothing the writer added besides.
+		if _, shown, _ := strings.Cut(m.checked[0], "## Generated Brief (YAML)"); strings.Contains(shown, "w3wp.exe") || strings.Contains(shown, "certain") {
+			t.Errorf("%s: the check was shown a label outside its list:\n%s", name, shown)
 		}
 	}
 }

@@ -66,15 +66,16 @@ func briefHuntLeadEvidence(draft *storage.Draft) huntLeadEvidence {
 // fact-checked, and held. Nothing asked again, also not after the writer or
 // its check was corrected, so the draft waited for an operator for good.
 //
-// Each build asks once per held draft, newest first. An answer the model
-// cache still holds costs nothing, so a build that changed neither the writer
-// nor the check repeats the last result for free. A request that got no usable
-// answer is not the attempt of its build: the draft is asked about again after
-// a pause, behind the drafts not asked about yet, so that drafts whose request
-// keeps failing do not keep the others waiting. The lead is stored on the
-// draft and nothing is queued: the release of cleared holds reads the draft in
-// the next cycle and publishes it under its own rules. A draft that release
-// would leave to the operator is not asked about.
+// Each build asks once per held draft, newest first. The writer's answer to an
+// unchanged request comes from the model cache. The check is asked anew, so a
+// build that changed neither the writer nor the check pays for one check per
+// draft and can come to another verdict on the same lead. A request that got
+// no usable answer is not the attempt of its build: the draft is asked about
+// again after a pause, behind the drafts not asked about yet, so that drafts
+// whose request keeps failing do not keep the others waiting. The lead is
+// stored on the draft and nothing is queued: the release of cleared holds
+// reads the draft in the next cycle and publishes it under its own rules. A
+// draft that release would leave to the operator is not asked about.
 func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error {
 	if !p.autoPublish || p.publisher == nil {
 		return nil

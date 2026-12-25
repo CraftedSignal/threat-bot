@@ -43,23 +43,24 @@ lead is written by a model and fact-checked when the brief is assembled. A lead
 the check refuses is written once more, by a request that names the findings of
 the check and the statements it refused, and the second lead has to pass the
 same check against the same text. There is no third request. A second lead that
-states again something the check refused is not checked again, so that no
-statement gets a second verdict. A refused statement is what the check quoted
+states again something the check refused is not checked again, so that a plain
+repeat gets no second verdict. A refused statement is what the check quoted
 of one thing the first lead states: its lead, its evidence, or an entry of the
 data it needs. The check quotes the YAML it was shown, so a quote is read line
 by line, without the list marker and the key that may stand before the words,
-and the line of a label (priority, confidence, disposition) is left out. A
-statement is found again by its letters and digits, as whole words inside one
-value of the second lead, its labels included, whatever the case, punctuation
-and line breaks. This guard stops the plain repeat and is no second fact check.
-The same thing said in other words is for the check to judge, and so is a
-statement the check refused without quoting it or quoted in another form, such
-as several lines joined into one or with words of its own. A quote without
-letters or digits names nothing, and `.NET` is found as `net`. The request
-names at most eight findings and eight statements and says how many more there
-are. A brief left without a grounded lead is held for that finding. For a draft
-held for nothing
-else, each cycle asks again: once per build of the bot, newest first and at most
+and the line of a label (priority, confidence, disposition) or of the technique
+is left out. A label states nothing: the lead writer answers without a schema,
+so a label it gives is kept only as a word of the list the brief schema names
+for it. A statement is found again by its letters and digits, as whole words
+inside one value of the second lead, whatever the case, punctuation and line
+breaks. This guard stops the plain repeat and is no second fact check. The same
+thing said in other words is for the check to judge, and so is a statement the
+check refused without quoting it or quoted in another form, such as several
+lines joined into one or with words of its own. A quote without letters or
+digits names nothing, and `.NET` is found as `net`. The request names at most
+eight findings and eight statements and says how many more there are. A brief
+left without a grounded lead is held for that finding. For a draft held for
+nothing else, each cycle asks again: once per build of the bot, newest first and at most
 one flush batch per cycle, after the checks that precede paid work. The source
 item is gone by then, so the lead is written from the facts of the brief, as the
 fact checker accepted them, and checked against the same text. A lead that

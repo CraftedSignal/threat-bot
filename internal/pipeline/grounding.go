@@ -59,6 +59,11 @@ type GroundingResult struct {
 	// carry reliably. Deterministic identity issues have no finding, and a
 	// result rebuilt from saved Issues carries none.
 	Findings []GroundingFinding `json:"-"`
+	// Quotes are the brief_quote of each unsupported claim as the checker
+	// gave it. A finding keeps its quote only where the YAML holds it letter
+	// for letter, which it does not for a value YAML escapes. A caller that
+	// looks for a quote in the values themselves reads it here.
+	Quotes []string `json:"-"`
 }
 
 // GroundingFinding is one blocking checker finding. SourceQuote is the
@@ -426,6 +431,9 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		// when the quote does not match the brief: the model sometimes quotes
 		// the source instead, and dropping those would publish the claim.
 		quote := normalizeForQuote(issue.BriefQuote)
+		if quote != "" {
+			result.Quotes = append(result.Quotes, issue.BriefQuote)
+		}
 		text := fmt.Sprintf("%s: %s", issue.Field, issue.Reason)
 		if quote != "" && strings.Contains(normalizedBrief, quote) {
 			text = fmt.Sprintf("%s: %s (%s)", issue.Field, issue.Reason, issue.BriefQuote)

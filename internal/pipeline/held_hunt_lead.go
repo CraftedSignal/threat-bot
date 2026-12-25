@@ -13,7 +13,8 @@ import (
 )
 
 // heldHuntLeadBatch caps the held drafts one cycle asks a model about. Each
-// costs a writer call and a check, made before the cycle's own items.
+// costs a writer call and a check, and both once more when the check refuses
+// the lead, made before the cycle's own items.
 const heldHuntLeadBatch = editorialReleaseBatch
 
 // heldHuntLeadUnansweredLimit ends the pass of a cycle after this many
@@ -59,20 +60,22 @@ func briefHuntLeadEvidence(draft *storage.Draft) huntLeadEvidence {
 // that are held for one reason: their brief names TTPs and has neither a rule
 // nor a hunt lead to look for them.
 //
-// That lead is written by a model and fact-checked, in one attempt, when the
-// brief is assembled. A brief whose attempt failed is complete and
+// That lead is written by a model and fact-checked when the brief is
+// assembled, and written once more when the check refuses it (see
+// writeGroundedHuntLead). A brief whose attempt failed is complete and
 // fact-checked, and held. Nothing asked again, also not after the writer or
 // its check was corrected, so the draft waited for an operator for good.
 //
-// Each build asks once per held draft, newest first. An answer the model
-// cache still holds costs nothing, so a build that changed neither the writer
-// nor the check repeats the last result for free. A request that got no usable
-// answer is not the attempt of its build: the draft is asked about again after
-// a pause, behind the drafts not asked about yet, so that drafts whose request
-// keeps failing do not keep the others waiting. The lead is stored on the
-// draft and nothing is queued: the release of cleared holds reads the draft in
-// the next cycle and publishes it under its own rules. A draft that release
-// would leave to the operator is not asked about.
+// Each build asks once per held draft, newest first. The writer's answer to an
+// unchanged request comes from the model cache. The check is asked anew, so a
+// build that changed neither the writer nor the check pays for one check per
+// draft and can come to another verdict on the same lead. A request that got
+// no usable answer is not the attempt of its build: the draft is asked about
+// again after a pause, behind the drafts not asked about yet, so that drafts
+// whose request keeps failing do not keep the others waiting. The lead is
+// stored on the draft and nothing is queued: the release of cleared holds
+// reads the draft in the next cycle and publishes it under its own rules. A
+// draft that release would leave to the operator is not asked about.
 func (p *Pipeline) retryHeldHuntLeads(ctx context.Context, now time.Time) error {
 	if !p.autoPublish || p.publisher == nil {
 		return nil

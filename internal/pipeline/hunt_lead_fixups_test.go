@@ -62,8 +62,9 @@ func TestHuntLeadRepairIsGroundedBeforeItClearsReview(t *testing.T) {
 	calls = 0
 	p = groundedHuntLeadPipeline(t, false, nil, &calls)
 	got, ok = p.repairMissingHuntLeadGrounded(context.Background(), item, ttpsOnlyBriefYAML)
-	if ok || calls != 1 || got != ttpsOnlyBriefYAML {
-		t.Fatalf("ungrounded repair: ok=%v calls=%d changed=%v; the brief must stay as it was and held", ok, calls, got != ttpsOnlyBriefYAML)
+	// A refused lead is written once more, and that lead is checked too.
+	if ok || calls != 2 || got != ttpsOnlyBriefYAML {
+		t.Fatalf("ungrounded repair: ok=%v calls=%d changed=%v; the brief must stay as it was and held after two checked leads", ok, calls, got != ttpsOnlyBriefYAML)
 	}
 	if len(ValidatePublicationConsistency(got)) == 0 {
 		t.Fatal("an ungrounded repair cleared the review issue")

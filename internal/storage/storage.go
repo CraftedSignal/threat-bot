@@ -291,8 +291,9 @@ func (d *DB) QuarantinePipelineItem(sourceID, source, title, rawOutput, errorMes
 }
 
 // QuarantineGivenUpItem is QuarantinePipelineItem for an item the pipeline could
-// not make a publishable brief of. A later build replays it by itself. A record
-// that waits for a person stays one.
+// not make a publishable brief of. build names the build that gave up: a later
+// build may replay the item by itself (ReplayGivenUpItem), this one does not.
+// A record that waits for a person stays one.
 func (d *DB) QuarantineGivenUpItem(sourceID, source, title, rawOutput, errorMessage, build string) error {
 	return d.quarantine(sourceID, source, title, rawOutput, errorMessage, build)
 }
@@ -303,8 +304,9 @@ func (d *DB) quarantine(sourceID, source, title, rawOutput, errorMessage, build 
 		return fmt.Errorf("quarantining pipeline item: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Either kind of record turns a give-up into one that waits for a person,
-	// never the reverse.
+	// An existing record keeps its text and time. One that waits for a person
+	// stays one. A give-up takes the build of a new give-up, and waits for a
+	// person once a hold is recorded for the item.
 	if _, err := tx.Exec(`
 		INSERT INTO pipeline_quarantine
 			(source_id, source, title, raw_output, error_message, created_at, given_up_build)

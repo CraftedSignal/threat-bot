@@ -89,7 +89,7 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 		`UPDATE drafts SET correlation='cached' WHERE id='selected'`,
 		`INSERT INTO content_index(cve_id,draft_id,source_id,source,created_at) VALUES('CVE-2026-1111','selected','fixture:notice','fixture','2026-12-16')`,
 		`INSERT INTO processing_checkpoints VALUES('fixture:notice','input','{"ReviewHold":"terminal"}','2026-12-16')`,
-		`INSERT INTO pipeline_quarantine VALUES('fixture:notice','fixture','notice','synthetic','terminal hold','2026-12-16')`,
+		`INSERT INTO pipeline_quarantine(source_id,source,title,raw_output,error_message,created_at) VALUES('fixture:notice','fixture','notice','synthetic','terminal hold','2026-12-16')`,
 		`INSERT INTO seen_items VALUES('fixture:old','fixture','old notice','2026-12-16')`,
 		`INSERT INTO publication_intents(draft_id,brief_yaml,created_at) VALUES('unrelated','unrelated','2026-12-16')`,
 		`INSERT INTO publish_outbox(brief_id,kind,brief_yaml,seq,enqueued_at) VALUES('unrelated','brief','unrelated',1,'2026-12-16')`,

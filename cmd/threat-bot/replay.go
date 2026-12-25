@@ -30,9 +30,9 @@ const replayPollInterval = time.Hour
 // copy already gone.
 const replayPickupMargin = 2 * replayPollInterval
 
-// keptCopyFlag asks `sources replay` to queue kept copies too. A copy is never
-// replayed unasked: a source that no longer lists an item may have withdrawn or
-// changed it, or may not have looked for it in this poll.
+// keptCopyFlag asks `sources replay` to queue kept copies too. This command
+// never replays a copy unasked: a source that no longer lists an item may have
+// withdrawn or changed it, or may not have looked for it in this poll.
 const keptCopyFlag = "kept-copy"
 
 // The headings `sources replay` prints above its lists of source IDs.

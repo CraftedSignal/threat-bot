@@ -88,6 +88,8 @@ type heldLeadModel struct {
 	asked    []string // the first requests given to the hunt lead writer
 	checked  []string // the prompts given to the check of a first lead
 
+	firstLead string // the first lead, heldLeadText when empty
+
 	// The second attempt: the writer is told what the check refused in its
 	// first answer, and that lead is checked too.
 	secondLead     string   // the second lead, heldLeadSecondText when empty
@@ -136,8 +138,12 @@ func (m *heldLeadModel) client() shutdownStageLLM {
 				if m.fails(prompt) {
 					return m.writeErr
 				}
+				lead := m.firstLead
+				if lead == "" {
+					lead = heldLeadText
+				}
 				out.(*huntLeadRepairResult).HuntLeads = []huntLeadSuggestion{{
-					Lead: heldLeadText, TechniqueID: "T1053",
+					Lead: lead, TechniqueID: "T1053",
 					DataNeeded: []string{"Task creation events"}, Evidence: "The loader creates a scheduled task named Updater.",
 				}}
 				return nil

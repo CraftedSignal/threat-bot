@@ -13,7 +13,8 @@ import (
 )
 
 // heldHuntLeadBatch caps the held drafts one cycle asks a model about. Each
-// costs a writer call and a check, made before the cycle's own items.
+// costs a writer call and a check, and both once more when the check refuses
+// the lead, made before the cycle's own items.
 const heldHuntLeadBatch = editorialReleaseBatch
 
 // heldHuntLeadUnansweredLimit ends the pass of a cycle after this many
@@ -59,8 +60,9 @@ func briefHuntLeadEvidence(draft *storage.Draft) huntLeadEvidence {
 // that are held for one reason: their brief names TTPs and has neither a rule
 // nor a hunt lead to look for them.
 //
-// That lead is written by a model and fact-checked, in one attempt, when the
-// brief is assembled. A brief whose attempt failed is complete and
+// That lead is written by a model and fact-checked when the brief is
+// assembled, and written once more when the check refuses it (see
+// writeGroundedHuntLead). A brief whose attempt failed is complete and
 // fact-checked, and held. Nothing asked again, also not after the writer or
 // its check was corrected, so the draft waited for an operator for good.
 //

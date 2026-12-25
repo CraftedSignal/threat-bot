@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -40,9 +41,106 @@ const (
 	// huntLeadRefusedHeading starts the part of a request that tells the lead
 	// writer what the fact check refused in its answer before.
 	huntLeadRefusedHeading = "## Refused by the fact check"
-	// maxHuntLeadRefusedLen bounds that part: the findings are model-written.
-	maxHuntLeadRefusedLen = 4000
+	// That part lists at most maxHuntLeadRefusals findings and as many refused
+	// statements, each cut to maxHuntLeadRefusalLen bytes: the check's findings
+	// are model-written.
+	maxHuntLeadRefusals   = 8
+	maxHuntLeadRefusalLen = 600
 )
+
+// refusedHuntLead is what the fact check refused in the hunt leads of one
+// answer.
+type refusedHuntLead struct {
+	findings   []string // the findings of the check, as its Issues give them
+	statements []refusedStatement
+}
+
+// refusedStatement is something those hunt leads stated and the check quoted
+// in a finding.
+type refusedStatement struct {
+	text string // as the lead writer is told it
+	// words are its letters and digits (normalizeTitleText), by which it is
+	// found again however it is quoted, wrapped or punctuated.
+	words string
+}
+
+// newRefusedHuntLead keeps the findings of a check that refused the hunt leads
+// of a brief, and the statements it refused: the quotes of the check that are
+// words of those leads. The check quotes the YAML it was shown, so a quote may
+// carry more than the words of a lead: its key, or several values with what
+// stands between them. Every value that is whole inside such a quote is
+// refused, unless it is part of a larger value that is. A quote that is neither
+// names no statement of the leads: the check sometimes quotes the source.
+func newRefusedHuntLead(briefYAML string, check *GroundingResult) *refusedHuntLead {
+	refused := &refusedHuntLead{findings: check.Issues}
+	values := huntLeadValues(briefYAML)
+	stated := normalizeTitleText(strings.Join(values, "\n"))
+	for _, quote := range check.Quotes {
+		quoted := normalizeTitleText(quote)
+		if hasWords(stated, quoted) {
+			refused.add(quote, quoted)
+			continue
+		}
+		var inside []refusedStatement
+		for _, value := range values {
+			if words := normalizeTitleText(value); hasWords(quoted, words) {
+				inside = append(inside, refusedStatement{text: value, words: words})
+			}
+		}
+		for _, statement := range inside {
+			if !slices.ContainsFunc(inside, func(other refusedStatement) bool {
+				return other.words != statement.words && hasWords(other.words, statement.words)
+			}) {
+				refused.add(statement.text, statement.words)
+			}
+		}
+	}
+	return refused
+}
+
+func (r *refusedHuntLead) add(text, words string) {
+	if !slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return s.words == words }) {
+		r.statements = append(r.statements, refusedStatement{text: text, words: words})
+	}
+}
+
+// repeatedIn reports whether the hunt leads of a brief state again something
+// the check refused.
+func (r *refusedHuntLead) repeatedIn(briefYAML string) bool {
+	stated := normalizeTitleText(strings.Join(huntLeadValues(briefYAML), "\n"))
+	return slices.ContainsFunc(r.statements, func(s refusedStatement) bool { return hasWords(stated, s.words) })
+}
+
+// hasWords reports whether text holds words in their order and as whole words:
+// "version 3 5 4" is not in "version 3 5 40". Both are in the form
+// normalizeTitleText gives.
+func hasWords(text, words string) bool {
+	return words != "" && strings.Contains(" "+text+" ", " "+words+" ")
+}
+
+// huntLeadValues are what the hunt leads of a brief state in words of their
+// own: each lead, its evidence and the data it needs. The labels of a lead
+// (priority, confidence, disposition) are picked from a list and its technique
+// from the brief, so they state nothing.
+func huntLeadValues(briefYAML string) []string {
+	var brief map[string]any
+	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil {
+		return nil
+	}
+	plan, _ := asStringMap(brief["action_plan"])
+	var values []string
+	for _, entry := range yamlAnyList(plan["hunt_leads"]) {
+		lead, ok := asStringMap(entry)
+		if !ok {
+			continue
+		}
+		values = append(values, publicationString(lead["lead"]), publicationString(lead["evidence"]))
+		for _, data := range yamlAnyList(lead["data_needed"]) {
+			values = append(values, publicationString(data))
+		}
+	}
+	return values
+}
 
 // huntLeadEvidence is the text a hunt lead is written from and checked
 // against: a source item while its brief is assembled, and the brief itself
@@ -87,10 +185,10 @@ func huntLeadFailure(err error) huntLeadOutcome {
 
 // writeHuntLead makes one request for the hunt lead of a brief that names TTPs
 // but has no rule or hunt lead: a lead covering them, written from the
-// evidence. refused holds the findings of the fact check on the answer to the
-// same request before, and is empty for the first request. Any outcome but
-// huntLeadAdded returns the brief as it was.
-func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string, refused []string) (string, huntLeadOutcome) {
+// evidence. refused is what the fact check refused in the answer to the same
+// request before, and nil for the first request. Any outcome but huntLeadAdded
+// returns the brief as it was.
+func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string, refused *refusedHuntLead) (string, huntLeadOutcome) {
 	var brief map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &brief); err != nil || !lacksDetectionCoverage(brief) {
 		return briefYAML, huntLeadRejected
@@ -116,7 +214,7 @@ func (p *Pipeline) writeHuntLead(ctx context.Context, evidence huntLeadEvidence,
 		source = truncateUTF8(source, maxSourceLen)
 	}
 	prompt := fmt.Sprintf("## Source\n%s\n\n## Brief title\n%s\n\n## Techniques needing a hunt lead\n%s\n\nWrite hunt leads covering these techniques.", source, publicationString(brief["title"]), strings.Join(listed, "\n"))
-	prompt += huntLeadRefusedPrompt(refused)
+	prompt += refused.prompt()
 
 	var result huntLeadRepairResult
 	if err := p.llmClient.GenerateJSON(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_repair"}), prompt, huntLeadRepairSystem, &result); err != nil {
@@ -171,20 +269,40 @@ func lacksDetectionCoverageYAML(briefYAML string) bool {
 	return lacksDetectionCoverage(brief)
 }
 
-// huntLeadRefusedPrompt is the end of a second request for a hunt lead: what
-// the fact check refused in the answer to the first, one finding per line. It
-// is empty for a first request, which stays as it always was.
-func huntLeadRefusedPrompt(refused []string) string {
-	if len(refused) == 0 {
+// prompt is the end of a second request for a hunt lead: the findings of the
+// fact check on the answer to the first, and the statements it refused. It is
+// empty for a first request, which stays as it always was.
+func (r *refusedHuntLead) prompt() string {
+	if r == nil {
 		return ""
 	}
-	lines := make([]string, len(refused))
-	for i, finding := range refused {
-		lines[i] = "- " + strings.Join(strings.Fields(finding), " ")
+	var b strings.Builder
+	b.WriteString("\n\n" + huntLeadRefusedHeading + "\nA fact check refused the hunt leads of an earlier answer to this request. Its findings, each a field and the reason:\n")
+	writeRefusals(&b, r.findings)
+	if len(r.statements) > 0 {
+		b.WriteString("\nStatements of that answer it refused:\n")
+		texts := make([]string, len(r.statements))
+		for i, statement := range r.statements {
+			texts[i] = statement.text
+		}
+		writeRefusals(&b, texts)
 	}
-	return "\n\n" + huntLeadRefusedHeading + "\nA fact check refused the hunt leads of an earlier answer to this request. Each line gives the field, the reason and, in parentheses, the statement it refused:\n" +
-		truncateUTF8(strings.Join(lines, "\n"), maxHuntLeadRefusedLen) +
-		"\n\nWrite new hunt leads that leave these statements out and state nothing else the source does not state."
+	b.WriteString("\nWrite new hunt leads that do not repeat what was refused and state nothing else the source does not state.")
+	return b.String()
+}
+
+// writeRefusals lists what a fact check refused: each entry on one line of its
+// own and cut to a bound, and after maxHuntLeadRefusals of them how many more
+// there are. An entry is model-written and may hold line breaks, which would
+// otherwise start a part of the request of their own.
+func writeRefusals(b *strings.Builder, entries []string) {
+	for i, entry := range entries {
+		if i == maxHuntLeadRefusals {
+			fmt.Fprintf(b, "- and %d more\n", len(entries)-i)
+			return
+		}
+		b.WriteString("- " + truncateUTF8(strings.Join(strings.Fields(entry), " "), maxHuntLeadRefusalLen) + "\n")
+	}
 }
 
 // repairMissingHuntLeadGrounded gives a brief its hunt lead while it is
@@ -199,6 +317,7 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 // writeGroundedHuntLead writes the hunt lead of a brief and fact-checks it
 // against the same evidence. The lead, evidence and data_needed text is
 // model-written, so it must not clear the review hold unless it is grounded.
+// Any outcome but huntLeadAdded returns the brief as it was.
 //
 // A lead the check refuses is written once more, by a request that names what
 // the check refused, and that lead passes the same check or the brief stays as
@@ -207,70 +326,68 @@ func (p *Pipeline) repairMissingHuntLeadGrounded(ctx context.Context, item scrap
 // does not mention), and a repeated request got the same lead and the same
 // refusal. There is no third request. Only a refusal is followed by a second
 // request: a request or a check that got no usable answer is not.
+//
+// A second lead that states again something the check refused is not checked
+// again: a second verdict on the same statement would be a second chance for
+// it, not a correction. What counts as the same statement is what the check
+// quoted from the words of the first lead (see newRefusedHuntLead), found by
+// its letters and digits. The same thing said in other words is for the check
+// to judge, as is a statement the check refused without quoting it.
+//
+// Each call that leaves the brief without a lead logs one line that ends in
+// "holding brief for review", and says there what stopped it.
 func (p *Pipeline) writeGroundedHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (string, huntLeadOutcome) {
-	repaired, refused, outcome := p.huntLeadAttempt(ctx, evidence, briefYAML, nil)
+	first, outcome := p.writeHuntLead(ctx, evidence, briefYAML, nil)
+	if outcome != huntLeadAdded {
+		return briefYAML, outcome
+	}
+	refused, outcome := p.checkHuntLead(ctx, evidence, first)
+	if outcome == huntLeadAdded {
+		return first, huntLeadAdded
+	}
 	if refused == nil {
-		return repaired, outcome
+		return briefYAML, outcome
 	}
-	p.logger.Info("hunt lead refused by the fact check; writing it once more", evidence.subject, "issues", refused.Issues)
-	repaired, refusedAgain, outcome := p.huntLeadAttempt(ctx, evidence, briefYAML, refused)
-	switch {
-	case outcome == huntLeadAdded:
+	if p.paidAdmissionClosed() {
+		// The second request waits for a later attempt: this one got no final
+		// answer, so it is not the attempt of its build.
+		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "issues", refused.findings)
+		return briefYAML, huntLeadUnanswered
+	}
+
+	p.logger.Info("hunt lead refused by the fact check; writing it once more", evidence.subject, "issues", refused.findings)
+	second, outcome := p.writeHuntLead(ctx, evidence, briefYAML, refused)
+	if outcome != huntLeadAdded {
+		return briefYAML, outcome
+	}
+	if refused.repeatedIn(second) {
+		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "issues", refused.findings, "repeated", true)
+		return briefYAML, huntLeadRejected
+	}
+	refusedAgain, outcome := p.checkHuntLead(ctx, evidence, second)
+	if outcome == huntLeadAdded {
 		p.logger.Info("hunt lead grounded at the second attempt", evidence.subject)
-	case refusedAgain != nil:
-		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "issues", refusedAgain.Issues)
+		return second, huntLeadAdded
 	}
-	return repaired, outcome
+	if refusedAgain != nil {
+		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "issues", refusedAgain.findings)
+	}
+	return briefYAML, outcome
 }
 
-// huntLeadAttempt writes hunt leads for a brief and fact-checks them. before
-// is what the check refused in the attempt before, nil in the first. When the
-// check refuses the leads, its result is returned with huntLeadRejected. Every
-// other outcome returns no result, and any outcome but huntLeadAdded returns
-// the brief as it was.
-//
-// A lead that still states, word for word, something the check refused before
-// is not checked again: a second verdict on the same statement would be a
-// second chance for it, not a correction.
-func (p *Pipeline) huntLeadAttempt(ctx context.Context, evidence huntLeadEvidence, briefYAML string, before *GroundingResult) (string, *GroundingResult, huntLeadOutcome) {
-	var told []string
-	if before != nil {
-		told = before.Issues
-	}
-	repaired, outcome := p.writeHuntLead(ctx, evidence, briefYAML, told)
-	if outcome != huntLeadAdded {
-		return briefYAML, nil, outcome
-	}
-	if before != nil && huntLeadKeepsRefused(repaired, evidence.url, before.Findings) {
-		return briefYAML, before, huntLeadRejected
-	}
-	result, err := p.grounding.checkClaims(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_grounding"}), evidence.title, evidence.checked, huntLeadGroundingView(repaired, evidence.url))
+// checkHuntLead fact-checks the hunt leads of a brief against the evidence
+// they were written from. A refusal returns what the check refused, with
+// huntLeadRejected. A check that got no usable answer returns nothing refused.
+func (p *Pipeline) checkHuntLead(ctx context.Context, evidence huntLeadEvidence, briefYAML string) (*refusedHuntLead, huntLeadOutcome) {
+	result, err := p.grounding.checkClaims(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "hunt_lead_grounding"}), evidence.title, evidence.checked, huntLeadGroundingView(briefYAML, evidence.url))
 	if err != nil {
 		p.logger.Info("hunt lead repair not grounded; holding brief for review", evidence.subject, "error", err)
-		return briefYAML, nil, huntLeadFailure(err)
+		return nil, huntLeadFailure(err)
 	}
 	if !result.Grounded {
-		return briefYAML, result, huntLeadRejected
+		return newRefusedHuntLead(briefYAML, result), huntLeadRejected
 	}
-	return repaired, nil, huntLeadAdded
-}
-
-// huntLeadKeepsRefused reports whether the leads of a brief still state, word
-// for word, something the fact check refused in the leads written before.
-// Quotes are matched against text values only, and a short quote identifies no
-// statement, as in keptFlaggedClaims.
-func huntLeadKeepsRefused(repairedYAML, itemURL string, refused []GroundingFinding) bool {
-	var leads map[string]any
-	if err := yaml.Unmarshal([]byte(huntLeadGroundingView(repairedYAML, itemURL)), &leads); err != nil {
-		return false
-	}
-	for _, finding := range refused {
-		quote := normalizeForQuote(finding.BriefQuote)
-		if len([]rune(quote)) >= minKeptClaimQuote && textValuesContain(leads, quote) {
-			return true
-		}
-	}
-	return false
+	return nil, huntLeadAdded
 }
 
 // huntLeadGroundingView is the grounding view of the text the repair wrote

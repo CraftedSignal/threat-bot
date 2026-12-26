@@ -23,6 +23,9 @@ slogans, invalid detection coverage and blocking QA findings require review.
 Canonical product names remain separate from affected-version qualifiers.
 The deterministic narrative and action-plan checks live in `pkg/publicfeed` so
 pipeline decisions and public-feed validation use the same readiness contract.
+Concrete descriptive mitigations count as guidance too, for example "disabling
+the affected feature prevents exploitation". Negated or speculative statements,
+inventory changes and attacker actions do not qualify through this rule.
 
 A new brief these checks object to is stored as a pending draft with an
 `editorial review: ...` note. Each processing cycle reads the held drafts of the
@@ -90,6 +93,20 @@ branches and dependency ranges are not copied to another product. Repair-rejecte
 scope cannot be reintroduced by later deterministic/CPE enrichment. Severity
 records whether its basis is a source rating, an operational policy, or model
 judgment; a source that omits a rating does not trigger an endless repair loop.
+The writer, checker and repair receive the same literal interpretation of complete
+CNA affected ranges. Grounding findings still block publication, including when a
+vendor correction contradicts a raw CNA bound. Cached pipeline coverage notes are
+reconciled only when their
+exact old wording conflicts with a remedy the current complete record derives.
+Conflicting authentication statements and CVSS prerequisites are attributed to
+their respective source parts instead of being silently substituted during repair.
+
+A deduplication match consumes a report only when its target accepts every declared
+subject CVE, including at the URL, title and post-extraction matching boundaries.
+Partial coverage follows normal new-item processing so uncovered vulnerabilities
+are not lost in a single-CVE merge. Source revisions continue to belong to their
+canonical draft's editorial review.
+
 Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
 rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
 CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234

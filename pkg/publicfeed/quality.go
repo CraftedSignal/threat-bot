@@ -234,6 +234,28 @@ var fixedRelease = []*regexp.Regexp{
 // authentication bypass was fixed in 1.0.12" is read as the fix it states.
 var denial = regexp.MustCompile(`(?i)\b(?:no|not|never|none|nothing|neither|nor|cannot|unknown|unclear|unavailable|unverified|unconfirmed|unfixed|unpatched|unresolved|yet to|pending|tbd|expected|planned|scheduled|forthcoming|anticipated|awaited|will be|bypassed|fail(?:s|ed) to)\b|n['’‘ʼ]t\b`)
 
+// Advisory prose can prescribe a workaround by stating its protective effect
+// rather than using an imperative: "disabling the toggle prevents the issue".
+// Require a clause beginning with a concrete operation on a named target and
+// an affirmative effect on the threat. An attacker disabling logging, an
+// inventory change, or a conjecture about a mitigation does not qualify.
+var descriptiveMitigation = regexp.MustCompile(`(?i)(?:^|[:,]\s*)(?:disabling|deactivating|removing|restricting|blocking|isolating|revoking|rotating)\s+(.+?)\s+(?:prevents?|mitigates?|blocks?|stops?|avoids?)\s+(?:(?:the|this|that|further|successful)\s+)?(?:issue|vulnerability|exploit(?:ation)?|attacks?|unauthori[sz]ed access|arbitrary code execution)(?:\s+of\s+(?:(?:the|this|that)\s+)?(?:issue|vulnerability))?\s*$`)
+var uncertainMitigation = regexp.MustCompile(`(?i)\b(?:may|might|could|possibly|potentially|perhaps)\b`)
+
+func statesMitigation(text string) bool {
+	for _, sentence := range sentences(text) {
+		if denial.MatchString(sentence) || uncertainMitigation.MatchString(sentence) {
+			continue
+		}
+		for _, match := range descriptiveMitigation.FindAllStringSubmatch(strings.TrimSpace(sentence), -1) {
+			if MeaningfulText(match[1]) && !inventoryObject.MatchString(match[1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sentences cuts text where a sentence ends: at "!", "?", ";" or a line break,
 // and at a full stop unless it closes an abbreviation. That keeps "e.g. for
 // version 1.0.11" in one piece, so a denial stays with the release it is about.
@@ -291,7 +313,7 @@ func actionableResponse(text string) bool {
 			return true
 		}
 	}
-	if namesFixedRelease(text) {
+	if namesFixedRelease(text) || statesMitigation(text) {
 		return true
 	}
 	return (advisoryAction.MatchString(text) || fixWatch.MatchString(text) || guidanceComparison.MatchString(text)) && remediationContext.MatchString(text)

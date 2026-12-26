@@ -458,7 +458,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 			return err
 		}
-		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML), cleanedYAML, groundingResult.Issues, repairGuidance(item))
+		repairSource := p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML)
+		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, repairSource, cleanedYAML, groundingResult.Issues, repairGuidance(item, repairSource))
 		if err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err

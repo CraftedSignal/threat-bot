@@ -114,6 +114,7 @@ type nvdDescription struct {
 type nvdMetrics struct {
 	CvssV31 []nvdCVSSV31 `json:"cvssMetricV31"`
 	CvssV30 []nvdCVSSV31 `json:"cvssMetricV30"`
+	CvssV40 []nvdCVSSV31 `json:"cvssMetricV40"`
 }
 
 type nvdCVSSV31 struct {
@@ -220,14 +221,16 @@ func descriptionFromNVD(resp *nvdDetailResponse) string {
 }
 
 // cvssFromNVD extracts the base CVSS score from an NVD detail response.
-// Prefers CVSS v3.1 over v3.0; returns 0 if no metrics are available.
+// Preserves CVSS v3.1 then v3.0 precedence, falling back to v4.0.
+// Returns 0 if no metrics are available.
 func cvssFromNVD(resp *nvdDetailResponse) float64 {
 	score, _ := cvssScoreVectorFromNVD(resp)
 	return score
 }
 
 // cvssScoreVectorFromNVD extracts base CVSS score and vector from NVD detail
-// response. Prefers CVSS v3.1 over v3.0; returns zero values if unavailable.
+// response. Preserves v3.1 then v3.0 precedence, falling back to v4.0.
+// Returns zero values if unavailable.
 func cvssScoreVectorFromNVD(resp *nvdDetailResponse) (float64, string) {
 	if resp == nil || len(resp.Vulnerabilities) == 0 {
 		return 0, ""
@@ -239,6 +242,10 @@ func cvssScoreVectorFromNVD(resp *nvdDetailResponse) (float64, string) {
 	}
 	if len(metrics.CvssV30) > 0 {
 		data := metrics.CvssV30[0].CVSSData
+		return data.BaseScore, data.VectorString
+	}
+	if len(metrics.CvssV40) > 0 {
+		data := metrics.CvssV40[0].CVSSData
 		return data.BaseScore, data.VectorString
 	}
 	return 0, ""

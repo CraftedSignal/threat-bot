@@ -425,7 +425,11 @@ func (n *NVD) fetchPageMode(ctx context.Context, url string, includeCorrections 
 
 		var contentParts []string
 		contentParts = append(contentParts, description)
-		contentParts = append(contentParts, fmt.Sprintf("\nCVSS v3.1 Base Score: %s", scoreStr))
+		scoreLabel := "CVSS v3.1 Base Score"
+		if cve.Metrics.hasAdditionalVersions() {
+			scoreLabel = "Highest reported CVSS Base Score"
+		}
+		contentParts = append(contentParts, fmt.Sprintf("\n%s: %s", scoreLabel, scoreStr))
 		if len(cpeList) > 0 {
 			contentParts = append(contentParts, fmt.Sprintf("\nAffected Products:\n- %s", strings.Join(cpeList, "\n- ")))
 		}
@@ -472,6 +476,14 @@ func nvdItemMetadata(cve nvdCVE, scoreStr string, cpes []string) map[string]stri
 	}
 	if assessments := nvdCVSSAssessments(cve); assessments != "" {
 		md[CVSSAssessmentsKey] = assessments
+		if cve.Metrics.hasAdditionalVersions() {
+			var versions []string
+			for _, assessment := range cve.Metrics.assessments() {
+				versions = append(versions, assessment.version)
+			}
+			slices.Sort(versions)
+			md[CVSSVersionsKey] = strings.Join(slices.Compact(versions), ",")
+		}
 	}
 	if id := strings.TrimSpace(cve.SourceIdentifier); id != "" {
 		md["source_identifier"] = id
@@ -527,8 +539,10 @@ func referenceMatchesCNADomain(rawURL, cnaDomain string) bool {
 	return host == cnaDomain || strings.HasSuffix(host, "."+cnaDomain)
 }
 
-// extractCVSS returns the highest CVSS v3.1 base score across all
-// metric sources (Primary + Secondary). NVD assigns Primary only after
+// extractCVSS returns the highest valid base score across supported CVSS
+// generations and metric sources (Primary + Secondary). Admission is conservative:
+// any high assessment qualifies; attributed evidence retains differing scores.
+// NVD assigns Primary only after
 // analyst review; for "Awaiting Analysis" entries the only score
 // present is from a downstream source like Red Hat or the Linux
 // kernel CNA. Honoring those means we catch high-impact CVEs
@@ -537,9 +551,9 @@ func referenceMatchesCNADomain(rawURL, cnaDomain string) bool {
 func (n *NVD) extractCVSS(cve nvdCVE) (float64, string) {
 	if m := cve.Metrics; m != nil {
 		var best float64
-		for _, v31 := range m.CvssMetricV31 {
-			if v31.CVSSData.BaseScore > best {
-				best = v31.CVSSData.BaseScore
+		for _, assessment := range m.assessments() {
+			if score := assessment.metric.CVSSData.BaseScore; score > best && score <= 10 {
+				best = score
 			}
 		}
 		if best > 0 {
@@ -549,10 +563,14 @@ func (n *NVD) extractCVSS(cve nvdCVE) (float64, string) {
 	return 0, "0.0"
 }
 
-// CVSSAssessmentsKey is the item metadata key for the CVSS v3.1 base scores of
+// CVSSAssessmentsKey is the item metadata key for the supported CVSS base scores of
 // an NVD record with the assessor of each, one per line. The "cvss" key keeps
 // the highest score.
 const CVSSAssessmentsKey = "cvss_assessments"
+
+// CVSSVersionsKey identifies explicitly versioned assessments. It is absent
+// for legacy 3.1-only evidence to preserve existing source revisions.
+const CVSSVersionsKey = "cvss_versions"
 
 const (
 	nvdAnalystSource = "nvd@nist.gov"
@@ -564,7 +582,7 @@ const (
 // not go into a prompt.
 var nvdAssessorPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*(?:@[A-Za-z0-9][A-Za-z0-9.-]*)?$`)
 
-// nvdCVSSAssessments names the assessor of each CVSS v3.1 base score of a
+// nvdCVSSAssessments names the assessor of each supported CVSS base score of a
 // record. NVD's analysts, the CNA and CISA-ADP assess a CVE independently and
 // often differ; the highest score alone does not say whose it is. An entry
 // that cannot be attributed leaves the whole list out, so a brief never
@@ -578,7 +596,8 @@ func nvdCVSSAssessments(cve nvdCVE) string {
 		line  string
 	}
 	var found []assessment
-	for _, metric := range cve.Metrics.CvssMetricV31 {
+	for _, value := range cve.Metrics.assessments() {
+		metric := value.metric
 		source, score := strings.TrimSpace(metric.Source), metric.CVSSData.BaseScore
 		if score <= 0 || score > 10 || len(source) > 100 || !nvdAssessorPattern.MatchString(source) || metric.Type != "Primary" && metric.Type != "Secondary" {
 			return ""
@@ -592,7 +611,11 @@ func nvdCVSSAssessments(cve nvdCVE) string {
 		case source == strings.TrimSpace(cve.SourceIdentifier):
 			assessor = "the CNA " + source
 		}
-		found = append(found, assessment{score, fmt.Sprintf("%.1f assessed by %s (%s)", score, assessor, metric.Type)})
+		scoreLabel := fmt.Sprintf("%.1f", score)
+		if cve.Metrics.hasAdditionalVersions() {
+			scoreLabel += " (CVSS v" + value.version + ")"
+		}
+		found = append(found, assessment{score, fmt.Sprintf("%s assessed by %s (%s)", scoreLabel, assessor, metric.Type)})
 	}
 	// Highest first, as the "cvss" key. The order of the record must not make
 	// the same assessments new evidence.
@@ -674,6 +697,35 @@ type nvdDescription struct {
 
 type nvdMetrics struct {
 	CvssMetricV31 []nvdCvssMetric `json:"cvssMetricV31"`
+	CvssMetricV30 []nvdCvssMetric `json:"cvssMetricV30"`
+	CvssMetricV40 []nvdCvssMetric `json:"cvssMetricV40"`
+}
+
+type nvdVersionedAssessment struct {
+	metric  nvdCvssMetric
+	version string
+}
+
+func (m *nvdMetrics) assessments() []nvdVersionedAssessment {
+	if m == nil {
+		return nil
+	}
+	var values []nvdVersionedAssessment
+	for _, family := range []struct {
+		version string
+		metrics []nvdCvssMetric
+	}{{"3.1", m.CvssMetricV31}, {"3.0", m.CvssMetricV30}, {"4.0", m.CvssMetricV40}} {
+		for _, metric := range family.metrics {
+			values = append(values, nvdVersionedAssessment{metric, family.version})
+		}
+	}
+	return values
+}
+
+// Preserve existing 3.1-only evidence bytes and their source revisions. When
+// another generation is present, name every generation so scores remain distinct.
+func (m *nvdMetrics) hasAdditionalVersions() bool {
+	return m != nil && (len(m.CvssMetricV30) > 0 || len(m.CvssMetricV40) > 0)
 }
 
 type nvdCvssMetric struct {

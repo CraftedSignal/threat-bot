@@ -584,7 +584,11 @@ func structuredAdvisoryData(item scraper.RawItem) string {
 		fmt.Fprintf(&b, "Affected CPEs: %s\n", strings.ReplaceAll(v, " ", ", "))
 	}
 	if v := strings.TrimSpace(item.Metadata[scraper.CVSSAssessmentsKey]); v != "" {
-		fmt.Fprintf(&b, "CVSS v3.1 base scores in the NVD record, one assessor per line:\n- %s\n", strings.ReplaceAll(v, "\n", "\n- "))
+		heading := "CVSS v3.1 base scores in the NVD record, one assessor per line:"
+		if strings.TrimSpace(item.Metadata[scraper.CVSSVersionsKey]) != "" {
+			heading = "CVSS base scores in the NVD record, with version and assessor per line:"
+		}
+		fmt.Fprintf(&b, "%s\n- %s\n", heading, strings.ReplaceAll(v, "\n", "\n- "))
 	} else if v := strings.TrimSpace(item.Metadata["cvss"]); v != "" {
 		fmt.Fprintf(&b, "CVSS score: %s\n", v)
 	}

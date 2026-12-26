@@ -107,6 +107,14 @@ Partial coverage follows normal new-item processing so uncovered vulnerabilities
 are not lost in a single-CVE merge. Source revisions continue to belong to their
 canonical draft's editorial review.
 
+NVD intake and replay read CVSS 3.0, 3.1 and 4.0 assessments from every metric
+source. Any valid score of at least 7.0 qualifies; lower or rejected records
+retain correction-only handling. Evidence names each assessor and, when multiple
+generations are present, each version. Enrichment retains its existing 3.1 then
+3.0 precedence and falls back to 4.0, preserving the score and vector used by
+priority. Unchanged 3.1-only evidence retains its existing bytes so this extension
+does not reset those source revisions.
+
 Where a source states a rating (NVD/GHSA advisory data, the CERT-Bund title
 rating, the agreed CVSS band of an exploit tracker's primary CVE records, or the
 CVSS score a report writes next to each CVE it is about, as in "CVE-2026-1234

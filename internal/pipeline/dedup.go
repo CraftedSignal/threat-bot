@@ -467,7 +467,7 @@ func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool
 	if len(strings.TrimSpace(item.Content)) >= 120 {
 		if ch := NormalizeContentHash(item.Title, item.Content); ch != "" {
 			if hits, err := d.db.FindByContentHash(ch); err == nil {
-				hits = d.citedEntries(d.activeEntries(hits))
+				hits = d.subjectEntries(item, nil, d.citedEntries(d.activeEntries(hits)))
 				for _, e := range hits {
 					if e.Source != item.Source {
 						return DedupSkip, nil, []storage.ContentIndexEntry{e}
@@ -479,7 +479,7 @@ func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool
 
 	for _, urlHash := range sourceURLHashesForRawItem(item) {
 		if hits, err := d.db.FindBySourceURLHash(urlHash); err == nil {
-			hits = d.citedEntries(d.activeEntries(hits))
+			hits = d.subjectEntries(item, nil, d.citedEntries(d.activeEntries(hits)))
 			for _, e := range hits {
 				if e.DraftID == "" {
 					continue
@@ -500,6 +500,7 @@ func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool
 	// Check each CVE against the index.
 	for _, cve := range cves {
 		entries, err := d.cveEntries(cve)
+		entries = d.subjectEntries(item, nil, entries)
 		if err != nil || len(entries) == 0 {
 			continue
 		}
@@ -528,7 +529,7 @@ func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool
 	// Fallback: title hash check for non-CVE duplicates.
 	titleHash := NormalizeTitleHash(item.Title)
 	entries, err := d.db.FindByTitleHash(titleHash)
-	entries = d.citedEntries(d.activeEntries(entries))
+	entries = d.subjectEntries(item, nil, d.citedEntries(d.activeEntries(entries)))
 	if err == nil && len(entries) > 0 {
 		// Same title from a different source. If the existing draft is
 		// thin (no CVEs, no products-with-version, no IOCs) the new item
@@ -746,7 +747,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 	if item.Discovery != nil {
 		if key := ClaimKey(extraction); key != "" {
 			if entries, err := d.db.FindByClaimKey(key); err == nil {
-				entries = d.activeEntries(entries)
+				entries = d.subjectEntries(item, extraction, d.activeEntries(entries))
 				for _, e := range entries {
 					if e.SourceID != item.SourceID && e.DraftID != "" {
 						return DedupMerge, entries
@@ -759,6 +760,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 
 	for _, cve := range confirmedExtractionCVEs(item, extraction) {
 		entries, err := d.cveEntries(cve)
+		entries = d.subjectEntries(item, extraction, entries)
 		if err != nil || len(entries) == 0 {
 			continue
 		}
@@ -785,7 +787,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 	fp := Fingerprint(extraction.AffectedVendors, extraction.AffectedProducts, effectiveVulnClass(item.Title, extraction))
 	if fp != "" {
 		if fpEntries, err := d.db.FindByFingerprint(fp, 14*24*time.Hour); err == nil && len(fpEntries) > 0 {
-			fpEntries = d.activeEntries(fpEntries)
+			fpEntries = d.subjectEntries(item, extraction, d.activeEntries(fpEntries))
 			titleTokens := titleTokenSet(item.Title)
 			for _, e := range fpEntries {
 				if e.Source == item.Source || !d.draftMatchesCVEs(e.DraftID, cves, extraction.ChainedCVEs) {
@@ -818,7 +820,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 		if productFP != "" {
 			noCVEEntries, err := d.db.FindByProductAndNoCVE(productFP, 48*time.Hour)
 			if err == nil {
-				noCVEEntries = d.activeEntries(noCVEEntries)
+				noCVEEntries = d.subjectEntries(item, extraction, d.activeEntries(noCVEEntries))
 				for _, e := range noCVEEntries {
 					if e.Source == item.Source || e.DraftID == "" {
 						continue
@@ -836,7 +838,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 
 	if productFP := ProductFingerprint(extraction.AffectedVendors, extraction.AffectedProducts); productFP != "" {
 		if entries, err := d.db.FindByProduct(productFP, productMergeWindow); err == nil {
-			entries = d.activeEntries(entries)
+			entries = d.subjectEntries(item, extraction, d.activeEntries(entries))
 			titleTokens := titleTokenSet(item.Title)
 			for _, e := range entries {
 				if e.DraftID == "" || e.SourceID == item.SourceID {
@@ -860,7 +862,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 	if p := firstNonPlaceholder(extraction.AffectedProducts); isSpecificProduct(p) {
 		if productFP := ProductFingerprint(extraction.AffectedVendors, extraction.AffectedProducts); productFP != "" {
 			if entries, err := d.db.FindByProduct(productFP, productMergeWindow); err == nil {
-				entries = d.activeEntries(entries)
+				entries = d.subjectEntries(item, extraction, d.activeEntries(entries))
 				for _, e := range entries {
 					if e.Source == item.Source || e.DraftID == "" {
 						continue

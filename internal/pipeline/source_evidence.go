@@ -113,6 +113,7 @@ func (p *Pipeline) verifiedPrimaryFacts(ids []string) (string, primaryRecordFact
 		return true
 	}
 	for _, id := range ids {
+		firstIncluded, firstIncomplete := len(facts.Included), len(facts.Incomplete)
 		meta := p.cveVerifier.GetMeta(id)
 		if meta == nil || !meta.Exists || meta.Verification.Status != "verified" {
 			continue
@@ -145,7 +146,7 @@ func (p *Pipeline) verifiedPrimaryFacts(ids []string) (string, primaryRecordFact
 			}
 			facts.Included = append(facts.Included, fact)
 		}
-		gap := meta.CNAGap
+		gap := currentPrimaryCoverage(meta.CNAGap, primaryRecordFacts{Included: facts.Included[firstIncluded:], Incomplete: facts.Incomplete[firstIncomplete:], Truncated: meta.CNAAffectedIncomplete})
 		if len(meta.CNAFacts) == 0 && gap == "" {
 			gap = "unknown: primary applicability and remediation coverage has not been established"
 		}
@@ -156,8 +157,11 @@ func (p *Pipeline) verifiedPrimaryFacts(ids []string) (string, primaryRecordFact
 	if evidence.Len() == 0 {
 		return "", primaryRecordFacts{}
 	}
-	if omitted {
+	if omitted || facts.Truncated {
 		evidence.WriteString("Coverage incomplete: size limits or cross-record references omitted source fields. Do not infer missing facts.\n")
+	}
+	if guidance := primaryRangeGuidance(facts); guidance != "" {
+		add(strings.TrimSuffix(guidance, "\n"))
 	}
 	if guidance := unresolvedPrimaryScopeGuidance(facts); guidance != "" {
 		// Keep machine-derived guidance inside the same evidence budget as the

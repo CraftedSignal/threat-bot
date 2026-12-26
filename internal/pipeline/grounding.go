@@ -357,7 +357,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		prompt += "\n\nResolve an unambiguous cross-reference using its surrounding source context. A claim linked to a CVE by clear source context is supported; retain a finding when the link is ambiguous or the claim exceeds the source."
 	}
 	if completeness && !g.retained {
-		prompt += sourceContradictionCheck
+		prompt += sourceContradictionCheck + recordAssessmentAttribution
 	}
 	system := groundingClaimsSystem
 	schema := claimGroundingReportSchema
@@ -506,8 +506,8 @@ const sourceContradictionCheck = "\n\nA CVE record can contradict itself, and it
 
 // repairGuidance is the part of a repair request that depends on the item:
 // rules its writer was given for this source, which a rewrite has to keep to.
-func repairGuidance(item scraper.RawItem) string {
-	var guidance string
+func repairGuidance(item scraper.RawItem, evidence ...string) string {
+	guidance := recordAssessmentWritingGuidance(item, evidence...)
 	if item.Source == "nvd" {
 		guidance += "\n\n" + nvdAssemblyVersionConflictGuidance
 	}

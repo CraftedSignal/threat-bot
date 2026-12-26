@@ -57,7 +57,7 @@
   "local_files": [
     {
       "path": "pkg/publicfeed/quality.go",
-      "sha256": "c8386f6172c022d9bf3dd15555c2040ae6fccf491e341fa37f5b0736e402a8f3",
+      "sha256": "c111744d35180cfef8e8044fd973965670ae8fb50debc742574c2b63f028b8aa",
       "origin": {
         "repository": "CraftedSignal/ti-bot",
         "revision": "5675ba82abbf0c71e9d4388ff59e5f6378db15a9",
@@ -66,7 +66,7 @@
         "license_path": "LICENSE",
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
-      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check reads every instruction on its own and also accepts an action after \"recommended to\" or \"advised to\", a sentence without a denial that ties a release to the fix, plural pointer nouns, \"refer to\", watching a named place for updates or patches, and verifying what is installed against vendor guidance."
+      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check reads every instruction on its own and also accepts an action after \"recommended to\" or \"advised to\", a sentence without a denial that ties a release to the fix, plural pointer nouns, \"refer to\", watching a named place for updates or patches, and verifying what is installed against vendor guidance. Local change: accept concrete descriptive mitigations only with an affirmative protective effect on the threat; reject negated, speculative, inventory-only and detection-loss statements."
     },
     {
       "path": "pkg/publicfeed/quality_test.go",
@@ -160,6 +160,26 @@
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
       "transformation": "Copy the STIX and sitemap tests into their own file; the brief tests stay in check_test.go and the shared helpers requireIssue and issueCodes are reused."
+    },
+    {
+      "path": "pkg/publicfeed/quality_descriptive_test.go",
+      "sha256": "68f8ca19531894794964d32611ea4ffbeced2903fd42d991d90e602a4b6968dc",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-26"
+      },
+      "transformation": "First-party incident regressions for descriptive mitigations and detection-loss exclusions, using fictional product names; no captured production brief."
+    },
+    {
+      "path": "pkg/publicfeed/quality_mitigation_effect_test.go",
+      "sha256": "bda4c454b4dff3f706c7872191a9d828b3bd2a71a429da37288d6d980c367961",
+      "origin": {
+        "repository": "CraftedSignal/threat-bot",
+        "type": "new first-party implementation",
+        "created_at": "2026-12-26"
+      },
+      "transformation": "First-party incident regressions for descriptive mitigations and detection-loss exclusions, using fictional product names; no captured production brief."
     }
   ],
   "mitre_relationship_source": {

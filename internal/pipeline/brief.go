@@ -737,6 +737,8 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	)
 
 	prompt += structuredAdvisoryFacts(item)
+	previousPrompt := prompt
+	prompt += recordAssessmentWritingGuidance(item, primaryEvidence)
 
 	var generated generatedBrief
 	legacySystem := assemblySystemPrompt(item)
@@ -764,20 +766,29 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 		previousSystems = append(previousSystems, system)
 		system += guidance
 	}
-	if len(previousSystems) > 0 {
+	if len(previousSystems) > 0 || prompt != previousPrompt {
 		if reader, ok := a.client.(llm.StructuredCacheReader); ok {
 			// Prefer the current request, then exact previous requests newest first.
 			// Fail closed on any read error: a miss must not turn a cache outage
 			// into duplicate paid assembly. All later grounding still runs.
+			prompts := []string{prompt}
+			if previousPrompt != prompt {
+				prompts = append(prompts, previousPrompt)
+			}
 			for i := len(previousSystems); i >= 0; i-- {
 				candidate := system
 				if i < len(previousSystems) {
 					candidate = previousSystems[i]
 				}
-				var err error
-				cacheHit, err = reader.CachedStructured(ctx, prompt, candidate, briefResponseSchema, &generated)
-				if err != nil {
-					return "", fmt.Errorf("checking assembly cache: %w", err)
+				for _, candidatePrompt := range prompts {
+					var err error
+					cacheHit, err = reader.CachedStructured(ctx, candidatePrompt, candidate, briefResponseSchema, &generated)
+					if err != nil {
+						return "", fmt.Errorf("checking assembly cache: %w", err)
+					}
+					if cacheHit {
+						break
+					}
 				}
 				if cacheHit {
 					break

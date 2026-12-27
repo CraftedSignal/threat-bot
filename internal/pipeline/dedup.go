@@ -554,11 +554,11 @@ func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool
 }
 
 func sourceURLHashesForRawItem(item scraper.RawItem) []string {
-	values := []string{item.URL}
+	candidates := sourceURLCandidates(item.URL)
 	for _, value := range item.Metadata {
-		values = append(values, value)
+		candidates = append(candidates, explicitSourceURLCandidates(value)...)
 	}
-	return SourceURLHashes(values...)
+	return sourceURLCandidateHashes(candidates)
 }
 
 // sourceRevisionMatch routes changed evidence back to the source's own live

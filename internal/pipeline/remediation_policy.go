@@ -164,18 +164,19 @@ func releaseBoundRemediationGuidance(primary primaryRecordFacts) string {
 			if !endpointEntryUnambiguous(fact.CVEID, primary) {
 				continue
 			}
-			// An open semver range has no narrower branch; Python ranges do.
+			// A single open semver range has no narrower branch; Python
+			// ranges and several independently fixed semver ranges do.
 			if len(entry.Versions) == 0 || !strings.EqualFold(strings.TrimSpace(entry.Versions[0].VersionType), "semver") {
 				branchScoped = true
 			}
 		}
-		product := strings.TrimSpace(fact.Product)
-		if product == "" {
-			product = strings.TrimSpace(entry.Product)
-		}
+		product := primaryFactScope(fact, entry, primary)
 		fixes := derivedReleaseFixes(entry, fact, primary)
 		if product == "" || len(fixes) == 0 {
 			continue
+		}
+		if entry.hasUnaffectedVersions() && len(fixes) > 1 {
+			branchScoped = true
 		}
 		parts := make([]string, len(fixes))
 		for i, fix := range fixes {
@@ -258,5 +259,12 @@ func hasIncompleteAffectedForCVE(facts []cnaSourceFact, cve string) bool {
 }
 
 func endpointEntryUnambiguous(cve string, primary primaryRecordFacts) bool {
-	return cve != "" && !primary.Truncated && affectedEntryCounts(primary.Included)[cve] == 1 && !hasIncompleteAffectedForCVE(primary.Incomplete, cve)
+	if cve == "" || primary.Truncated || hasIncompleteAffectedForCVE(primary.Incomplete, cve) {
+		return false
+	}
+	if affectedEntryCounts(primary.Included)[cve] == 1 {
+		return true
+	}
+	_, ok := completePrimaryPackages(cve, primary)
+	return ok
 }

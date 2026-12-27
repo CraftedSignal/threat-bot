@@ -97,6 +97,7 @@ type primaryRecordFacts struct {
 type cnaAffectedEntry struct {
 	Vendor        string               `json:"vendor"`
 	Product       string               `json:"product"`
+	PackageURL    string               `json:"packageURL"`
 	DefaultStatus string               `json:"defaultStatus"`
 	Versions      []cnaAffectedVersion `json:"versions"`
 }
@@ -708,7 +709,7 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 			return nil, false
 		}
 	}
-	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected) && !unaffectedIsExclusiveSemverEndpoint(affected, unaffected)) {
+	if len(affected) == 0 || len(unaffected) > 0 && (!strings.EqualFold(strings.TrimSpace(e.DefaultStatus), "unaffected") || !unaffectedAreExclusivePythonEndpoints(affected, unaffected) && !unaffectedAreExclusiveSemverEndpoints(affected, unaffected)) {
 		return nil, false
 	}
 	var out []string
@@ -724,11 +725,43 @@ func (e cnaAffectedEntry) ranges() ([]string, bool) {
 	return out, true
 }
 
-// Some CNAs state one semver interval and redundantly list its exclusive
-// upper endpoint as unaffected. Prove the numeric interval is nonempty and
-// accept only that exact endpoint, so it cannot contradict the affected set.
-// Other mixed entries continue to require explicit review.
-func unaffectedIsExclusiveSemverEndpoint(affected, unaffected []cnaAffectedVersion) bool {
+// Every unaffected point must be the exclusive upper endpoint of exactly one
+// affected interval, and outside all the others. Keep the existing single-row
+// proof (including its open lower bound) and require numeric lower bounds for
+// several intervals so their disjointness can be proved without guessing.
+func unaffectedAreExclusiveSemverEndpoints(affected, unaffected []cnaAffectedVersion) bool {
+	if len(affected) > 1 {
+		if len(affected) != len(unaffected) {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, a := range affected {
+			bound := strings.TrimSpace(a.LessThan)
+			if !numericSemverRelease.MatchString(strings.TrimSpace(a.Version)) || seen[bound] {
+				return false
+			}
+			seen[bound] = true
+			matched := 0
+			for _, u := range unaffected {
+				if strings.TrimSpace(u.Version) == bound {
+					matched++
+					if !unaffectedAreExclusiveSemverEndpoints([]cnaAffectedVersion{a}, []cnaAffectedVersion{u}) {
+						return false
+					}
+				}
+			}
+			if matched != 1 {
+				return false
+			}
+			for _, other := range affected {
+				from, end := strings.TrimSpace(other.Version), strings.TrimSpace(other.LessThan)
+				if (bound == from || numericSemverBefore(from, bound)) && numericSemverBefore(bound, end) {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	if len(affected) != 1 || len(unaffected) != 1 {
 		return false
 	}
@@ -768,8 +801,8 @@ func numericSemverBefore(from, bound string) bool {
 	return false
 }
 
-// Mixed affected/unaffected endpoint entries are only newly renderable when
-// the whole CVE's affected record is available and consists of that entry.
+// Mixed affected/unaffected endpoint entries need the complete CVE record:
+// either one entry, or explicitly distinct supported package identities.
 // Keep every range consumer on the same conservative whole-record decision.
 func primaryEntryRanges(entry cnaAffectedEntry, fact cnaSourceFact, primary primaryRecordFacts) ([]string, bool) {
 	if entry.hasUnaffectedVersions() && !endpointEntryUnambiguous(fact.CVEID, primary) {

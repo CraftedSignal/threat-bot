@@ -27,7 +27,20 @@ func currentPrimaryCoverage(gap string, primary primaryRecordFacts) string {
 func primaryRangeGuidance(primary primaryRecordFacts) string {
 	var lines []string
 	for _, product := range recordProducts(primary) {
-		if product.unsafe || product.disagree || len(product.ranges) == 0 {
+		if product.unsafe || len(product.ranges) == 0 {
+			continue
+		}
+		if product.disagree {
+			if len(product.cves) != 1 {
+				continue
+			}
+			if packages, ok := completePrimaryPackages(product.cves[0], primary); ok {
+				for _, p := range packages {
+					if scopeProductKey(primaryFactProduct(p.fact, p.entry)) == scopeProductKey(product.name) {
+						lines = append(lines, "- "+p.fact.CVEID+" / "+p.scope()+": affected releases "+strings.Join(p.ranges, "; "))
+					}
+				}
+			}
 			continue
 		}
 		for _, cve := range product.cves {

@@ -617,6 +617,7 @@ type cnaSourceRecord struct {
 		Vendor        string          `json:"vendor"`
 		Product       string          `json:"product"`
 		PackageName   string          `json:"packageName,omitempty"`
+		PackageURL    string          `json:"packageURL,omitempty"`
 		DefaultStatus string          `json:"defaultStatus,omitempty"`
 		Platforms     []string        `json:"platforms,omitempty"`
 		Versions      json.RawMessage `json:"versions,omitempty"`

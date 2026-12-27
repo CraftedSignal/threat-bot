@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -924,6 +925,9 @@ func TestHeldDraftIsNotReleasedWhileItsSourceHasAnUnfinishedRevision(t *testing.
 		for i, intent := range intents {
 			ids[i] = intent.DraftID
 		}
+		// This regression checks exactly which drafts are released at each
+		// phase, including duplicates; publication queue order is unrelated.
+		slices.Sort(ids)
 		return strings.Join(ids, ",")
 	}
 	if got := released(); got != "finished,unrelated" {
@@ -935,7 +939,7 @@ func TestHeldDraftIsNotReleasedWhileItsSourceHasAnUnfinishedRevision(t *testing.
 			t.Fatal(err)
 		}
 	}
-	if got := released(); got != "finished,unrelated,revised,revised-first" {
+	if got := released(); got != "finished,revised,revised-first,unrelated" {
 		t.Fatalf("released %q, want the drafts released once the revisions of their sources are finished", got)
 	}
 }

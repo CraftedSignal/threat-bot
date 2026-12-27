@@ -101,6 +101,13 @@ exact old wording conflicts with a remedy the current complete record derives.
 Conflicting authentication statements and CVSS prerequisites are attributed to
 their respective source parts instead of being silently substituted during repair.
 
+Complete CNA records can state several disjoint numeric semver intervals with an
+explicit unaffected release at each exclusive endpoint. Multiple affected entries
+are supported when every entry is safely interpreted and has a distinct canonical
+bare Go package URL. Range and fix guidance retains each package identity; differing
+package scopes are never flattened into one public product-wide range. Incomplete
+records, unidentified packages and contradictory endpoints remain held for review.
+
 A deduplication match consumes a report only when its target accepts every declared
 subject CVE, including at the URL, title and post-extraction matching boundaries.
 Partial coverage follows normal new-item processing so uncovered vulnerabilities

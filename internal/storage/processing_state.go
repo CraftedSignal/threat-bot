@@ -65,6 +65,28 @@ type ProcessingCheckpoint struct {
 	RetryAt                     time.Time
 }
 
+// ZeroRetryProcessingCheckpoints reads a bounded keyset page. Callers may
+// repair rows after the page is closed without skipping later zero-time rows.
+func (d *DB) ZeroRetryProcessingCheckpoints(after string, limit int) ([]ProcessingCheckpoint, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("checkpoint page limit must be positive")
+	}
+	rows, err := d.db.Query(`SELECT source_id,input_key,payload FROM processing_checkpoints WHERE retry_at=? AND source_id>? ORDER BY source_id LIMIT ?`, time.Time{}.UTC().Format(time.RFC3339Nano), after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer discardClose(rows)
+	var out []ProcessingCheckpoint
+	for rows.Next() {
+		var cp ProcessingCheckpoint
+		if err := rows.Scan(&cp.SourceID, &cp.InputKey, &cp.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, cp)
+	}
+	return out, rows.Err()
+}
+
 // GetProcessingCheckpoint returns the saved work for a source, including the
 // stored InputKey. Policy and evidence compatibility are decided by the caller.
 func (d *DB) GetProcessingCheckpoint(id string) (*ProcessingCheckpoint, error) {

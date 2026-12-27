@@ -360,11 +360,18 @@ func (p *Pipeline) groundingFailureEvidenceDigest(state processingCandidate) str
 }
 
 func (p *Pipeline) currentCandidateEvidence(s processingCandidate) bool {
+	_, current := p.currentCandidateItem(s)
+	return current
+}
+
+// currentCandidateItem also returns the durable nil/empty-normalized evidence
+// representation, so callers can validate its source-input identity too.
+func (p *Pipeline) currentCandidateItem(s processingCandidate) (scraper.RawItem, bool) {
 	if s.PolicyKey == "" || s.PolicyKey != p.processingPolicyKey() || s.EvidenceKey == "" || s.Item.SourceID == "" {
-		return false
+		return s.Item, false
 	}
 	if p.processingKey(s.Item) == s.EvidenceKey {
-		return true
+		return s.Item, true
 	}
 	item := s.Item
 	// nilEmptyCollections traverses pointers. Copy them so the comparison does
@@ -378,7 +385,7 @@ func (p *Pipeline) currentCandidateEvidence(s processingCandidate) bool {
 		item.SigmaRule = &rule
 	}
 	nilEmptyCollections(reflect.ValueOf(&item).Elem())
-	return p.processingKey(item) == s.EvidenceKey
+	return item, p.processingKey(item) == s.EvidenceKey
 }
 
 func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
@@ -408,12 +415,23 @@ func (p *Pipeline) groundingScopeDigest(state processingCandidate) (string, bool
 	if state.GroundingDeferredInputDigest != input {
 		return "", false
 	}
-	if !state.GroundingDeferredLegacy {
-		return input, state.GroundingDeferredScopeDigest == input
+	return retainedGroundingScopeDigest(state)
+}
+
+// retainedGroundingScopeDigest validates only durable request identities. Queue
+// scheduling cannot recompute primary facts from a process-local verifier cache:
+// a cold cache is not changed evidence. Consumption still compares fresh input
+// through groundingScopeDigest before accepting or sending the request.
+func retainedGroundingScopeDigest(state processingCandidate) (string, bool) {
+	input, scope := state.GroundingDeferredInputDigest, state.GroundingDeferredScopeDigest
+	validDigest := func(digest string) bool {
+		return len(digest) == sha256.Size*2 && strings.Trim(digest, "0123456789abcdef") == ""
 	}
-	scope := state.GroundingDeferredScopeDigest
-	if len(scope) != 64 || strings.Trim(scope, "0123456789abcdef") != "" {
+	if !validDigest(input) || !validDigest(scope) {
 		return "", false
+	}
+	if !state.GroundingDeferredLegacy {
+		return scope, scope == input
 	}
 	return scope, true
 }

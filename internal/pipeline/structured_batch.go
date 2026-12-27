@@ -31,10 +31,13 @@ type structuredBatchWork struct {
 	pending   []scraper.RawItem
 	blocked   map[string]bool
 	snapshots map[string]structuredBatchSnapshot
+	// Retain every observed pending snapshot until chunk exit, including when
+	// a later wave is interrupted. CAS ignores completed or replaced work.
+	scheduling map[string]storage.ProcessingCheckpoint
 }
 
 func newStructuredBatchWork(p *Pipeline, published *int) *structuredBatchWork {
-	return &structuredBatchWork{p: p, published: published, blocked: map[string]bool{}, snapshots: map[string]structuredBatchSnapshot{}}
+	return &structuredBatchWork{p: p, published: published, blocked: map[string]bool{}, snapshots: map[string]structuredBatchSnapshot{}, scheduling: map[string]storage.ProcessingCheckpoint{}}
 }
 
 func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawItem) error {
@@ -91,6 +94,11 @@ func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawIt
 			}
 			if cp != nil {
 				w.snapshots[item.SourceID] = structuredBatchSnapshot{item, *cp}
+				if _, held := llm.BatchReviewWork(err); !held {
+					w.scheduling[item.SourceID] = *cp
+				} else {
+					delete(w.scheduling, item.SourceID)
+				}
 				var state processingCandidate
 				if yaml.Unmarshal([]byte(cp.Payload), &state) == nil {
 					for key := range batchIdentity(state.Item, state.Extraction) {

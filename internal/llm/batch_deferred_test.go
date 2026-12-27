@@ -149,8 +149,11 @@ func TestVertexBatchDeferredPollingResumesConsolidatedStructuredSQLiteJob(t *tes
 		}
 		keys = append(keys, persistentRequestKey("gemini-test", req))
 	}
-	if session.Flush(ctx, nil) || session.Flush(ctx, nil) {
-		t.Fatal("running or empty structured flush reported progress")
+	if session.Flush(ctx, nil) {
+		t.Fatal("running structured flush reported progress")
+	}
+	if session.Flush(ctx, nil) {
+		t.Fatal("empty structured flush reported progress")
 	}
 	if counts.polls.Load() != 1 {
 		t.Fatalf("structured flush blocked polling running job: GETs=%d want=1", counts.polls.Load())

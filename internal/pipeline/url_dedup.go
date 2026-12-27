@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var (
@@ -19,7 +20,7 @@ var (
 		"ref_src": true, "source": true, "spm": true,
 	}
 
-	urlCandidateRe = regexp.MustCompile(`https?://[^\s<>"')\]]+`)
+	urlCandidateRe = regexp.MustCompile(`(?i)https?://[^\s<>"')]+`)
 )
 
 func NormalizeSourceURL(raw string) string {
@@ -31,12 +32,12 @@ func NormalizeSourceURL(raw string) string {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
 
 	host := strings.ToLower(u.Hostname())
-	if host == "" {
+	if !validSourceURLHost(host) {
 		return ""
 	}
 	if port := u.Port(); port != "" && port != "80" && port != "443" {
@@ -62,6 +63,26 @@ func NormalizeSourceURL(raw string) string {
 	return host + p
 }
 
+// URL identity needs syntax, not outbound-fetch policy or DNS resolution.
+// Numeric scores and version strings are not hosts; full IP literals are.
+func validSourceURLHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	for _, label := range labels {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
+				return false
+			}
+		}
+	}
+	return strings.IndexFunc(labels[len(labels)-1], unicode.IsLetter) >= 0
+}
+
 func SourceURLHash(raw string) string {
 	normalized := NormalizeSourceURL(raw)
 	if normalized == "" {
@@ -72,17 +93,23 @@ func SourceURLHash(raw string) string {
 }
 
 func SourceURLHashes(values ...string) []string {
+	var candidates []string
+	for _, value := range values {
+		candidates = append(candidates, sourceURLCandidates(value)...)
+	}
+	return sourceURLCandidateHashes(candidates)
+}
+
+func sourceURLCandidateHashes(candidates []string) []string {
 	seen := make(map[string]bool)
 	var hashes []string
-	for _, value := range values {
-		for _, candidate := range sourceURLCandidates(value) {
-			hash := SourceURLHash(candidate)
-			if hash == "" || seen[hash] {
-				continue
-			}
-			seen[hash] = true
-			hashes = append(hashes, hash)
+	for _, candidate := range candidates {
+		hash := SourceURLHash(candidate)
+		if hash == "" || seen[hash] {
+			continue
 		}
+		seen[hash] = true
+		hashes = append(hashes, hash)
 	}
 	return hashes
 }
@@ -92,20 +119,36 @@ func sourceURLCandidates(raw string) []string {
 	if raw == "" {
 		return nil
 	}
-	lower := strings.ToLower(raw)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return []string{trimURLCandidate(raw)}
+	if hasHTTPURLPrefix(raw) {
+		return explicitSourceURLCandidates(raw)
 	}
 	if !strings.ContainsAny(raw, " \t\r\n") && strings.Contains(raw, ".") && !strings.Contains(raw, "@") {
 		return []string{trimURLCandidate(raw)}
 	}
 
+	return explicitSourceURLCandidates(raw)
+}
+
+// Arbitrary metadata may contain filenames or dotted product/version values.
+// Only an explicit HTTP(S) reference asserts URL intent in that context.
+func explicitSourceURLCandidates(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	// An asserted single URL may contain valid path punctuation that delimits
+	// links in prose. Preserve its complete advisory identity before extraction.
+	if hasHTTPURLPrefix(raw) && !strings.ContainsAny(raw, " \t\r\n") {
+		return []string{trimURLCandidate(raw)}
+	}
 	matches := urlCandidateRe.FindAllString(raw, -1)
 	out := make([]string, 0, len(matches))
 	for _, match := range matches {
 		out = append(out, trimURLCandidate(match))
 	}
 	return out
+}
+
+func hasHTTPURLPrefix(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 func trimURLCandidate(raw string) string {

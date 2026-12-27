@@ -93,18 +93,6 @@ func TestRetainedGroundingEvidenceChildResumesThroughNormalQueue(t *testing.T) {
 				return New(Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 1, RetryBackoff: -time.Second})
 			}
 			warm := newPipeline()
-			var heldQueue []storage.IngestionCandidate
-			for i := 0; i < 4000; i++ {
-				item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
-				if err := warm.saveCandidate(warm.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
-					t.Fatal(err)
-				}
-				payload, _ := json.Marshal(item)
-				heldQueue = append(heldQueue, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
-			}
-			if err := db.CommitIngestion("", time.Time{}, heldQueue); err != nil {
-				t.Fatal(err)
-			}
 			item := structuredWaveCandidate(t, warm, "child:"+parentStage, "Harbor")
 			if parentStage == "grounding_recheck" {
 				// Prepare through normal validation before arranging a retained
@@ -226,6 +214,32 @@ func TestRetainedGroundingEvidenceChildResumesThroughNormalQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := db.PutBatchJob([]string{childRef.RequestKey}, childRef.Reference); err != nil {
+				t.Fatal(err)
+			}
+			// Ownership exclusions need only the genuine parent/child. Add the
+			// large held queue once for the positive cold-restart delivery path.
+			fixture := newPipeline()
+			var heldQueue []storage.IngestionCandidate
+			for i := 0; i < 4000; i++ {
+				item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
+				if err := fixture.saveCandidate(fixture.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				payload, _ := json.Marshal(item)
+				heldQueue = append(heldQueue, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
+			}
+			if err := db.CommitIngestion("", time.Time{}, heldQueue); err != nil {
+				t.Fatal(err)
+			}
+			rotated := groundingQueueItems(t, db, 1)
+			if len(rotated) != 1 || rotated[0].SourceID != item.SourceID {
+				t.Fatal("fixture target must rotate behind the newly queued holds")
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = storage.Open(path)
+			if err != nil {
 				t.Fatal(err)
 			}
 			cold := newPipeline()

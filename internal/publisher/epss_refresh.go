@@ -273,7 +273,9 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err := p.PublishSTIXBundle(); err != nil {
 		return fmt.Errorf("required EPSS STIX: %w", err)
 	}
-	logger.Info("EPSS refresh complete", "modified_segments", modifiedSegments)
+	p.afterPublicationCommit(func() {
+		logger.Info("EPSS refresh complete", "modified_segments", modifiedSegments)
+	})
 	return nil
 }
 

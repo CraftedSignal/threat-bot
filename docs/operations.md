@@ -23,6 +23,13 @@ The runner exposes `/healthz` and `/readyz` on port **8086**, listening on all i
 
 Logs go to the process output. Review provider health, source errors, repeated grounding failures, publication failures, and outbox recovery. A source is reported unhealthy after four consecutive failed polls; when every failure in the streak is a transient upstream outage (HTTP 5xx, 408 or 429, timeouts or dropped connections), the outage must also have lasted at least six hours or three poll intervals, whichever is longer. Blocks (403), certificate failures and scraper errors keep the immediate rule. When `monitoring.public_feed_url` is configured, freshness checks can detect delayed website updates; an empty URL disables those requests. Redact logs before sharing even though sensitive-error controls exist.
 
+Fresh intake has reserved delivery capacity alongside due retries and held-work
+rotation. A dispatch without a saved processing checkpoint retains first-admission
+priority. The service yields durably associated provider jobs after a status
+check, allowing later passes to poll sources and deliver more intake while those
+jobs run. Inspect queue age and actual drafts as well as pod readiness when
+investigating missing briefs; a cleared alert alone is not publication proof.
+
 ## Containers
 
 Build and smoke-test the same Dockerfile used by CI:

@@ -21,6 +21,8 @@ type CallMetadata struct {
 }
 type callMetadataKey struct{}
 
+const GroundingReviewStage = "grounding_review"
+
 func WithCallMetadata(ctx context.Context, m CallMetadata) context.Context {
 	old, _ := ctx.Value(callMetadataKey{}).(CallMetadata)
 	if m.SourceID != "" {

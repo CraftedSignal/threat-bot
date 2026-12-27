@@ -17,6 +17,16 @@ separate live-experiment workflow.
 
 ## Publication and evidence
 
+An optional `llm.grounding_review_model` gives a completed disputed whole-brief
+grounding check one independent assessment. It receives the identical full
+source, brief, schema and factual/completeness instructions. The configured
+review model's validated result determines the finding; its blockers and invalid
+evidence still hold the candidate. A transport failure or pending primary job
+does not authorize a competing review. Legacy deferred requests keep their
+original paid sequence. Reviews stay online, cached and separately attributed
+as `grounding_review`; this setting does not invalidate every held candidate's
+processing policy or bypass final editorial and publication checks.
+
 All publication routes apply the same final semantic contract to the normalized
 snapshot. Summary-only bodies, empty operational guidance, marketplace product
 slogans, invalid detection coverage and blocking QA findings require review.

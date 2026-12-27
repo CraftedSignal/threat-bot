@@ -51,20 +51,20 @@ func (c *cachedClient) Generate(ctx context.Context, prompt, system string) (str
 	return c.inner.Generate(ctx, prompt, system)
 }
 
-// Only initial assembly is memoized: an identical successful generation can
+// Initial assembly is memoized: an identical successful generation can
 // survive checkpoint invalidation while current domain validation and independent
-// grounding still run. Verdicts stay live, as do repairs so an unsuccessful
-// rewrite can be sampled again within the pipeline's durable retry budget.
+// grounding still run. Dedicated independent reviews retain the exact adjudication
+// separately. Primary verdicts and repairs stay live within their durable budget.
 func (c *cachedClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if callMetadata(ctx).Stage != "assembly" || schema == nil {
+	if !cacheableStructuredStage(callMetadata(ctx).Stage) || schema == nil {
 		return c.inner.GenerateStructured(ctx, prompt, system, schema, out)
 	}
 	// Keep constrained generations separate from unconstrained JSON artifacts,
 	// even when their model, text and expected Go shape happen to match.
-	key := structuredRequestKey(c.model, prompt, system, schema)
+	key := cachedStructuredRequestKey(ctx, c.model, prompt, system, schema)
 	if text, ok := readPersistent(ctx, c.store, c.logger, c.model, key); ok {
 		if err := fillFresh(out, func(fresh any) error { return DecodeStructured(text, fresh) }); err == nil {
 			return nil
@@ -85,24 +85,40 @@ func (c *cachedClient) GenerateStructured(ctx context.Context, prompt, system st
 	return nil
 }
 
+func cacheableStructuredStage(stage string) bool {
+	return stage == "assembly" || stage == GroundingReviewStage
+}
+
+func cachedStructuredRequestKey(ctx context.Context, model, prompt, system string, schema *Schema) string {
+	key := structuredRequestKey(model, prompt, system, schema)
+	if callMetadata(ctx).Stage == GroundingReviewStage {
+		// Keep existing assembly identities unchanged and isolate the new
+		// adjudication role even when every wire input happens to be identical.
+		digest := sha256.Sum256([]byte(GroundingReviewStage + "\x00" + key))
+		return hex.EncodeToString(digest[:])
+	}
+	return key
+}
+
 func structuredRequestKey(model, prompt, system string, schema *Schema) string {
 	digest := sha256.Sum256([]byte(CachePolicyVersion + "\x00structured-generation-v1\x00" + model + "\x00" + schemaKey(schema) + "\x00" + system + "\x00" + prompt))
 	return hex.EncodeToString(digest[:])
 }
 
 // CachedStructured makes no provider call or cache write. As with generation,
-// only assembly results are eligible, and decoding rechecks the contract.
+// only assembly and independent-review results are eligible, and decoding
+// rechecks the contract.
 func (c *cachedClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if callMetadata(ctx).Stage != "assembly" || schema == nil {
+	if !cacheableStructuredStage(callMetadata(ctx).Stage) || schema == nil {
 		return false, nil
 	}
 	if c.store == nil {
 		return false, nil
 	}
-	key := structuredRequestKey(c.model, prompt, system, schema)
+	key := cachedStructuredRequestKey(ctx, c.model, prompt, system, schema)
 	value, ok, err := c.store.GetLLMCache(key)
 	if err != nil {
 		cacheLog(ctx, c.logger, c.model, key, "read_error")

@@ -77,6 +77,14 @@ func runScraper() {
 		repairLLMClient = llm.WithPaidAdmission(llmHealth.Wrap("repair", llmClients.RepairModel, llmClients.Repair), admission)
 		llmChecks = append(llmChecks, llmCheck{Role: "repair", Model: llmClients.RepairModel, Client: repairLLMClient})
 	}
+	var groundingReviewLLMClient llm.Client
+	if llmClients.GroundingReview != nil {
+		groundingReviewLLMClient = llm.WithPaidAdmission(llmHealth.Wrap(llm.GroundingReviewStage, llmClients.GroundingReviewModel, llmClients.GroundingReview), admission)
+		llmChecks = append(llmChecks, llmCheck{Role: llm.GroundingReviewStage, Model: llmClients.GroundingReviewModel, Client: groundingReviewLLMClient})
+		// Reviews stay online and cached. They never compete with or replace
+		// an unresolved paid primary request or change its durable identity.
+		groundingReviewLLMClient = llm.NewCachedClient(groundingReviewLLMClient, llmClients.GroundingReviewModel, db, logger)
+	}
 	smoke := newStartupSmoke(admission, llmChecks, logger)
 	// Keep readiness checks live, then cache only successful runtime structured
 	// calls. Plain-text generation (including brief assembly) is never cached.
@@ -180,33 +188,34 @@ func runScraper() {
 	// The build allows one retry of what another one gave up.
 	build := version + " " + revision
 	pipe := pipeline.New(pipeline.Config{
-		DB:                     db,
-		PaidAdmission:          admission,
-		BeforePaidWork:         smoke.Check,
-		Build:                  build,
-		LLMClient:              llmClient,
-		FastLLMClient:          fastLLMClient,
-		RepairLLMClient:        repairLLMClient,
-		ProcessingPolicy:       fmt.Sprintf("%s/%s/%s/%s/%s", cfg.LLM.Provider, cfg.LLM.Location, cfg.LLM.Model, cfg.LLM.FastModel, cfg.LLM.RepairModel),
-		RetryBackoff:           cfg.Pipeline.RetryBackoff,
-		SigmaIdx:               sigmaIdx,
-		QualityThreshold:       cfg.Pipeline.QualityThreshold,
-		MaxGroundingAttempts:   cfg.Pipeline.MaxGroundingAttempts,
-		SourceConfidence:       cfg.Pipeline.SourceConfidence,
-		SourceSignalThresholds: cfg.Pipeline.SourceSignalThresholds,
-		Publisher:              briefPublisherOrNil(pub),
-		NoticeVerifier:         noticeVerifier,
-		AutoPublish:            cfg.Pipeline.AutoPublish,
-		RoundupConsolidation:   cfg.Pipeline.RoundupConsolidation,
-		CampaignConsolidation:  cfg.Pipeline.CampaignConsolidation,
-		Logger:                 logger,
-		EPSSCache:              epssCache,
-		KEV:                    kevCatalog,
-		Watchlist:              watchlist,
-		NotifierURL:            cfg.Notifier.URL,
-		NotifierToken:          cfg.Notifier.DispatchToken,
-		NotifierCooldown:       cfg.Notifier.Cooldown,
-		NotifierMode:           cfg.Notifier.Authority, NotifierBackend: cfg.Publish.Backend, NotifierAuthority: cfg.Notifier.AuthorityFingerprint, NotifierManifest: cfg.Notifier.ManifestDigest,
+		DB:                       db,
+		PaidAdmission:            admission,
+		BeforePaidWork:           smoke.Check,
+		Build:                    build,
+		LLMClient:                llmClient,
+		FastLLMClient:            fastLLMClient,
+		RepairLLMClient:          repairLLMClient,
+		GroundingReviewLLMClient: groundingReviewLLMClient,
+		ProcessingPolicy:         fmt.Sprintf("%s/%s/%s/%s/%s", cfg.LLM.Provider, cfg.LLM.Location, cfg.LLM.Model, cfg.LLM.FastModel, cfg.LLM.RepairModel),
+		RetryBackoff:             cfg.Pipeline.RetryBackoff,
+		SigmaIdx:                 sigmaIdx,
+		QualityThreshold:         cfg.Pipeline.QualityThreshold,
+		MaxGroundingAttempts:     cfg.Pipeline.MaxGroundingAttempts,
+		SourceConfidence:         cfg.Pipeline.SourceConfidence,
+		SourceSignalThresholds:   cfg.Pipeline.SourceSignalThresholds,
+		Publisher:                briefPublisherOrNil(pub),
+		NoticeVerifier:           noticeVerifier,
+		AutoPublish:              cfg.Pipeline.AutoPublish,
+		RoundupConsolidation:     cfg.Pipeline.RoundupConsolidation,
+		CampaignConsolidation:    cfg.Pipeline.CampaignConsolidation,
+		Logger:                   logger,
+		EPSSCache:                epssCache,
+		KEV:                      kevCatalog,
+		Watchlist:                watchlist,
+		NotifierURL:              cfg.Notifier.URL,
+		NotifierToken:            cfg.Notifier.DispatchToken,
+		NotifierCooldown:         cfg.Notifier.Cooldown,
+		NotifierMode:             cfg.Notifier.Authority, NotifierBackend: cfg.Publish.Backend, NotifierAuthority: cfg.Notifier.AuthorityFingerprint, NotifierManifest: cfg.Notifier.ManifestDigest,
 		SiteURL:           cfg.Publish.SiteURL,
 		SocialProvider:    socialProvider,
 		SocialThreadDepth: cfg.Sources.SocialContext.ThreadDepth,

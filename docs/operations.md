@@ -30,6 +30,33 @@ check, allowing later passes to poll sources and deliver more intake while those
 jobs run. Inspect queue age and actual drafts as well as pod readiness when
 investigating missing briefs; a cleared alert alone is not publication proof.
 
+Pending paid checkpoints receive an immediate due-retry marker when their
+processing chunk exits, after its grouped resumption waves. Waiting for an
+existing provider job does not spend another grounding attempt or receive the
+failure backoff. Due retries retain their existing bounded queue share, so
+editorial holds continue to make progress through ordinary rotation.
+
+On the first successful processing pass after restart, older zero-time
+grounding checkpoints are scheduled only when their current source, policy,
+evidence, input key and reserved round match an exact retained request manifest
+and a runnable paid association. Scheduling validates the saved input and scope
+digests; a cold process-local primary-evidence cache cannot invalidate that
+delivery identity. Normal consumption still refreshes and validates primary
+evidence before accepting a factual verdict. Recovery changes only the retry
+timestamp, using a comparison against the full saved checkpoint. It neither contacts the
+provider nor changes the candidate, request key or paid reference. Future
+backoffs, editorial and operator-review holds, and missing or mismatched
+retained metadata remain unchanged. Preserve these states during an incident;
+clearing or replaying them is not required for normal paid-work resumption.
+
+The incident regression uses a scratch SQLite database and normal pipeline and
+ingestion delivery with 4,000 held checkpoints, for both new pending work and a
+database restart with an older zero-time checkpoint:
+
+```sh
+GOWORK=off go test ./internal/pipeline -run 'TestPaidGroundingResumesThroughIngestionAheadOfEditorialHolds|TestLegacyPaidGroundingSchedulingIsNarrowPagedAndRetryable|TestNormalPipelineSchedulesPendingRuleAndClaimCheckpoints|TestPendingSchedulingPreservesOwningReviewAndUnrelatedRound' -count=1 -v
+```
+
 ## Containers
 
 Build and smoke-test the same Dockerfile used by CI:

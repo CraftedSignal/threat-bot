@@ -362,7 +362,21 @@ func (a structuredBatchArtifact) valid() bool {
 }
 
 func (c *PrefetchClient) validStructuredManifest(a structuredBatchArtifact, key string) bool {
-	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.Model == c.model && a.SourceID == a.Request.Metadata.SourceID && a.Request.Structured && c.structuredBatchCapable(*a.Request) && persistentRequestKey(c.model, *a.Request) == key
+	return validStructuredManifest(a, key) && a.Model == c.model && c.structuredBatchCapable(*a.Request)
+}
+
+func validStructuredManifest(a structuredBatchArtifact, key string) bool {
+	return a.Version == 1 && a.Response == nil && a.Failure == nil && a.Request != nil && a.SourceID == a.Request.Metadata.SourceID && a.Request.Structured && persistentRequestKey(a.Model, *a.Request) == key
+}
+
+// RetainedStructuredRequest reads only an exact, key-validated pending manifest.
+// It performs no provider, cache mutation or request reconstruction operation.
+func RetainedStructuredRequest(raw, key string) (Request, bool) {
+	var a structuredBatchArtifact
+	if json.Unmarshal([]byte(raw), &a) != nil || !validStructuredManifest(a, key) {
+		return Request{}, false
+	}
+	return *a.Request, true
 }
 
 func (c *PrefetchClient) boundStructuredArtifact(a structuredBatchArtifact, key, sourceID string) bool {

@@ -58,8 +58,18 @@ func reviewRequests(reqs []Request, ref, reason string) *BatchReviewError {
 // lookup of its own stored reference and is the outermost batch error: nothing
 // pending wraps it.
 func AbandonedBatchWork(err error) (*BatchReviewError, bool) {
+	review, owned := BatchReviewWork(err)
+	if !owned || review.Reason != "abandoned" {
+		return nil, false
+	}
+	return review, true
+}
+
+// BatchReviewWork identifies this request's own terminal review hold. A hold
+// nested in a shared pending round belongs to another request.
+func BatchReviewWork(err error) (*BatchReviewError, bool) {
 	var review *BatchReviewError
-	if !errors.As(err, &review) || review.Reason != "abandoned" {
+	if !errors.As(err, &review) {
 		return nil, false
 	}
 	var pending *PendingBatchError

@@ -98,6 +98,8 @@ type Pipeline struct {
 	// heldFailure paces ERROR logs for publication failures during a hold.
 	heldFailureMu sync.Mutex
 	heldFailure   heldFailureState
+	// Mark complete only after every legacy page was read and scheduled.
+	pendingGroundingScheduleRecovered bool
 }
 
 type Config struct {
@@ -375,6 +377,9 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 	if err != nil {
 		return err
 	}
+	if err := p.recoverPendingGroundingSchedule(ctx); err != nil {
+		return fmt.Errorf("recovering pending grounding schedule: %w", err)
+	}
 	releaseErr := p.releaseClearedEditorialHolds(time.Now())
 	intents, _ := p.db.ListPublicationIntents()
 	recoveryErr := errors.Join(releaseErr, p.recoverPublicationIntents())
@@ -450,7 +455,7 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 // processBatchChunk owns one optional provider worker. Only this parent
 // processes, deduplicates, assembles and publishes. Joining precedes every
 // return, including shutdown, so answers cannot be released under the worker.
-func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) error {
+func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) (resultErr error) {
 	if err := p.checkPaidAdmission(); err != nil {
 		return err
 	}
@@ -490,6 +495,13 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 	}
 	defer func() { cancel(); <-done }()
 	structuredWork := newStructuredBatchWork(p, published)
+	defer func() {
+		// Keep same-chunk waves immediately eligible. Only outstanding work
+		// receives a due marker when the parent leaves, including on shutdown.
+		for _, cp := range structuredWork.scheduling {
+			resultErr = errors.Join(resultErr, p.schedulePendingCheckpoint(cp))
+		}
+	}()
 	for phase, work := range [][]scraper.RawItem{ready, chunk} {
 		if phase == 1 {
 			<-done

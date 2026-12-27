@@ -169,11 +169,21 @@ const dueRetrySQL = `SELECT c.source_id,c.source,c.revision,c.payload FROM inges
  WHERE julianday(k.retry_at)<=julianday(?) AND julianday(k.retry_at)>julianday(COALESCE(NULLIF(c.delivered_at,''),c.queued_at))
  ORDER BY julianday(k.retry_at),c.queued_at,c.source_id,c.revision LIMIT ?`
 
+// First admission remains eligible until processing saves a checkpoint or
+// finishes the revision. Dispatch alone is not proof that processing started.
+const firstAdmissionSQL = `SELECT c.source_id,c.source,c.revision,c.payload FROM ingestion_candidates c
+ WHERE NOT EXISTS (SELECT 1 FROM processing_checkpoints k WHERE k.source_id=c.source_id)
+ ORDER BY COALESCE(NULLIF(c.delivered_at,''),c.queued_at),c.queued_at,c.source_id,c.revision LIMIT ?`
+
+const ingestionReservedShareDivisor = 4
+
 // NextIngestionCandidates rotates bounded delivery by the last service time,
-// using enqueue time for candidates that have not yet been delivered. Held
-// retries and fresh work share one oldest-first order: serving a candidate
-// moves it behind all currently waiting work, even under continuous arrivals.
-// Byte-limited batches retain the same order and single-candidate escape hatch.
+// using enqueue time for candidates that have not yet been delivered. First
+// admission reserves a quarter of the count and a soft quarter of the bytes.
+// The rotation receives its quarter first and fills unused shares afterward,
+// preserving progress for held work. A first-admission payload may exceed its
+// soft share when it fits the bytes the due retries and rotation left.
+// Limits below four retain the ordinary rotation rather than divide its slot.
 //
 // A retry whose saved retry time has passed does not wait for that rotation:
 // with thousands of held candidates a turn comes round once a day, long after
@@ -206,12 +216,11 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 	}
 	var out []IngestionCandidate
 	taken := map[IngestionCandidate]bool{}
-	// take appends the rows of one query until out holds upTo candidates or
-	// the rows it added reach byteBudget, and returns the bytes it added. Its
-	// first row is always delivered, even if it alone exceeds the soft byte
-	// budget: that row remains bounded by the ingestion/event read limits, and
-	// neither the due retries nor the rotation can keep the other waiting.
-	take := func(upTo, byteBudget int, query string, args ...any) (int, error) {
+	// take appends rows until out holds upTo candidates or the added payloads
+	// reach byteBudget. firstByteBudget bounds one candidate permitted to
+	// exceed that soft share. The rotation retains its existing single-candidate
+	// escape hatch once per delivery.
+	take := func(upTo, byteBudget, firstByteBudget int, query string, args ...any) (int, error) {
 		if len(out) >= upTo {
 			return 0, nil
 		}
@@ -229,7 +238,7 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 			if taken[key] {
 				continue
 			}
-			if !first && added+len(c.Payload) > byteBudget {
+			if added+len(c.Payload) > byteBudget && (!first || len(c.Payload) > firstByteBudget) {
 				break
 			}
 			first = false
@@ -246,11 +255,31 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 		return added, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	dueBytes, err := take(limit/2, maxIngestionDeliveryBytes/2, dueRetrySQL, now, limit/2)
+	dueBytes, err := take(limit/2, maxIngestionDeliveryBytes/2, MaxIngestionQueueBytes, dueRetrySQL, now, limit/2)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = take(limit, maxIngestionDeliveryBytes-dueBytes, rotationSQL, limit+len(out)); err != nil {
+	share := limit / ingestionReservedShareDivisor
+	shareBytes := maxIngestionDeliveryBytes / ingestionReservedShareDivisor
+	beforeRotation := len(out)
+	rotationBytes, err := take(len(out)+share, shareBytes, MaxIngestionQueueBytes, rotationSQL, share+len(out))
+	if err != nil {
+		return nil, err
+	}
+	rotationDelivered := len(out) > beforeRotation
+	remainingBytes := maxIngestionDeliveryBytes - dueBytes - rotationBytes
+	if share > 0 && remainingBytes > 0 {
+		admissionBytes, err := take(len(out)+share, min(shareBytes, remainingBytes), remainingBytes, firstAdmissionSQL, share+len(out))
+		if err != nil {
+			return nil, err
+		}
+		remainingBytes -= admissionBytes
+	}
+	firstByteBudget := 0
+	if !rotationDelivered {
+		firstByteBudget = MaxIngestionQueueBytes
+	}
+	if _, err = take(limit, remainingBytes, firstByteBudget, rotationSQL, limit+len(out)); err != nil {
 		return nil, err
 	}
 	for _, c := range out {

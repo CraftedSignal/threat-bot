@@ -160,6 +160,9 @@ func (c *Config) ValidateFor(command string) error {
 }
 
 func (c LLMConfig) Validate(required bool) error {
+	if strings.TrimSpace(c.GroundingReviewModel) != "" && strings.TrimSpace(c.GroundingReviewModel) == strings.TrimSpace(c.Model) {
+		return fmt.Errorf("llm.grounding_review_model must differ from the primary model")
+	}
 	if c.Provider == "" {
 		if required {
 			return fmt.Errorf("llm.provider is required (ollama or vertexai)")

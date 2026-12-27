@@ -151,6 +151,7 @@ func (b *VertexBatch) resume(ctx context.Context, name string, reqs []Request) (
 	return b.awaitStored(ctx, name, reqs)
 }
 func (b *VertexBatch) awaitStored(ctx context.Context, name string, reqs []Request) (map[string]string, error) {
+	pollOnce := b.deferPolling && b.store != nil
 	waitCtx, cancel := context.WithTimeout(ctx, b.maxWait)
 	defer cancel()
 	ticker := time.NewTicker(b.pollInterval)
@@ -160,7 +161,9 @@ func (b *VertexBatch) awaitStored(ctx context.Context, name string, reqs []Reque
 			return nil, pendingRequests(reqs, err)
 		}
 		var job batchJob
-		if err := b.call(waitCtx, http.MethodGet, b.host()+"/v1/"+name, nil, true, &job); err != nil {
+		// A later pass retries a failed state read too; Retry-After/backoff must
+		// not turn this single check into another long provider wait.
+		if err := b.call(waitCtx, http.MethodGet, b.host()+"/v1/"+name, nil, !pollOnce, &job); err != nil {
 			return nil, pendingRequests(reqs, err)
 		}
 		switch job.State {
@@ -186,6 +189,12 @@ func (b *VertexBatch) awaitStored(ctx context.Context, name string, reqs []Reque
 				return answers, holdErr
 			}
 			return answers, nil
+		}
+		// The exact paid association outlives this service pass. Leave it
+		// untouched and let the next pass check again instead of occupying the
+		// worker for the provider's entire queue/runtime.
+		if pollOnce {
+			return nil, pendingRequests(reqs, nil)
 		}
 		select {
 		case <-waitCtx.Done():

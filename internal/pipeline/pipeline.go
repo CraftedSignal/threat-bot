@@ -106,13 +106,14 @@ type Config struct {
 	// Build names the running build. A held draft is asked for its hunt lead
 	// again once per build, so each release that changes how a lead is written
 	// or checked reaches the drafts an earlier one held.
-	Build            string
-	DB               *storage.DB
-	LLMClient        llm.Client // main model for brief assembly
-	RepairLLMClient  llm.Client // optional dedicated grounding repair model
-	FastLLMClient    llm.Client // fast model for quality gate (nil = use main)
-	SigmaIdx         *sigma.Index
-	QualityThreshold float64
+	Build                    string
+	DB                       *storage.DB
+	LLMClient                llm.Client // main model for brief assembly
+	RepairLLMClient          llm.Client // optional dedicated grounding repair model
+	GroundingReviewLLMClient llm.Client // optional independent review of completed disputed checks
+	FastLLMClient            llm.Client // fast model for quality gate (nil = use main)
+	SigmaIdx                 *sigma.Index
+	QualityThreshold         float64
 	// MaxGroundingAttempts quarantines an item after this many failed
 	// grounding passes. <= 0 uses defaultMaxGroundingAttempts.
 	MaxGroundingAttempts   int
@@ -337,7 +338,7 @@ func New(cfg Config) *Pipeline {
 		iocVerifier:            NewIOCVerifier(),
 		cveVerifier:            cveVerifier,
 		cveEnricher:            cveEnricher,
-		grounding:              NewGroundingChecker(cfg.LLMClient).WithLogger(cfg.Logger).WithRepairClient(cfg.RepairLLMClient),
+		grounding:              NewGroundingChecker(cfg.LLMClient).WithLogger(cfg.Logger).WithRepairClient(cfg.RepairLLMClient).WithReviewClient(cfg.GroundingReviewLLMClient),
 		maxGroundingAttempts:   groundingAttemptLimit(cfg.MaxGroundingAttempts),
 		processingPolicy:       processingPolicyConfig(cfg),
 		retryBackoff:           configuredRetryBackoff(cfg.RetryBackoff),
@@ -494,7 +495,7 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 			<-done
 			// Pending social evidence refreshes at consumption after provider
 			// waiting. Article bodies already remain enriched in chunk.
-			clear(chunkCtx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo))
+			chunkCtx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo).clearSuccessful()
 		}
 		if err := structuredWork.process(chunkCtx, work); err != nil {
 			return err

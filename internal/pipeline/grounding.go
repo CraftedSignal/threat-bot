@@ -21,6 +21,7 @@ import (
 type GroundingChecker struct {
 	llm       llm.Client
 	repairLLM llm.Client
+	reviewLLM llm.Client
 	logger    *slog.Logger
 	// retained marks a checker that recovers a check an earlier release
 	// deferred. The stored answer is found by the request that release sent,
@@ -32,6 +33,14 @@ type GroundingChecker struct {
 // using the primary client and the repair still requires a subsequent check.
 func (g *GroundingChecker) WithRepairClient(client llm.Client) *GroundingChecker {
 	g.repairLLM = client
+	return g
+}
+
+// WithReviewClient gives completed disputed checks one independent whole-brief
+// review. It does not retry the first model until it agrees, rewrite the brief,
+// or reinterpret a locally validated finding as acceptable.
+func (g *GroundingChecker) WithReviewClient(client llm.Client) *GroundingChecker {
+	g.reviewLLM = client
 	return g
 }
 
@@ -326,7 +335,23 @@ func materialQuoteInScopedFact(issue groundingIssue, source string, doc map[stri
 // returns a GroundingResult indicating whether the brief is grounded. Every
 // unsupported claim and validated material omission counts.
 func (g *GroundingChecker) Check(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {
-	return g.check(ctx, sourceTitle, sourceContent, briefYAML, true)
+	result, err := g.check(ctx, sourceTitle, sourceContent, briefYAML, true)
+	var contract *omissionEvidenceContractError
+	completedDispute := err == nil && result != nil && !result.Grounded || errors.As(err, &contract)
+	// Retained requests can consume only their original paid sequence. API,
+	// transport and pending errors do not authorize a competing inference.
+	if g.reviewLLM == nil || g.retained || !completedDispute {
+		return result, err
+	}
+	review := *g
+	review.llm, review.reviewLLM = g.reviewLLM, nil
+	ctx = llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: llm.GroundingReviewStage})
+	checked, reviewErr := review.check(ctx, sourceTitle, sourceContent, briefYAML, true)
+	if reviewErr != nil {
+		return nil, fmt.Errorf("independent grounding review: %w", reviewErr)
+	}
+	g.logger.Info("independent grounding review complete", "grounded", checked.Grounded, "finding_count", len(checked.Issues))
+	return checked, nil
 }
 
 func (g *GroundingChecker) checkClaims(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {

@@ -34,6 +34,9 @@ func runCheckLLM() {
 	if clients.Repair != nil {
 		checks = append(checks, llmCheck{Role: "repair", Model: clients.RepairModel, Client: clients.Repair})
 	}
+	if clients.GroundingReview != nil {
+		checks = append(checks, llmCheck{Role: llm.GroundingReviewStage, Model: clients.GroundingReviewModel, Client: clients.GroundingReview})
+	}
 	if err := smokeCheckLLMs(context.Background(), checks, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "LLM smoke check failed: %v\n", err)
 		os.Exit(1)
@@ -71,12 +74,14 @@ func newGitHubTokenFn(cfg config.GitHubConfig, logger *slog.Logger) (func() stri
 }
 
 type llmClientSet struct {
-	Primary      llm.Client
-	PrimaryModel string
-	Fast         llm.Client
-	FastModel    string
-	Repair       llm.Client
-	RepairModel  string
+	Primary              llm.Client
+	PrimaryModel         string
+	Fast                 llm.Client
+	FastModel            string
+	Repair               llm.Client
+	RepairModel          string
+	GroundingReview      llm.Client
+	GroundingReviewModel string
 }
 
 type llmCheck struct {
@@ -121,6 +126,19 @@ func buildLLMClients(cfg config.LLMConfig, logger *slog.Logger) (llmClientSet, e
 		}
 		clients.Repair, clients.RepairModel = repair, cfg.RepairModel
 	}
+	if cfg.GroundingReviewModel != "" {
+		if cfg.GroundingReviewModel == cfg.Model {
+			return llmClientSet{}, fmt.Errorf("llm.grounding_review_model must differ from the primary model")
+		}
+		review, err := newLLMClient(cfg, cfg.GroundingReviewModel)
+		if err != nil {
+			return llmClientSet{}, fmt.Errorf("creating grounding review LLM client: %w", err)
+		}
+		if vertex, ok := review.(*llm.VertexAIClient); ok {
+			vertex.WithLogger(logger)
+		}
+		clients.GroundingReview, clients.GroundingReviewModel = review, cfg.GroundingReviewModel
+	}
 	return clients, nil
 }
 
@@ -148,6 +166,9 @@ func smokeCheckLLMs(parent context.Context, checks []llmCheck, logger *slog.Logg
 
 func newLLMClient(cfg config.LLMConfig, model string) (llm.Client, error) {
 	cfg.Model = model
+	// Role selection validates one endpoint. Cross-role independence is
+	// validated on the original configuration before selecting clients.
+	cfg.GroundingReviewModel = ""
 	if err := cfg.Validate(true); err != nil {
 		return nil, err
 	}
@@ -173,5 +194,6 @@ func withBatchPrefetch(cfg config.LLMConfig, model string, live llm.Client, logg
 		return nil, err
 	}
 	runner.WithPaidAdmission(gate)
+	runner.WithDeferredPolling()
 	return llm.NewPrefetchClient(live, runner, llm.MaxBatchRequests, logger).WithMinPrompts(cfg.Batch.MinPrompts).WithPaidAdmission(gate), nil
 }

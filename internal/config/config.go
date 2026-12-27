@@ -111,14 +111,15 @@ type LLMBatchConfig struct {
 }
 
 type LLMConfig struct {
-	Batch       LLMBatchConfig `yaml:"batch"`
-	Provider    string         `yaml:"provider"` // explicitly "ollama" or "vertexai"
-	Endpoint    string         `yaml:"endpoint"`
-	Model       string         `yaml:"model"`
-	RepairModel string         `yaml:"repair_model"` // optional targeted grounding repair model
-	FastModel   string         `yaml:"fast_model"`   // smaller model for quality gate (defaults to Model)
-	Project     string         `yaml:"project"`      // GCP project ID (Vertex AI only)
-	Location    string         `yaml:"location"`     // GCP region (Vertex AI only)
+	Batch                LLMBatchConfig `yaml:"batch"`
+	Provider             string         `yaml:"provider"` // explicitly "ollama" or "vertexai"
+	Endpoint             string         `yaml:"endpoint"`
+	Model                string         `yaml:"model"`
+	RepairModel          string         `yaml:"repair_model"`           // optional targeted grounding repair model
+	GroundingReviewModel string         `yaml:"grounding_review_model"` // optional independent review after a completed disputed check
+	FastModel            string         `yaml:"fast_model"`             // smaller model for quality gate (defaults to Model)
+	Project              string         `yaml:"project"`                // GCP project ID (Vertex AI only)
+	Location             string         `yaml:"location"`               // GCP region (Vertex AI only)
 }
 
 type GitHubConfig struct {

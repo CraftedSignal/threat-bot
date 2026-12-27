@@ -91,7 +91,7 @@ func TestCacheOnlyStructuredThroughProductionWrappers(t *testing.T) {
 }
 
 func TestStructuredGenerationCacheSurvivesRestart(t *testing.T) {
-	for _, stage := range []string{"assembly"} {
+	for _, stage := range []string{"assembly", "grounding_review"} {
 		t.Run(stage, func(t *testing.T) {
 			store := &memoryCacheStore{values: map[string]string{}}
 			live := &structuredCacheClient{response: `{"name":"original","where":["one"]}`}
@@ -109,6 +109,27 @@ func TestStructuredGenerationCacheSurvivesRestart(t *testing.T) {
 				t.Fatalf("generation was bought again or cache aliased caller: calls=%d value=%+v", live.calls, second)
 			}
 		})
+	}
+}
+
+func TestGroundingReviewCacheIsSeparateFromAssembly(t *testing.T) {
+	store := &memoryCacheStore{values: map[string]string{}}
+	live := &structuredCacheClient{response: `{"score":4}`}
+	schema := MustSchemaOf[boundedScore]()
+	for _, stage := range []string{"assembly", "grounding_review", "grounding_review"} {
+		var score boundedScore
+		client := NewCachedClient(live, "m", store)
+		if err := client.GenerateStructured(generationContext(stage), "p", "s", schema, &score); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if live.calls != 2 || len(store.values) != 2 {
+		t.Fatalf("independent review must be cached separately across restart: calls=%d artifacts=%d", live.calls, len(store.values))
+	}
+	var score boundedScore
+	reader := NewCachedClient(live, "m", store).(StructuredCacheReader)
+	if hit, err := reader.CachedStructured(generationContext("grounding_review"), "p", "s", schema, &score); !hit || err != nil || score.Score != 4 || live.calls != 2 {
+		t.Fatalf("review cache-only recovery failed: hit=%v score=%+v calls=%d err=%v", hit, score, live.calls, err)
 	}
 }
 

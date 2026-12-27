@@ -62,6 +62,7 @@ type VertexBatch struct {
 	bucket       string
 	pollInterval time.Duration
 	maxWait      time.Duration
+	deferPolling bool
 	httpClient   *http.Client
 	logger       *slog.Logger
 	store        BatchJobStore
@@ -69,6 +70,14 @@ type VertexBatch struct {
 }
 
 var _ batchRunner = (*VertexBatch)(nil)
+
+// WithDeferredPolling returns pending after one nonterminal state check for a
+// durably associated job. Later service passes resume the same paid job. Without
+// a durable job store, the runner retains its blocking completion wait.
+func (b *VertexBatch) WithDeferredPolling() *VertexBatch {
+	b.deferPolling = true
+	return b
+}
 
 // NewVertexBatch creates a batch runner for model using Application Default
 // Credentials. location is the Vertex AI location the jobs run in.

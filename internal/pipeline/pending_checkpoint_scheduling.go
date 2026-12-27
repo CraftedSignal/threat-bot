@@ -63,8 +63,12 @@ func (p *Pipeline) recoverPendingGroundingSchedule(ctx context.Context) error {
 			continue
 		}
 		req, valid := llm.RetainedStructuredRequest(raw, ref.RequestKey)
+		if !valid {
+			continue
+		}
+		parentStage, valid := llm.GroundingSequenceParentStage(req)
 		if valid {
-			runnable[pendingGroundingIdentity{req.Metadata.SourceID, req.Metadata.Stage, req.Scope}] = true
+			runnable[pendingGroundingIdentity{req.Metadata.SourceID, parentStage, req.Scope}] = true
 		}
 	}
 	for after := ""; ; {

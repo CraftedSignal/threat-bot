@@ -195,6 +195,31 @@ const (
 	structuredBatchDependent
 )
 
+// GroundingSequenceParentStage relates a request to its grounding checkpoint.
+// Evidence correction retains the parent's exact scope while its literal
+// metadata stage identifies the child. Source and full scope ownership are
+// still checked by the caller; this function never changes request metadata.
+func GroundingSequenceParentStage(req Request) (string, bool) {
+	switch req.Metadata.Stage {
+	case "grounding":
+		if strings.HasSuffix(req.Scope, "/initial") {
+			return "grounding", true
+		}
+	case "grounding_recheck":
+		if strings.HasSuffix(req.Scope, "/recheck") {
+			return "grounding_recheck", true
+		}
+	case "grounding_evidence_repair":
+		if strings.HasSuffix(req.Scope, "/initial") {
+			return "grounding", true
+		}
+		if strings.HasSuffix(req.Scope, "/recheck") {
+			return "grounding_recheck", true
+		}
+	}
+	return "", false
+}
+
 // RecoverGroundingSequence first consumes an exact retained initial/recheck
 // result. Only then may its one evidence child use normal atomic batch creation.
 // The wrapper belongs to one Check invocation; nothing may fall back online.
@@ -231,12 +256,11 @@ func (c *retainedGroundingClient) GenerateStructured(ctx context.Context, prompt
 	if metadata.SourceID == "" || scope == "" {
 		return pendingRequests([]Request{req}, nil)
 	}
+	_, validSequence := GroundingSequenceParentStage(req)
 	switch metadata.Stage {
 	case "grounding", "grounding_recheck":
 		c.proved = false
-		if (metadata.Stage == "grounding" && !strings.HasSuffix(scope, "/initial")) ||
-			(metadata.Stage == "grounding_recheck" && !strings.HasSuffix(scope, "/recheck")) ||
-			(c.initialKey != "" && c.initialKey != key) {
+		if !validSequence || (c.initialKey != "" && c.initialKey != key) {
 			return pendingRequests([]Request{req}, nil)
 		}
 		handled, err := client.generateStructuredBatch(ctx, prompt, system, schema, out, structuredBatchRetained)
@@ -249,7 +273,7 @@ func (c *retainedGroundingClient) GenerateStructured(ctx context.Context, prompt
 		}
 		return err
 	case "grounding_evidence_repair":
-		if !c.proved || c.model != client.model || c.sourceID != metadata.SourceID || c.scope != scope || (c.childKey != "" && c.childKey != key) {
+		if !validSequence || !c.proved || c.model != client.model || c.sourceID != metadata.SourceID || c.scope != scope || (c.childKey != "" && c.childKey != key) {
 			return pendingRequests([]Request{req}, nil)
 		}
 		c.childKey = key

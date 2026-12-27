@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +47,236 @@ func retainGroundingManifest(t *testing.T, db *storage.DB, p *Pipeline, state pr
 		t.Fatal(err)
 	}
 	return key
+}
+
+// Failure cases: a typed parent result releases its own paid association before
+// its evidence-correction child completes. The saved candidate keeps the parent
+// grounding/recheck stage and exact scope. A cold queue must serve that live
+// child promptly, while foreign ownership, review/tombstones and malformed
+// manifests remain excluded. Recovery must preserve the payload/reservation,
+// exact paid requests and references, attempts, and unavailable accounting.
+func TestRetainedGroundingEvidenceChildResumesThroughNormalQueue(t *testing.T) {
+	for _, parentStage := range []string{"grounding", "grounding_recheck"} {
+		t.Run(parentStage, func(t *testing.T) {
+			provider := &groundingScopeProvider{drives: groundingScopeInitialReadyDrive, uploads: map[string]json.RawMessage{}, jobs: map[string]groundingScopeJob{}}
+			server := httptest.NewServer(provider)
+			defer server.Close()
+			target, _ := url.Parse(server.URL)
+			oldTransport := http.DefaultTransport
+			var paidRequests atomic.Int64
+			redirect := groundingScopeTransport{oldTransport, target}
+			http.DefaultTransport = enrichRoundTrip(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "/batchPredictionJobs") {
+					paidRequests.Add(1)
+				}
+				return redirect.RoundTrip(req)
+			})
+			defer func() { http.DefaultTransport = oldTransport }()
+			credentials := filepath.Join(t.TempDir(), "synthetic-adc.json")
+			if err := os.WriteFile(credentials, []byte(`{"type":"authorized_user","client_id":"synthetic","client_secret":"synthetic","refresh_token":"synthetic"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credentials)
+			path := filepath.Join(t.TempDir(), "retained-child.db")
+			db, err := storage.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			newPipeline := func() *Pipeline {
+				batch, err := llm.NewVertexBatch("p", "eu", "gemini-test", "bkt", 5*time.Millisecond, 100*time.Millisecond, quietLogger())
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.WithJobStore(db)
+				client := llm.NewPrefetchClient(noopLLM{}, batch, 100, quietLogger()).WithCache("gemini-test", db)
+				return New(Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 1, RetryBackoff: -time.Second})
+			}
+			warm := newPipeline()
+			var heldQueue []storage.IngestionCandidate
+			for i := 0; i < 4000; i++ {
+				item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
+				if err := warm.saveCandidate(warm.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				payload, _ := json.Marshal(item)
+				heldQueue = append(heldQueue, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
+			}
+			if err := db.CommitIngestion("", time.Time{}, heldQueue); err != nil {
+				t.Fatal(err)
+			}
+			item := structuredWaveCandidate(t, warm, "child:"+parentStage, "Harbor")
+			if parentStage == "grounding_recheck" {
+				// Prepare through normal validation before arranging a retained
+				// repaired-input checkpoint. No paid job exists at this boundary;
+				// the real recheck and its child are submitted below.
+				checker := warm.grounding.llm
+				warm.grounding.llm = referenceTestLLM{respond: func(context.Context, string, string, *llm.Schema, any) error {
+					return &llm.PendingBatchError{Keys: []string{"prepared-recheck-input"}}
+				}}
+				if err := warm.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+					t.Fatal(err)
+				}
+				warm.grounding.llm = checker
+				cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
+				state.GroundingDeferredStage = parentStage
+				state.GroundingDeferredInputDigest = warm.groundingInputDigest(state)
+				state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+				if err := warm.saveCandidate(cp.InputKey, state, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Real PrefetchClient/VertexBatch/checker execution is redirected only
+			// at the HTTP boundary. The parent completes; the child stays running.
+			if err := warm.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+				t.Fatal(err)
+			}
+			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			if state.GroundingDeferredStage != parentStage || state.GroundingDeferredReservation == "" || state.GroundingAttemptCount != 1 || state.GroundingFailure != nil {
+				t.Fatalf("fixture did not retain its parent stage/reservation: %+v", state)
+			}
+			refs, err := db.ListBatchJobReferences()
+			if err != nil || len(refs) != 1 {
+				t.Fatalf("typed parent must release its association, leaving one live child: count=%d err=%v", len(refs), err)
+			}
+			childRef := refs[0]
+			childRaw, exists, err := db.GetLLMCache(childRef.RequestKey)
+			if err != nil || !exists {
+				t.Fatal("missing real retained child manifest")
+			}
+			child, valid := llm.RetainedStructuredRequest(childRaw, childRef.RequestKey)
+			suffix := "/initial"
+			if parentStage == "grounding_recheck" {
+				suffix = "/recheck"
+			}
+			parentScope := "grounding:" + state.GroundingDeferredReservation + ":" + state.GroundingDeferredScopeDigest + suffix
+			if !valid || child.Metadata.SourceID != item.SourceID || child.Metadata.Stage != "grounding_evidence_repair" || child.Scope != parentScope {
+				t.Fatalf("fixture must retain the exact parent scope with child attribution: valid=%v stage=%s", valid, child.Metadata.Stage)
+			}
+			provider.mu.Lock()
+			parentJobs, childJobs := provider.initial, provider.evidence
+			provider.mu.Unlock()
+			if parentJobs != 1 || childJobs != 1 {
+				t.Fatalf("fixture bought unexpected work: parents=%d children=%d", parentJobs, childJobs)
+			}
+			beforeRecoveryRequests := paidRequests.Load()
+			// Model the older persisted checkpoint, changing scheduling alone.
+			cp.RetryAt = time.Time{}
+			if err := db.PutProcessingCheckpoint(*cp); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = storage.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Every invalid child retains the same genuine parent checkpoint.
+			// Only its owned association changes in this isolated scratch DB.
+			for _, invalid := range []string{"foreign-source", "foreign-scope", "foreign-stage", "review", "abandoned", "malformed-manifest", "invalid-key"} {
+				t.Run(invalid, func(t *testing.T) {
+					if err := db.DeleteBatchJob([]string{childRef.RequestKey}); err != nil {
+						t.Fatal(err)
+					}
+					request := child
+					reference := childRef.Reference
+					switch invalid {
+					case "foreign-source":
+						request.Metadata.SourceID = "other-candidate"
+					case "foreign-scope":
+						request.Scope += "/other"
+					case "foreign-stage":
+						request.Metadata.Stage = "rule_repair"
+					case "review":
+						reference = "review:terminal_output_unavailable:" + reference
+					case "abandoned":
+						reference = "abandoned:" + reference
+					}
+					key, _ := llm.RequestIdentity("gemini-test", request)
+					raw, err := json.Marshal(map[string]any{"version": 1, "model": "gemini-test", "source_id": request.Metadata.SourceID, "request": request})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if invalid == "malformed-manifest" {
+						raw = []byte("[invalid")
+					}
+					if invalid == "invalid-key" {
+						key = "invalid-persistent-key"
+					}
+					if err := db.PutLLMCache(key, string(raw)); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.PutBatchJob([]string{key}, reference); err != nil {
+						t.Fatal(err)
+					}
+					if err := newPipeline().Process(context.Background(), nil); err != nil {
+						t.Fatal(err)
+					}
+					after, _, _ := pendingCheckpoint(t, db, item.SourceID)
+					if !reflect.DeepEqual(*cp, *after) {
+						t.Fatalf("invalid child ownership changed parent checkpoint: %s", invalid)
+					}
+					if err := db.DeleteBatchJob([]string{key}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			if err := db.PutLLMCache(childRef.RequestKey, childRaw); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.PutBatchJob([]string{childRef.RequestKey}, childRef.Reference); err != nil {
+				t.Fatal(err)
+			}
+			cold := newPipeline()
+			first := groundingQueueItems(t, db, 200)
+			for _, selected := range first {
+				if selected.SourceID == item.SourceID {
+					t.Fatal("fixture target must start behind held rotation")
+				}
+			}
+			if err := cold.Process(context.Background(), first); err != nil {
+				t.Fatal(err)
+			}
+			after, afterState, _ := pendingCheckpoint(t, db, item.SourceID)
+			if after.Payload != cp.Payload || after.InputKey != cp.InputKey || afterState.GroundingDeferredReservation != state.GroundingDeferredReservation || afterState.GroundingAttemptCount != 1 {
+				t.Fatal("child scheduling changed parent payload/input/reservation")
+			}
+			if delay := time.Until(after.RetryAt); delay > 0 {
+				time.Sleep(delay + time.Millisecond)
+			}
+			next := groundingQueueItems(t, db, 200)
+			found := false
+			for _, selected := range next {
+				found = found || selected.SourceID == item.SourceID
+			}
+			if !found {
+				t.Error("live exact-scope paid evidence child missed next normal delivery behind 4000 held checkpoints")
+			}
+			retainedRefs, err := db.ListBatchJobReferences()
+			if err != nil || !reflect.DeepEqual(refs, retainedRefs) {
+				t.Fatal("scheduling changed retained paid child association")
+			}
+			retainedRaw, _, err := db.GetLLMCache(childRef.RequestKey)
+			if err != nil || retainedRaw != childRaw {
+				t.Fatal("scheduling changed exact retained child request")
+			}
+			if seen, err := db.HasSeen(item.SourceID); err != nil || seen {
+				t.Fatal("pending evidence child authorized publication")
+			}
+			summary, err := db.ProcessingSummary(time.Now().Add(-time.Hour))
+			if err != nil || summary.GroundingUnavailable != 0 {
+				t.Fatalf("pending child charged an unavailable attempt: %+v %v", summary, err)
+			}
+			provider.mu.Lock()
+			afterParents, afterChildren := provider.initial, provider.evidence
+			provider.mu.Unlock()
+			if afterParents != parentJobs || afterChildren != childJobs || paidRequests.Load() != beforeRecoveryRequests {
+				t.Fatal("recovery dispatched or polled paid work")
+			}
+			t.Logf("parent=%s parent_jobs=%d child_jobs=%d held=4000 next_delivery=%d picked=%v unchanged_paid_association=true unavailable=0", parentStage, parentJobs, childJobs, len(next), found)
+		})
+	}
 }
 
 func TestPendingSchedulingPreservesOwningReviewAndUnrelatedRound(t *testing.T) {

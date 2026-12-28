@@ -33,60 +33,40 @@ func removeUnsupportedTTPs(briefYAML string, result *GroundingResult) (string, [
 	if result == nil || len(result.Findings) == 0 || len(result.Findings) != len(result.Issues) {
 		return "", nil, false
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(briefYAML), &doc); err != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+	trimmed, removed, ok := removeGroundingListEntries(briefYAML, "ttps", func(_ *yaml.Node, list *yaml.Node) (map[int]bool, bool) {
+		entries := make([]any, len(list.Content))
+		for i, node := range list.Content {
+			if err := node.Decode(&entries[i]); err != nil {
+				return nil, false
+			}
+		}
+		flagged := map[int]bool{}
+		for _, finding := range result.Findings {
+			if finding.Kind != groundingKindUnsupported || groundingFieldHead(finding.Field) != "ttps" {
+				return nil, false
+			}
+			named := flaggedTTPEntries(entries, finding.BriefQuote)
+			if len(named) == 0 {
+				return nil, false
+			}
+			for _, i := range named {
+				flagged[i] = true
+			}
+		}
+		return flagged, true
+	})
+	if !ok {
 		return "", nil, false
 	}
-	root := doc.Content[0]
-	at := -1
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "ttps" {
-			at = i
-			break
-		}
-	}
-	if at < 0 || root.Content[at+1].Kind != yaml.SequenceNode {
-		return "", nil, false
-	}
-	list := root.Content[at+1]
-	entries := make([]any, len(list.Content))
-	for i, node := range list.Content {
-		if err := node.Decode(&entries[i]); err != nil {
+	mappings := make([]string, len(removed))
+	for i, node := range removed {
+		var entry any
+		if err := node.Decode(&entry); err != nil {
 			return "", nil, false
 		}
+		mappings[i] = ttpMapping(entry)
 	}
-	flagged := map[int]bool{}
-	for _, finding := range result.Findings {
-		if finding.Kind != groundingKindUnsupported || groundingFieldHead(finding.Field) != "ttps" {
-			return "", nil, false
-		}
-		named := flaggedTTPEntries(entries, finding.BriefQuote)
-		if len(named) == 0 {
-			return "", nil, false
-		}
-		for _, i := range named {
-			flagged[i] = true
-		}
-	}
-	var removed []string
-	var kept []*yaml.Node
-	for i, node := range list.Content {
-		if flagged[i] {
-			removed = append(removed, ttpMapping(entries[i]))
-			continue
-		}
-		kept = append(kept, node)
-	}
-	if len(kept) == 0 {
-		root.Content = append(root.Content[:at:at], root.Content[at+2:]...)
-	} else {
-		list.Content = kept
-	}
-	trimmed, err := yaml.Marshal(&doc)
-	if err != nil {
-		return "", nil, false
-	}
-	return string(trimmed), removed, true
+	return trimmed, mappings, true
 }
 
 // removeKeptUnsupportedTTPs deletes from a repaired brief the technique
@@ -115,14 +95,7 @@ func removeKeptUnsupportedTTPs(checkedYAML, repairedYAML string, kept *Grounding
 // bound to the exact brief text; its inputs (title, summary, content, tags)
 // are untouched, so it moves to the trimmed brief with its origin unchanged.
 func (p *Pipeline) settleUnsupportedTTPs(state *processingCandidate, result *GroundingResult) ([]string, bool) {
-	trimmed, mappings, ok := removeUnsupportedTTPs(state.BriefYAML, result)
-	if !ok {
-		return nil, false
-	}
-	checked := *state
-	state.BriefYAML = trimmed
-	p.recordDoSSeverityWitness(state, false, &checked, false)
-	return mappings, true
+	return p.settleUnsupportedList(state, result, removeUnsupportedTTPs)
 }
 
 // flaggedTTPEntries returns the ttps entries a quoted finding names, or none

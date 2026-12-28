@@ -449,19 +449,29 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
 		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", stage, "mappings", mappings)
 	}
-	// A check whose findings only dispute technique mappings is settled by
-	// deleting those entries: no paid repair and no further check (see
-	// removeUnsupportedTTPs). It serves the first check and a recheck alike.
+	// A completed check that only disputes named entries of one supported list
+	// can be settled by deleting exactly those entries. Pending work has already
+	// returned above; no saved paid checker input is changed before consumption.
 	settledInCode := func(result *GroundingResult) bool {
-		mappings, ok := p.settleUnsupportedTTPs(&state, result)
+		removed, ok := p.settleUnsupportedTTPs(&state, result)
+		operatingSystems := false
 		if !ok {
-			return false
+			removed, ok = p.settleUnsupportedList(&state, result, removeUnsupportedOperatingSystems)
+			if !ok {
+				return false
+			}
+			operatingSystems = true
 		}
 		cleanedYAML = state.BriefYAML
 		for _, issue := range result.Issues {
 			validationNotes = append(validationNotes, fmt.Sprintf("grounding: %s", issue))
 		}
-		noteRemovedMappings(groundingDispatchStage, mappings)
+		if operatingSystems {
+			validationNotes = append(validationNotes, "grounding: removed unsupported operating systems "+strings.Join(removed, ", "))
+			p.logger.Info("removed unsupported operating systems in code", "source_id", item.SourceID, "attempt", attempts, "stage", groundingDispatchStage, "operating_systems", removed)
+		} else {
+			noteRemovedMappings(groundingDispatchStage, removed)
+		}
 		return true
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {

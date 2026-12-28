@@ -313,7 +313,14 @@ func runScraper() {
 				lastArtifactPrune = time.Now()
 			}
 		}
-		items, err := runner.PollAll(ctx)
+		priorities, priorityErr := unbriefedCVE.IngestionPriorities(ctx, time.Now())
+		if priorityErr != nil {
+			// Qualification failure only removes the optional scheduling hint. The
+			// existing monitor owns error reporting; ordinary intake remains live.
+			logger.Debug("coverage priority unavailable; using ordinary intake", "error", priorityErr)
+			priorities = nil
+		}
+		items, err := runner.PollAllWithPriority(ctx, priorities)
 		if err != nil {
 			if handleLoopError(ctx, logger, "poll error", err) {
 				logger.Info("shutting down")
@@ -331,7 +338,9 @@ func runScraper() {
 		if pub != nil {
 			flush = pub.Flush
 		}
-		if err := processPolledItems(ctx, items, pipe.Process, flush); err != nil {
+		if err := processPolledItems(ctx, items, func(ctx context.Context, items []scraper.RawItem) error {
+			return pipe.ProcessWithPriority(ctx, items, priorities)
+		}, flush); err != nil {
 			if handleLoopError(ctx, logger, "pipeline error", err) {
 				logger.Info("shutting down")
 				return

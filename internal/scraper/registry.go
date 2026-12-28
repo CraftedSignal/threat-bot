@@ -36,7 +36,7 @@ type runnerStore interface {
 	IngestionCandidateForRevision(string, string) (*storage.IngestionCandidate, error)
 	CommitIngestion(string, time.Time, []storage.IngestionCandidate) error
 	CommitPolledIngestion(string, time.Time, string, []storage.IngestionCandidate) error
-	NextIngestionCandidates(int) ([]storage.IngestionCandidate, error)
+	NextIngestionCandidatesWithPriority(int, []storage.IngestionIdentity) ([]storage.IngestionCandidate, error)
 }
 
 // Runner manages and polls all registered scrapers.
@@ -155,6 +155,11 @@ func (r *Runner) PollIntervals() map[string]time.Duration {
 // PollAll runs all scrapers concurrently and returns new (unseen) items.
 // Scrapers whose poll interval has not elapsed since their last poll are skipped.
 func (r *Runner) PollAll(ctx context.Context) ([]RawItem, error) {
+	return r.PollAllWithPriority(ctx, nil)
+}
+
+// PollAllWithPriority carries exact queued identities through the native merge.
+func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.IngestionIdentity) ([]RawItem, error) {
 	var mu sync.Mutex
 	var allItems []RawItem
 	var errs []error
@@ -393,7 +398,7 @@ func (r *Runner) PollAll(ctx context.Context) ([]RawItem, error) {
 	}
 
 	wg.Wait()
-	queued, queueErr := r.db.NextIngestionCandidates(200)
+	queued, queueErr := r.db.NextIngestionCandidatesWithPriority(200, priorities)
 	if queueErr != nil {
 		durableErrs = append(durableErrs, fmt.Errorf("loading ingestion queue: %w", queueErr))
 	}
@@ -419,6 +424,8 @@ func (r *Runner) PollAll(ctx context.Context) ([]RawItem, error) {
 	if err := ctx.Err(); err != nil {
 		return allItems, err
 	}
+	urgent, ordinary := SplitIngestionPriority(allItems, priorities)
+	allItems = append(urgent, ordinary...)
 	for i := range r.entries {
 		if observer, ok := r.entries[i].scraper.(discoveryAnchorObserver); ok {
 			observer.ObserveDiscoveryItems(allItems)

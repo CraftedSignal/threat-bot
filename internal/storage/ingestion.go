@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -17,6 +18,40 @@ const maxIngestionDeliveryBytes = 4 << 20
 var ErrIngestionBackpressure = errors.New("ingestion queue is full; retaining source cursor")
 
 type IngestionCandidate struct{ SourceID, Source, Revision, Payload string }
+
+// IngestionIdentity identifies one immutable queued observation.
+type IngestionIdentity struct {
+	SourceID string `json:"source_id"`
+	Revision string `json:"revision"`
+}
+
+// IngestionPrioritySet keeps exact revision matching shared by delivery and
+// admission. Empty identities cannot identify an immutable observation.
+func IngestionPrioritySet(identities []IngestionIdentity) map[IngestionIdentity]bool {
+	set := make(map[IngestionIdentity]bool, len(identities))
+	for _, id := range identities {
+		if id.SourceID != "" && id.Revision != "" {
+			set[id] = true
+		}
+	}
+	return set
+}
+
+const supersededIngestionRevisionSQL = `EXISTS (SELECT 1 FROM ingestion_candidates newer WHERE newer.source_id=c.source_id AND (julianday(newer.queued_at)>julianday(c.queued_at) OR (julianday(newer.queued_at)=julianday(c.queued_at) AND newer.rowid>c.rowid)))`
+
+// CurrentIngestionCandidate returns only the latest unfinished queued revision.
+// This shares the delivery owner's supersession and completion predicates.
+func (d *DB) CurrentIngestionCandidate(id string) (*IngestionCandidate, error) {
+	var c IngestionCandidate
+	err := d.db.QueryRow(`SELECT c.source_id,c.source,c.revision,c.payload FROM ingestion_candidates c WHERE c.source_id=? AND NOT `+supersededIngestionRevisionSQL+` AND `+unfinishedRevisionSQL, id).Scan(&c.SourceID, &c.Source, &c.Revision, &c.Payload)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
 
 // IngestionCandidateForRevision retrieves the immutable payload that owns an
 // already queued revision, including any paid requests derived from it.
@@ -175,6 +210,16 @@ const firstAdmissionSQL = `SELECT c.source_id,c.source,c.revision,c.payload FROM
  WHERE NOT EXISTS (SELECT 1 FROM processing_checkpoints k WHERE k.source_id=c.source_id)
  ORDER BY COALESCE(NULLIF(c.delivered_at,''),c.queued_at),c.queued_at,c.source_id,c.revision LIMIT ?`
 
+// One JSON parameter carries the complete exact identity set, avoiding SQLite
+// parameter-count limits. Current revisions and completions are pruned in the
+// same transaction before this query; future or malformed deadlines fail closed.
+const ingestionPrioritySQL = `WITH priorities AS (SELECT json_extract(value,'$.source_id') source_id,json_extract(value,'$.revision') revision FROM json_each(?) GROUP BY source_id,revision)
+ SELECT c.source_id,c.source,c.revision,c.payload FROM priorities p
+ JOIN ingestion_candidates c ON c.source_id=p.source_id AND c.revision=p.revision
+ LEFT JOIN processing_checkpoints k ON k.source_id=c.source_id
+ WHERE k.source_id IS NULL OR julianday(k.retry_at)<=julianday(?)
+ ORDER BY COALESCE(NULLIF(c.delivered_at,''),c.queued_at),c.queued_at,c.source_id,c.revision LIMIT ?`
+
 const ingestionReservedShareDivisor = 4
 
 // NextIngestionCandidates rotates bounded delivery by the last service time,
@@ -193,6 +238,14 @@ const ingestionReservedShareDivisor = 4
 // until the pipeline saves a later one. A candidate that is deferred without
 // a later retry time waits for the rotation, as before.
 func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
+	return d.NextIngestionCandidatesWithPriority(limit, nil)
+}
+
+// NextIngestionCandidatesWithPriority lends at most one quarter of the retry
+// half to qualified coverage work. The protected rotation and first admission
+// quarters, shared byte budget, and original oversized-item escapes stay owned
+// by this selector. A nil priority set retains the ordinary selector behavior.
+func (d *DB) NextIngestionCandidatesWithPriority(limit int, priorities []IngestionIdentity) ([]IngestionCandidate, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("ingestion delivery limit must be positive")
 	}
@@ -208,7 +261,7 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 	// julianday has millisecond precision; insertion order breaks ties. This
 	// runs before completed revisions leave the queue, so completing the
 	// current revision cannot resurrect an older one.
-	if _, err = tx.Exec(`DELETE FROM ingestion_candidates WHERE EXISTS (SELECT 1 FROM ingestion_candidates newer WHERE newer.source_id=ingestion_candidates.source_id AND (julianday(newer.queued_at)>julianday(ingestion_candidates.queued_at) OR (julianday(newer.queued_at)=julianday(ingestion_candidates.queued_at) AND newer.rowid>ingestion_candidates.rowid)))`); err != nil {
+	if _, err = tx.Exec(`DELETE FROM ingestion_candidates AS c WHERE ` + supersededIngestionRevisionSQL); err != nil {
 		return nil, err
 	}
 	if _, err = tx.Exec(`DELETE FROM ingestion_candidates WHERE EXISTS (SELECT 1 FROM seen_items s JOIN seen_revisions r USING(source_id) WHERE s.source_id=ingestion_candidates.source_id AND r.revision=ingestion_candidates.revision)`); err != nil {
@@ -255,9 +308,28 @@ func (d *DB) NextIngestionCandidates(limit int) ([]IngestionCandidate, error) {
 		return added, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	dueBytes, err := take(limit/2, maxIngestionDeliveryBytes/2, MaxIngestionQueueBytes, dueRetrySQL, now, limit/2)
-	if err != nil {
-		return nil, err
+	dueBytes := 0
+	if limit >= ingestionReservedShareDivisor && len(priorities) > 0 {
+		raw, marshalErr := json.Marshal(priorities)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		dueBytes, err = take(limit/ingestionReservedShareDivisor, maxIngestionDeliveryBytes/ingestionReservedShareDivisor, MaxIngestionQueueBytes, ingestionPrioritySQL, string(raw), now, limit/ingestionReservedShareDivisor)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Priority and due retries share one half and one first-item escape.
+	dueFirstBytes := MaxIngestionQueueBytes
+	if len(out) > 0 {
+		dueFirstBytes = 0
+	}
+	if remaining := maxIngestionDeliveryBytes/2 - dueBytes; remaining > 0 {
+		added, takeErr := take(limit/2, remaining, dueFirstBytes, dueRetrySQL, now, limit/2+len(out))
+		if takeErr != nil {
+			return nil, takeErr
+		}
+		dueBytes += added
 	}
 	share := limit / ingestionReservedShareDivisor
 	shareBytes := maxIngestionDeliveryBytes / ingestionReservedShareDivisor

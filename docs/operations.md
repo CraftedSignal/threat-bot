@@ -30,6 +30,12 @@ check, allowing later passes to poll sources and deliver more intake while those
 jobs run. Inspect queue age and actual drafts as well as pod readiness when
 investigating missing briefs; a cleared alert alone is not publication proof.
 
+Current qualifying unbriefed CVEs receive a bounded delivery share borrowed from
+the due-retry allocation. Their exact queued revisions form the first processing
+group within the same admission and publication limits. Ordinary and fresh
+intake keep their reserved shares. Existing backoff, overlap and review gates
+still apply; delivery does not guarantee consumption or a publication deadline.
+
 Pending paid checkpoints receive an immediate due-retry marker when their
 processing chunk exits, after its grouped resumption waves. Waiting for an
 existing provider job does not spend another grounding attempt or receive the

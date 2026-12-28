@@ -20,6 +20,8 @@ type EPSSRefreshConfig struct {
 	MinScoreDelta float64
 }
 
+const acceptedCVERiskConflict = "accepted CVE risk data conflicts across briefs"
+
 // kevMembership is a CVE's standing in the CISA KEV catalog.
 type kevMembership int
 
@@ -68,7 +70,8 @@ func applyEPSSUpdate(old BundleCVE, newEPSS, newPct float64, kev kevMembership, 
 // segment blob is staged before the next refresh read. Neither pass retains
 // more than one decrypted segment.
 // The segments, CVE metadata, changelog, and manifest become visible through
-// one branch update. The CVE metadata index is rebuilt from every segment.
+// one branch update. The CVE metadata index is rebuilt from every segment,
+// preserving independently accepted canonical risk for conflicting held CVEs.
 // kev is the CISA KEV catalog; while it has not loaded, KEV fields are kept.
 func (p *Publisher) RefreshEPSS(epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, cfg EPSSRefreshConfig, logger *slog.Logger) error {
 	if err := epssCache.RefreshIfOlderThan(cfg.Interval); err != nil {
@@ -138,13 +141,17 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 	if err != nil {
 		return err
 	}
+	runTime := p.publicationTime()
+	anchors, err := p.heldConflictingRiskAnchors(manifest, heldCVEs, conflictingCVEs, runTime)
+	if err != nil {
+		return err
+	}
 	scores := make(map[string]CVEScore)
 	var discovered []string
 	var firstReview error
 	var firstReviewBrief string
 	var scoreErr error
 	modifiedSegments := 0
-	runTime := p.publicationTime()
 	now := runTime.Format(time.RFC3339)
 	for _, selected := range slices.Clone(manifest.Segments) {
 		seg := &selected
@@ -191,7 +198,7 @@ func (p *Publisher) refreshEPSSRelease(epssCache *scraper.EPSSCache, kev *scrape
 
 			modifiedSegments++
 		}
-		if err := addCVEScores(scores, segContent.Briefs); err != nil && scoreErr == nil {
+		if err := addCVEScores(scores, segContent.Briefs, anchors); err != nil && scoreErr == nil {
 			scoreErr = err
 		}
 	}
@@ -405,7 +412,7 @@ func derivedCVERisk(cve BundleCVE) cveDerivedRisk {
 // before any refresh writes. Only derived risk tuples are retained, so both
 // passes hold one decrypted segment at a time. Reconcile groups whose accepted
 // values disagree or whose ordinary updates would leave them inconsistent.
-// The current attempt's held CVEs are excluded before any prospective update.
+// Held CVEs retain their accepted tuples without any prospective update.
 func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, epssCache *scraper.EPSSCache, kev *scraper.KEVCatalog, minScoreDelta float64, heldCVEs map[string]bool) (map[string]struct{}, error) {
 	type riskTransition struct {
 		accepted, refreshed cveDerivedRisk
@@ -419,13 +426,12 @@ func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, epssCache 
 		}
 		for _, brief := range content.Briefs {
 			for _, cve := range brief.CVEs {
-				if heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
-					continue
-				}
 				risk := riskTransition{accepted: derivedCVERisk(cve), refreshed: derivedCVERisk(cve)}
-				if score, found := epssCache.Lookup(cve.ID); found {
-					if changed, updated := applyEPSSUpdate(cve, score.EPSS, score.Percentile, lookupKEV(kev, cve.ID), minScoreDelta); changed {
-						risk.refreshed = derivedCVERisk(updated)
+				if !heldCVEs[strings.ToUpper(strings.TrimSpace(cve.ID))] {
+					if score, found := epssCache.Lookup(cve.ID); found {
+						if changed, updated := applyEPSSUpdate(cve, score.EPSS, score.Percentile, lookupKEV(kev, cve.ID), minScoreDelta); changed {
+							risk.refreshed = derivedCVERisk(updated)
+						}
 					}
 				}
 				if previous, exists := accepted[cve.ID]; exists && previous != risk {
@@ -438,13 +444,106 @@ func (p *Publisher) acceptedCVERiskConflicts(segments []SegmentEntry, epssCache 
 	return conflicting, nil
 }
 
+// heldConflictingRiskAnchors reads the same transaction-pinned canonical index
+// only when historical held snapshots disagree. It cannot infer authority from
+// brief order or dates, and does not apply today's source data to held work.
+func (p *Publisher) heldConflictingRiskAnchors(manifest *SegmentManifest, heldCVEs map[string]bool, conflictingCVEs map[string]struct{}, runTime time.Time) (map[string]CVEScore, error) {
+	var ids []string
+	for id := range conflictingCVEs {
+		if heldCVEs[strings.ToUpper(strings.TrimSpace(id))] {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	slices.Sort(ids)
+	anchors, err := p.acceptedRiskAnchors(manifest, ids, runTime)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %s: %w", acceptedCVERiskConflict, strings.Join(ids, ", "), err)
+	}
+	return anchors, nil
+}
+
+func (p *Publisher) acceptedRiskAnchors(manifest *SegmentManifest, ids []string, runTime time.Time) (map[string]CVEScore, error) {
+	if manifest.CVEMeta == nil || manifest.CVEMeta.Path != cveMetadataPath || manifest.CVEMeta.Checksum == "" {
+		return nil, errors.New("canonical CVE metadata reference is missing or invalid")
+	}
+	raw, _, err := p.fetchJSONFile(manifest.CVEMeta.Path)
+	if err != nil {
+		return nil, fmt.Errorf("reading canonical CVE metadata: %w", err)
+	}
+	if raw == nil || ComputeChecksum(raw) != strings.TrimPrefix(manifest.CVEMeta.Checksum, "sha256:") {
+		return nil, errors.New("canonical CVE metadata manifest checksum mismatch")
+	}
+	var envelope BundleManifest
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("parsing canonical CVE metadata envelope: %w", err)
+	}
+	plaintext, err := openManifest(&envelope, p.publicKey)
+	if err != nil {
+		return nil, fmt.Errorf("opening canonical CVE metadata: %w", err)
+	}
+	if ComputeChecksum(plaintext) != strings.TrimPrefix(envelope.Checksum, "sha256:") {
+		return nil, errors.New("canonical CVE metadata plaintext checksum mismatch")
+	}
+	var metadata struct {
+		LastRefresh string                     `json:"last_refresh"`
+		Scores      map[string]json.RawMessage `json:"scores"`
+	}
+	if err := json.Unmarshal(plaintext, &metadata); err != nil {
+		return nil, fmt.Errorf("parsing canonical CVE metadata: %w", err)
+	}
+	acceptedAt, err := time.Parse(time.RFC3339Nano, metadata.LastRefresh)
+	if err != nil || acceptedAt.IsZero() || acceptedAt.After(runTime) {
+		return nil, errors.New("canonical CVE metadata refresh scope is missing or invalid")
+	}
+	anchors := make(map[string]CVEScore, len(ids))
+	for _, id := range ids {
+		var score CVEScore
+		var fields map[string]json.RawMessage
+		rawScore := metadata.Scores[id]
+		if err := json.Unmarshal(rawScore, &fields); err != nil {
+			return nil, fmt.Errorf("canonical risk for %s is missing or invalid", id)
+		}
+		for _, field := range []string{"epss", "epss_percentile", "cvss"} {
+			if value, found := fields[field]; !found || strings.TrimSpace(string(value)) == "null" {
+				return nil, fmt.Errorf("canonical risk for %s has no %s", id, field)
+			}
+		}
+		if strings.TrimSpace(string(fields["kev"])) == "null" || json.Unmarshal(rawScore, &score) != nil ||
+			math.IsNaN(score.EPSS) || math.IsInf(score.EPSS, 0) || score.EPSS < 0 || score.EPSS > 1 ||
+			math.IsNaN(score.EPSSPercentile) || math.IsInf(score.EPSSPercentile, 0) || score.EPSSPercentile < 0 || score.EPSSPercentile > 1 ||
+			math.IsNaN(score.CVSS) || math.IsInf(score.CVSS, 0) || score.CVSS < 0 || score.CVSS > 10 {
+			return nil, fmt.Errorf("canonical risk for %s is invalid", id)
+		}
+		anchors[id] = score
+	}
+	return anchors, nil
+}
+
 // addCVEScores records the scores of every CVE the briefs carry. A CVE that
-// appears in several briefs must have the same accepted refreshed risk data.
-func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief) error {
+// appears in several briefs must have the same accepted refreshed risk data,
+// unless its held historical snapshots use a validated canonical anchor.
+func addCVEScores(scores map[string]CVEScore, briefs []BundleBrief, anchors map[string]CVEScore) error {
 	for _, brief := range briefs {
+		// An anchor reconciles distinct historical snapshots, never conflicting
+		// rows inside one snapshot. Keep the existing no-anchor equality gate.
 		for _, cve := range brief.CVEs {
+			if _, anchored := anchors[cve.ID]; anchored {
+				if err := addCVEScores(make(map[string]CVEScore), []BundleBrief{brief}, nil); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		for _, cve := range brief.CVEs {
+			if anchor, ok := anchors[cve.ID]; ok {
+				scores[cve.ID] = anchor
+				continue
+			}
 			if previous, ok := scores[cve.ID]; ok && (cveDerivedRisk{epss: previous.EPSS, percentile: previous.EPSSPercentile, kev: previous.KEV}) != derivedCVERisk(cve) {
-				return fmt.Errorf("accepted CVE risk data conflicts across briefs: %s", cve.ID)
+				return fmt.Errorf("%s: %s", acceptedCVERiskConflict, cve.ID)
 			}
 			scores[cve.ID] = CVEScore{
 				EPSS:           cve.EPSS,

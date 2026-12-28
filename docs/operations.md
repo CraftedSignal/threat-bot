@@ -36,6 +36,17 @@ group within the same admission and publication limits. Ordinary and fresh
 intake keep their reserved shares. Existing backoff, overlap and review gates
 still apply; delivery does not guarantee consumption or a publication deadline.
 
+EPSS refresh holds every occurrence of a CVE when a public brief needs editorial
+review. Historical held briefs can carry risk snapshots from different times.
+If those snapshots conflict, refresh preserves that CVE's previously accepted
+canonical index entry from the same pinned feed head, after validating its
+reference, checksums, refresh timestamp and score fields. Held CVE rows and pages
+needing review stay unchanged while unrelated CVEs can refresh atomically. A missing or
+invalid canonical entry still aborts the release; brief order or publication
+date never chooses the value. The index's `last_refresh` records the refresh
+run, including retained held entries, rather than a fresh observation time for
+every score. Resolve the editorial issue through the normal review path.
+
 Pending paid checkpoints receive an immediate due-retry marker when their
 processing chunk exits, after its grouped resumption waves. Waiting for an
 existing provider job does not spend another grounding attempt or receive the

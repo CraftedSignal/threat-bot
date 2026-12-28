@@ -16,6 +16,13 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
+const (
+	deferredFixtureMaxWait = time.Minute
+	deferredClaimLatency   = 150 * time.Millisecond
+	// The longest fixture has two pending passes and one terminal pass.
+	deferredMaxStateReads = 3
+)
+
 type deferredHTTPCounts struct {
 	uploads atomic.Int32
 	creates atomic.Int32
@@ -35,7 +42,13 @@ func deferredServer(t *testing.T, api *fakeBatchAPI, intercept func(http.Respons
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":cancel"):
 			counts.cancels.Add(1)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/"+fakeJobName:
-			counts.polls.Add(1)
+			if got := counts.polls.Add(1); got > deferredMaxStateReads {
+				// Bound a broken polling loop by events, not disk/runner speed.
+				// Per-pass assertions below still require each exact read count.
+				t.Errorf("unexpected repeated state read: GETs=%d maximum=%d", got, deferredMaxStateReads)
+				http.Error(w, "fixture state-read budget exceeded", http.StatusBadRequest)
+				return
+			}
 		}
 		if intercept != nil && intercept(w, r) {
 			return
@@ -48,10 +61,10 @@ func deferredServer(t *testing.T, api *fakeBatchAPI, intercept func(http.Respons
 
 func deferredBatch(srv *httptest.Server, store BatchJobStore) *VertexBatch {
 	b := reviewTestBatch(srv, store).WithDeferredPolling()
-	// A regression completes quickly but makes many state checks. Correct runs
-	// finish after their first immediate check, without reaching either timer.
+	// State-read counts prove deferral. This timer is only a liveness backstop:
+	// it also covers durable SQLite claims and local HTTP, not just polling.
 	b.pollInterval = time.Millisecond
-	b.maxWait = 80 * time.Millisecond
+	b.maxWait = deferredFixtureMaxWait
 	return b
 }
 
@@ -221,6 +234,7 @@ func TestVertexBatchDeferredPollingReadFailuresKeepSQLiteOwnership(t *testing.T)
 		t.Run(fault, func(t *testing.T) {
 			api := &fakeBatchAPI{states: []string{jobSucceeded}}
 			var fail atomic.Bool
+			var faultReads atomic.Int32
 			fail.Store(true)
 			srv, counts := deferredServer(t, api, func(w http.ResponseWriter, r *http.Request) bool {
 				if !fail.Load() || r.Method != http.MethodGet {
@@ -230,6 +244,7 @@ func TestVertexBatchDeferredPollingReadFailuresKeepSQLiteOwnership(t *testing.T)
 				listing := r.URL.Path == "/storage/v1/b/bkt/o"
 				object := strings.HasPrefix(r.URL.Path, "/storage/v1/b/bkt/o/")
 				if (job && strings.HasPrefix(fault, "job-")) || (listing && strings.HasPrefix(fault, "listing-")) || (object && fault == "object-read") {
+					faultReads.Add(1)
 					if strings.HasSuffix(fault, "parse") {
 						fmt.Fprint(w, `{broken`)
 					} else if fault == "job-retry-after" {
@@ -245,12 +260,17 @@ func TestVertexBatchDeferredPollingReadFailuresKeepSQLiteOwnership(t *testing.T)
 			path := filepath.Join(t.TempDir(), "batch.db")
 			db := deferredSQLite(t, path)
 			req := Request{Prompt: "recover-read", JSON: true}
-			b := deferredBatch(srv, db)
+			// Qualify the actual read failure after a real durable reservation.
+			// Disk/scheduler latency must not prevent this scenario being reached.
+			b := deferredBatch(srv, deferredClaimLatencyStore{DB: db, delay: deferredClaimLatency})
 			answers, err := b.run(context.Background(), []Request{req})
 			var pending *PendingBatchError
 			var review *BatchReviewError
 			if !errors.As(err, &pending) || errors.As(err, &review) || len(answers) != 0 {
 				t.Fatalf("read failure did not retain retryable paid work: answers=%v err=%v", answers, err)
+			}
+			if faultReads.Load() != 1 || counts.polls.Load() != 1 || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("exact read failure scenario not reached once: fault_reads=%d GETs=%d err=%v", faultReads.Load(), counts.polls.Load(), err)
 			}
 			if fault == "job-retry-after" {
 				if status, ok := HTTPStatus(err); !ok || status != http.StatusServiceUnavailable {
@@ -266,6 +286,9 @@ func TestVertexBatchDeferredPollingReadFailuresKeepSQLiteOwnership(t *testing.T)
 			answers, err = deferredBatch(srv, db).run(context.Background(), []Request{req})
 			if err != nil || answers[keyOf(req)] != `{"answer": "recover-read"}` {
 				t.Fatalf("healthy restart lost exact paid result: answers=%v err=%v", answers, err)
+			}
+			if counts.polls.Load() != 2 || faultReads.Load() != 1 {
+				t.Fatalf("healthy restart repeated a state/fault read: GETs=%d fault_reads=%d", counts.polls.Load(), faultReads.Load())
 			}
 			requireDeferredReference(t, db, req, fakeJobName)
 			if counts.creates.Load() != 1 || counts.uploads.Load() != 1 || counts.cancels.Load() != 0 {
@@ -302,13 +325,9 @@ func TestVertexBatchDeferredPollingAmbiguousCreateStaysHeldAcrossSQLiteRestart(t
 	path := filepath.Join(t.TempDir(), "batch.db")
 	db := deferredSQLite(t, path)
 	req := Request{Prompt: "ambiguous-create", JSON: true, Schema: MustSchemaOf[structuredBatchReply]()}
-	// This scenario must reach the ambiguous provider POST even when a durable
-	// reservation takes longer than the unrelated single-poll fixture budget.
-	store := deferredClaimLatencyStore{DB: db, delay: 150 * time.Millisecond}
+	// Reach the ambiguous provider POST even after a delayed durable reservation.
+	store := deferredClaimLatencyStore{DB: db, delay: deferredClaimLatency}
 	batch := deferredBatch(srv, store)
-	// The short shared budget detects repeated polling. This test instead
-	// exercises ambiguous creation after a durable commit, not timer expiry.
-	batch.maxWait = time.Minute
 	_, err := batch.run(context.Background(), []Request{req})
 	if got := counts.creates.Load(); got != 1 {
 		t.Fatalf("ambiguous create scenario not reached: creates=%d err=%v", got, err)

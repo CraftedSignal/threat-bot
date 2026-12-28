@@ -93,6 +93,11 @@ type UnbriefedCVE struct {
 	itemIDs       []string
 	publicExploit bool
 	heldDrafts    []string
+	// Diagnostics cover only checkpointed items among the displayed IDs.
+	// The complete coarse count remains in states; no payload is retained.
+	checkpointCount    int
+	checkpointIDs      []checkpointIdentity
+	checkpointStatuses []recordedCheckpointStatus
 	// ids are all the case's items, quarantined the quarantined ones among
 	// them, both in the order of itemIDs, which names only the first few.
 	ids         []string
@@ -136,6 +141,16 @@ func (c UnbriefedCVE) Fields() []any {
 		"item_states", c.states,
 		"source_item_ids", strings.Join(c.itemIDs, ","),
 		"public_exploit", c.publicExploit,
+	}
+	if c.checkpointCount > 0 {
+		statuses := c.checkpointStatuses
+		if statuses == nil {
+			statuses = []recordedCheckpointStatus{}
+		}
+		// This concrete string-only shape cannot fail JSON marshaling.
+		encoded, _ := json.Marshal(statuses)
+		fields = append(fields, "checkpoint_statuses", string(encoded),
+			"checkpoint_statuses_partial", c.checkpointCount > len(statuses))
 	}
 	if len(c.heldDrafts) > 0 {
 		fields = append(fields, "held_drafts", strings.Join(c.heldDrafts, ","))
@@ -209,7 +224,15 @@ func rowCVEs(row storage.EvidenceRow) []string {
 // distinct sources first, ignoring the activation baseline, the re-alert
 // interval and the enabled flag. It writes nothing.
 func (m *UnbriefedCVEMonitor) Qualifying(ctx context.Context, now time.Time) ([]UnbriefedCVE, error) {
-	return m.qualifying(ctx, now, draftCache{})
+	cases, err := m.qualifying(ctx, now, draftCache{})
+	if err != nil {
+		return nil, err
+	}
+	cache := checkpointStatusCache{}
+	for i := range cases {
+		m.checkpointDiagnostics(&cases[i], cache, now)
+	}
+	return cases, nil
 }
 
 func (m *UnbriefedCVEMonitor) qualifying(ctx context.Context, now time.Time, drafts draftCache) ([]UnbriefedCVE, error) {
@@ -325,6 +348,12 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	c.states = stateCounts(counts)
 	c.ids = pickItemIDs(ids, items, len(ids))
 	c.itemIDs = c.ids[:min(len(c.ids), unbriefedCVEMaxItemIDs)]
+	c.checkpointCount = counts[storage.EvidenceCheckpointed]
+	for _, id := range c.itemIDs {
+		if items[id].state == storage.EvidenceCheckpointed {
+			c.checkpointIDs = append(c.checkpointIDs, checkpointIdentity{id: id, source: items[id].source})
+		}
+	}
 	for _, id := range c.ids {
 		if items[id].state == storage.EvidenceQuarantined {
 			c.quarantined = append(c.quarantined, quarantinedItem{id: id, cves: items[id].cves})
@@ -371,6 +400,7 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	// depend on it.
 	reportable, replayErr := m.replayGivenUp(ctx, cases, now, drafts)
 	reported := 0
+	checkpointCache := checkpointStatusCache{}
 	for _, c := range cases[:reportable] {
 		if reported == unbriefedCVEMaxPerCheck {
 			break
@@ -395,6 +425,9 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 		if err := m.db.SaveDigestState(key, now, unbriefedCVEStatePeriod); err != nil {
 			return fmt.Errorf("saving alert state of %s: %w", c.cve, err)
 		}
+		// Five reports with five displayed IDs bound this to 25 reads,
+		// fewer when cases share an item. Failures remain finite diagnostics.
+		m.checkpointDiagnostics(&c, checkpointCache, now)
 		m.logger.Error(c.Message(), c.Fields()...)
 		reported++
 	}

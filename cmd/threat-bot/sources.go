@@ -85,7 +85,7 @@ func runSourcesUnbriefedCVEs(args []string) {
 		fmt.Fprintf(os.Stderr, "error loading config: %v\n", err)
 		os.Exit(1)
 	}
-	db, err := storage.Open(cfg.DB.Path)
+	db, err := storage.OpenReadOnly(cfg.DB.Path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error opening database: %v\n", err)
 		os.Exit(1)

@@ -6,11 +6,10 @@ import (
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"gopkg.in/yaml.v3"
 )
-
-const pendingCheckpointPageSize = 100
 
 // schedulePendingCheckpoint changes only scheduling, never the serialized
 // candidate or its paid identities. A newer checkpoint always wins the CAS.
@@ -29,16 +28,22 @@ func (p *Pipeline) schedulePendingCheckpoint(cp storage.ProcessingCheckpoint) er
 	next := cp
 	// SQLite's due lane compares julianday at millisecond precision. Advance
 	// beyond the current millisecond so a just-delivered item gets one next turn.
-	next.RetryAt = time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	next.RetryAt = pendingCheckpointRetryAt()
 	_, err := p.db.ReplaceProcessingCheckpointIfUnchanged(cp, next)
 	return err
 }
 
-type pendingGroundingIdentity struct{ source, stage, scope string }
+func pendingCheckpointRetryAt() time.Time {
+	return time.Now().UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+}
 
-func (p *Pipeline) recoverPendingGroundingSchedule(ctx context.Context) error {
-	if p.pendingGroundingScheduleRecovered {
-		return nil
+type pendingGroundingIdentity struct{ stage, scope string }
+type pendingGroundingAdmissionIdentity struct{ sourceID, revision string }
+
+func (p *Pipeline) recoverPendingGroundingSchedule(ctx context.Context, items []scraper.RawItem) error {
+	admitted := make(map[pendingGroundingAdmissionIdentity]bool, len(items))
+	for _, item := range items {
+		admitted[pendingGroundingAdmissionIdentity{item.SourceID, item.ContentRevision()}] = true
 	}
 	refs, err := p.db.ListBatchJobReferences()
 	if err != nil {
@@ -46,7 +51,7 @@ func (p *Pipeline) recoverPendingGroundingSchedule(ctx context.Context) error {
 	}
 	// The manifest owner verifies the exact persistent key. Checkpoint fields
 	// alone cannot distinguish paid work from an operator's terminal hold.
-	runnable := map[pendingGroundingIdentity]bool{}
+	runnable := map[string]map[pendingGroundingIdentity]bool{}
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -67,49 +72,63 @@ func (p *Pipeline) recoverPendingGroundingSchedule(ctx context.Context) error {
 			continue
 		}
 		parentStage, valid := llm.GroundingSequenceParentStage(req)
-		if valid {
-			runnable[pendingGroundingIdentity{req.Metadata.SourceID, parentStage, req.Scope}] = true
+		if valid && req.Metadata.SourceID != "" {
+			if runnable[req.Metadata.SourceID] == nil {
+				runnable[req.Metadata.SourceID] = map[pendingGroundingIdentity]bool{}
+			}
+			runnable[req.Metadata.SourceID][pendingGroundingIdentity{parentStage, req.Scope}] = true
 		}
 	}
-	for after := ""; ; {
+	// Retained owners identify the exact checkpoints to inspect. Revisit them
+	// each pass: a delivered item can be blocked before processItem consumes it.
+	// Ordinary retries retain their existing one-shot selector semantics.
+	for source, identities := range runnable {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		page, err := p.db.ZeroRetryProcessingCheckpoints(after, pendingCheckpointPageSize)
+		cp, err := p.db.GetProcessingCheckpoint(source)
 		if err != nil {
 			return err
 		}
-		if len(page) == 0 {
-			break
+		if cp == nil || !cp.RetryAt.IsZero() && time.Now().Before(cp.RetryAt) {
+			continue
 		}
-		for _, cp := range page {
-			after = cp.SourceID
-			var state processingCandidate
-			if yaml.Unmarshal([]byte(cp.Payload), &state) != nil || state.Item.SourceID != cp.SourceID || state.Stage != "" || state.ClaimAssessment != nil || state.QualityRetry || state.ReviewHold || state.GroundingFailure != nil || state.GroundingAcceptedDigest != "" || state.MergeDraftID != "" || state.RebuildDraftID != "" || strings.TrimSpace(state.BriefYAML) == "" || !p.currentCandidateEvidence(state) || state.GroundingAttemptCount < 1 || state.GroundingAttemptCount > p.maxGroundingAttempts || state.GroundingDeferredReservation == "" {
-				continue
-			}
-			suffix := "/initial"
-			if state.GroundingDeferredStage == "grounding_recheck" {
-				suffix = "/recheck"
-			} else if state.GroundingDeferredStage != "grounding" {
-				continue
-			}
-			scope, valid := retainedGroundingScopeDigest(state)
-			if !valid || !runnable[pendingGroundingIdentity{cp.SourceID, state.GroundingDeferredStage, "grounding:" + state.GroundingDeferredReservation + ":" + scope + suffix}] {
-				continue
-			}
-			token, err := p.db.GroundingAttemptToken(cp.SourceID, state.GroundingAttemptCount)
-			if err != nil {
+		var state processingCandidate
+		if yaml.Unmarshal([]byte(cp.Payload), &state) != nil || state.Item.SourceID != cp.SourceID || state.Stage != "" || state.ClaimAssessment != nil || state.QualityRetry || state.ReviewHold || state.GroundingFailure != nil || state.GroundingAcceptedDigest != "" || state.MergeDraftID != "" || state.RebuildDraftID != "" || strings.TrimSpace(state.BriefYAML) == "" || state.GroundingAttemptCount < 1 || state.GroundingAttemptCount > p.maxGroundingAttempts || state.GroundingDeferredReservation == "" {
+			continue
+		}
+		item, current := p.currentCandidateItem(state)
+		if !current || cp.InputKey != p.processingInputKey(item) || state.sourceRefreshDeferred(cp.InputKey) {
+			continue
+		}
+		suffix := "/initial"
+		if state.GroundingDeferredStage == "grounding_recheck" {
+			suffix = "/recheck"
+		} else if state.GroundingDeferredStage != "grounding" {
+			continue
+		}
+		scope, valid := retainedGroundingScopeDigest(state)
+		if !valid || !identities[pendingGroundingIdentity{state.GroundingDeferredStage, "grounding:" + state.GroundingDeferredReservation + ":" + scope + suffix}] {
+			continue
+		}
+		token, err := p.db.GroundingAttemptToken(cp.SourceID, state.GroundingAttemptCount)
+		if err != nil {
+			return err
+		}
+		if token != state.GroundingDeferredReservation {
+			continue
+		}
+		if cp.RetryAt.IsZero() {
+			if err := p.schedulePendingCheckpoint(*cp); err != nil {
 				return err
 			}
-			if token != state.GroundingDeferredReservation {
-				continue
-			}
-			if err := p.schedulePendingCheckpoint(cp); err != nil {
+		} else if !admitted[pendingGroundingAdmissionIdentity{item.SourceID, item.ContentRevision()}] {
+			// This pass must consume its admitted due item before recovery can
+			// move that deadline. A later unselected pass can rearm a dropped item.
+			if _, err := p.db.RearmProcessingCheckpointAfterDelivery(*cp, item.ContentRevision(), pendingCheckpointRetryAt()); err != nil {
 				return err
 			}
 		}
 	}
-	p.pendingGroundingScheduleRecovered = true
 	return nil
 }

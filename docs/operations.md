@@ -33,8 +33,15 @@ investigating missing briefs; a cleared alert alone is not publication proof.
 Pending paid checkpoints receive an immediate due-retry marker when their
 processing chunk exits, after its grouped resumption waves. Waiting for an
 existing provider job does not spend another grounding attempt or receive the
-failure backoff. Due retries retain their existing bounded queue share, so
-editorial holds continue to make progress through ordinary rotation.
+failure backoff. Due retries retain their existing bounded queue share. Ordinary rotation may
+revisit editorial and evidence holds, but unchanged-context holds do not
+automatically resolve and can remain indefinitely. `checkpointed` alone does
+not guarantee queued progress. Inspect `checkpoint_statuses` for the recorded
+disposition and `checkpoint_statuses_partial` for incomplete displayed details;
+these fields do not establish current policy/evidence compatibility or a remote
+job owner. Malformed grounding-checker evidence is not a proven brief defect,
+and a saved hold does not imply an actionable pending draft exists. All review,
+publication and replay gates remain in force.
 
 On the first successful processing pass after restart, older zero-time
 grounding checkpoints are scheduled only when their current source, policy,

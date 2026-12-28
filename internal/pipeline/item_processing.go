@@ -129,7 +129,7 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 			if state.sourceRefreshDeferred(key) {
 				return nil
 			}
-			if state.MergeDraftID == "" && cp.InputKey == key && time.Now().Before(cp.RetryAt) {
+			if state.MergeDraftID == "" && state.GroundingFailure == nil && cp.InputKey == key && time.Now().Before(cp.RetryAt) {
 				return nil
 			}
 			refreshed, refreshErr := p.refreshSourceEvidence(ctx, item)
@@ -180,6 +180,8 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 							return err
 						}
 						state.GroundingFailure = nil
+						state.GroundingContractRecovery = nil
+						cp.RetryAt = time.Time{}
 					}
 				}
 				// Article and held-primary refresh share one outage backoff.
@@ -201,7 +203,12 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 					}
 					return nil
 				}
-				if p.groundingFailureHeld(state) || time.Now().Before(cp.RetryAt) {
+				if p.groundingFailureHeld(state) {
+					proceed, err := p.prepareContractRecovery(key, &state, cp.RetryAt)
+					if err != nil || !proceed {
+						return err
+					}
+				} else if time.Now().Before(cp.RetryAt) {
 					return nil
 				}
 				workStarted = true
@@ -281,6 +288,10 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 		pinnedInput = inputEvidence
 	}
 	if sourceRefreshErr == nil {
+		item, err = p.completedDiscoveryEvidence(item)
+		if err != nil {
+			return err
+		}
 		unchanged, err := p.db.SeenEvidenceMatches(item.SourceID, item.EvidenceRevision())
 		if err != nil {
 			return err

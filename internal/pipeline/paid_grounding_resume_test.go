@@ -23,6 +23,121 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// requirePaidResumeHoldRows checks the large synthetic queue independently of
+// its insertion path. Real paid checkpoints and their request ownership are
+// still created and consumed only through the normal pipeline/storage APIs.
+func requirePaidResumeHoldRows(t *testing.T, path string, p *Pipeline) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	rows, err := raw.Query("SELECT source_id FROM processing_checkpoints WHERE source_id LIKE 'hold:%' ORDER BY source_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("hold:%04d", count); id != want {
+			t.Fatalf("held queue source %d=%q, want %q", count, id, want)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if count != 4000 {
+		t.Fatalf("held queue has %d checkpoints, want 4000", count)
+	}
+	control, err := storage.Open(filepath.Join(t.TempDir(), "hold-control.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = control.Close() }()
+	canonical := &Pipeline{db: control, processingPolicy: p.processingPolicy}
+	for _, id := range []string{"hold:0000", "hold:1999", "hold:3999"} {
+		item := scraper.RawItem{SourceID: id, Source: "cisa", Enriched: true}
+		if err := canonical.saveCandidate(canonical.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		want, err := control.GetProcessingCheckpoint(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := p.db.GetProcessingCheckpoint(id)
+		if err != nil || got == nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("held fixture differs from canonical saved candidate: id=%s err=%v", id, err)
+		}
+	}
+}
+
+// seedPaidResumeEditorialHolds commits only inert synthetic editorial holds in
+// one durable transaction. The paid target and every operation under test keep
+// using the real pipeline/storage paths. This avoids 4000 unrelated WAL fsyncs.
+func seedPaidResumeEditorialHolds(t *testing.T, path string, p *Pipeline) []storage.IngestionCandidate {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	raw.SetMaxOpenConns(1)
+	var journal string
+	var synchronous int
+	if err := raw.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if journal != "wal" || synchronous != 2 {
+		t.Fatalf("fixture must keep WAL/FULL durability: journal=%s synchronous=%d", journal, synchronous)
+	}
+	if _, err := raw.Exec("PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare("INSERT INTO processing_checkpoints(source_id,input_key,payload,retry_at) VALUES(?,?,?,?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stmt.Close() }()
+	queued := make([]storage.IngestionCandidate, 0, 4000)
+	for i := 0; i < 4000; i++ {
+		item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
+		state := processingCandidate{Item: item, ReviewHold: true, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(item)}
+		checkpoint, err := yaml.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmt.Exec(item.SourceID, p.processingInputKey(item), string(checkpoint), time.Time{}.UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queued = append(queued, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	requirePaidResumeHoldRows(t, path, p)
+	return queued
+}
+
 func retainGroundingManifest(t *testing.T, db *storage.DB, p *Pipeline, state processingCandidate, reference string) string {
 	t.Helper()
 	scope, ok := p.groundingScopeDigest(state)
@@ -218,16 +333,7 @@ func TestRetainedGroundingEvidenceChildResumesThroughNormalQueue(t *testing.T) {
 			}
 			// Ownership exclusions need only the genuine parent/child. Add the
 			// large held queue once for the positive cold-restart delivery path.
-			fixture := newPipeline()
-			var heldQueue []storage.IngestionCandidate
-			for i := 0; i < 4000; i++ {
-				item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
-				if err := fixture.saveCandidate(fixture.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
-					t.Fatal(err)
-				}
-				payload, _ := json.Marshal(item)
-				heldQueue = append(heldQueue, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
-			}
+			heldQueue := seedPaidResumeEditorialHolds(t, path, newPipeline())
 			if err := db.CommitIngestion("", time.Time{}, heldQueue); err != nil {
 				t.Fatal(err)
 			}
@@ -438,15 +544,7 @@ func TestPaidGroundingResumesThroughIngestionAheadOfEditorialHolds(t *testing.T)
 			}}
 			cfg := Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 1, RetryBackoff: time.Hour}
 			p := New(cfg)
-			var queued []storage.IngestionCandidate
-			for i := 0; i < 4000; i++ {
-				item := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
-				if err := p.saveCandidate(p.processingInputKey(item), processingCandidate{Item: item, ReviewHold: true}, time.Time{}); err != nil {
-					t.Fatal(err)
-				}
-				payload, _ := json.Marshal(item)
-				queued = append(queued, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
-			}
+			queued := seedPaidResumeEditorialHolds(t, path, p)
 			target := structuredWaveCandidate(t, p, "zz:paid", "Harbor")
 			payload, _ := json.Marshal(target)
 			queued = append(queued, storage.IngestionCandidate{SourceID: target.SourceID, Source: target.Source, Revision: target.ContentRevision(), Payload: string(payload)})
@@ -748,15 +846,7 @@ func TestReviewColdRestartSchedulesPaidCVEPrimaryEvidence(t *testing.T) {
 	}
 	retainGroundingManifest(t, db, warm, state, "projects/p/locations/eu/batchPredictionJobs/paid")
 	before, _, _ := pendingCheckpoint(t, db, item.SourceID)
-	var queued []storage.IngestionCandidate
-	for i := 0; i < 4000; i++ {
-		held := scraper.RawItem{SourceID: fmt.Sprintf("hold:%04d", i), Source: "cisa", Enriched: true}
-		if err := warm.saveCandidate(warm.processingInputKey(held), processingCandidate{Item: held, ReviewHold: true}, time.Time{}); err != nil {
-			t.Fatal(err)
-		}
-		payload, _ := json.Marshal(held)
-		queued = append(queued, storage.IngestionCandidate{SourceID: held.SourceID, Source: held.Source, Revision: held.ContentRevision(), Payload: string(payload)})
-	}
+	queued := seedPaidResumeEditorialHolds(t, path, warm)
 	payload, _ := json.Marshal(item)
 	queued = append(queued, storage.IngestionCandidate{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)})
 	if err := db.CommitIngestion("", time.Time{}, queued); err != nil {

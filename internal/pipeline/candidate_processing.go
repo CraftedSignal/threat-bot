@@ -58,7 +58,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		state.EvidenceKey = p.processingKey(state.Item)
 	}
 	priorDoS := state
-	if state.GroundingFailure != nil {
+	if state.GroundingFailure != nil && state.GroundingContractRecovery == nil {
 		if err := p.db.ClearGroundingAttempts(state.Item.SourceID); err != nil {
 			return err
 		}
@@ -309,6 +309,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	var attempts int
 	if resumeGroundingRound {
 		attempts = state.GroundingAttemptCount
+	} else if state.GroundingContractRecovery != nil {
+		var reserved bool
+		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
+		if err == nil && !reserved {
+			state.GroundingAttemptCount = attempts
+			if err := p.saveCandidate(key, state, time.Now().Add(p.contractRecoveryDelay(attempts))); err != nil {
+				return err
+			}
+			return p.completeCandidateSourceReview(key, state, storage.SourceReviewGrounding, storage.SourceReviewOpen)
+		}
 	} else if staleRecheck && len(state.Issues) == 0 {
 		var reserved bool
 		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
@@ -330,17 +340,27 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: p.maxGroundingAttempts, Issues: []string{"grounding retry budget exhausted"}})
 	}
 	retryDelay := p.groundingRetryDelay(attempts)
+	if state.GroundingContractRecovery != nil {
+		retryDelay = p.contractRecoveryDelay(attempts)
+	}
 	state.GroundingAttemptCount = attempts
 	reservationToken := ""
 	groundingRoundComplete := false
 	groundingDispatchStage := ""
-	if p.admission != nil || resumeGroundingRound || llm.StructuredBatchActive(ctx) {
+	if p.admission != nil || resumeGroundingRound || llm.StructuredBatchActive(ctx) || state.GroundingContractRecovery != nil {
 		reservationToken, err = p.db.GroundingAttemptToken(item.SourceID, attempts)
 		if err != nil {
 			return err
 		}
 		if reservationToken == "" {
 			return durableGroundingHoldError{err: fmt.Errorf("grounding reservation changed before dispatch; candidate retained for review")}
+		}
+		if state.GroundingContractRecovery != nil {
+			recovery := state.GroundingContractRecovery
+			if recovery.Version != contractRecoveryVersion || resumeGroundingRound && (recovery.Round != attempts || recovery.Token != reservationToken) {
+				return durableGroundingHoldError{err: fmt.Errorf("grounding recovery round changed; retaining work")}
+			}
+			recovery.Round, recovery.Token = attempts, reservationToken
 		}
 		// A resumed cached artifact can be consumed before its verdict is saved.
 		// Keep the durable token/stage through every pre-call checkpoint write.
@@ -375,7 +395,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		// A definite failure consumes the reserved round. Persist that transition
 		// before unavailable accounting/quarantine so online failures cannot keep
 		// reusing one round forever. A failed write retains the old exact identity.
-		if groundingConsumed && state.GroundingFailure == nil {
+		if groundingConsumed && state.GroundingFailure == nil && state.GroundingAcceptedDigest == "" {
 			if saveErr := p.saveCandidate(key, state, time.Now().Add(retryDelay)); saveErr != nil {
 				resultErr = errors.Join(resultErr, fmt.Errorf("saving consumed grounding reservation: %w", saveErr))
 				return
@@ -386,6 +406,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		_ = p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "unavailable")
 		if attempts >= p.maxGroundingAttempts {
+			if state.GroundingContractRecovery != nil {
+				resultErr = p.completeCandidateSourceReview(key, state, storage.SourceReviewGrounding, storage.SourceReviewOpen)
+				return
+			}
 			if staleRecheck {
 				resultErr = holdStaleRecheck()
 				return

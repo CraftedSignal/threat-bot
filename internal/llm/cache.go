@@ -30,6 +30,14 @@ type CacheInsertStore interface {
 // Validation runs on fresh decoded data before it reaches callers or durable cache.
 type ValidatedResponse interface{ ValidateLLMResponse() error }
 
+type groundingRecoveryCacheKey struct{}
+
+// WithGroundingRecoveryRound isolates only independent review during one
+// already reserved contract-recovery round. It never changes model text.
+func WithGroundingRecoveryRound(ctx context.Context, round string) context.Context {
+	return context.WithValue(ctx, groundingRecoveryCacheKey{}, round)
+}
+
 type cachedClient struct {
 	inner  Client
 	model  string
@@ -94,7 +102,11 @@ func cachedStructuredRequestKey(ctx context.Context, model, prompt, system strin
 	if callMetadata(ctx).Stage == GroundingReviewStage {
 		// Keep existing assembly identities unchanged and isolate the new
 		// adjudication role even when every wire input happens to be identical.
-		digest := sha256.Sum256([]byte(GroundingReviewStage + "\x00" + key))
+		namespace := GroundingReviewStage
+		if round, _ := ctx.Value(groundingRecoveryCacheKey{}).(string); round != "" {
+			namespace += "\x00contract-recovery-v1\x00" + round
+		}
+		digest := sha256.Sum256([]byte(namespace + "\x00" + key))
 		return hex.EncodeToString(digest[:])
 	}
 	return key

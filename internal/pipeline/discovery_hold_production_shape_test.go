@@ -72,9 +72,7 @@ func TestDiscoveryHoldDiagnosisContainsOnlyChangeCategories(t *testing.T) {
 	var logs bytes.Buffer
 	c := &claimRetryLLM{}
 	cfg := Config{DB: db, LLMClient: c, QualityThreshold: 1, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
-	if err := New(cfg).Process(context.Background(), []scraper.RawItem{item}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacyUnsupportedClaim(t, New(cfg), item)
 	logs.Reset()
 	item.Content = strings.Repeat("second-sensitive-source-content ", 20)
 	item.Discovery.DiscoveryURL = "https://example.test/second-secret"
@@ -119,9 +117,7 @@ func TestDiscoveryHoldDiagnosisPolicyAndCheckpointMismatch(t *testing.T) {
 			var logs bytes.Buffer
 			c := &claimRetryLLM{}
 			cfg := Config{DB: db, LLMClient: c, QualityThreshold: 1, ProcessingPolicy: "original", Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
-			if err := New(cfg).Process(context.Background(), []scraper.RawItem{item}); err != nil {
-				t.Fatal(err)
-			}
+			seedLegacyUnsupportedClaim(t, New(cfg), item)
 			logs.Reset()
 			item.Discovery.DiscoveryURL = "https://example.test/second"
 			if mode == "policy" {
@@ -171,9 +167,7 @@ func TestDiscoveryHoldDiagnosisRequestIdentityMismatch(t *testing.T) {
 	var logs bytes.Buffer
 	c := &claimRetryLLM{}
 	cfg := Config{DB: db, LLMClient: c, QualityThreshold: 1, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
-	if err := New(cfg).Process(context.Background(), []scraper.RawItem{item}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacyUnsupportedClaim(t, New(cfg), item)
 	cp, err := db.GetProcessingCheckpoint(item.SourceID)
 	if err != nil || cp == nil {
 		t.Fatal("missing checkpoint")
@@ -230,9 +224,7 @@ func TestDiscoveryHoldDiagnosisSourceIDCannotLeak(t *testing.T) {
 	var logs bytes.Buffer
 	c := &claimRetryLLM{}
 	cfg := Config{DB: db, LLMClient: c, QualityThreshold: 1, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
-	if err := New(cfg).Process(context.Background(), []scraper.RawItem{item}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacyUnsupportedClaim(t, New(cfg), item)
 	logs.Reset()
 	item.Content += " Changed source evidence."
 	if err := New(cfg).Process(context.Background(), []scraper.RawItem{item}); err != nil {

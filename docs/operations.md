@@ -34,8 +34,11 @@ Pending paid checkpoints receive an immediate due-retry marker when their
 processing chunk exits, after its grouped resumption waves. Waiting for an
 existing provider job does not spend another grounding attempt or receive the
 failure backoff. Due retries retain their existing bounded queue share. Ordinary rotation may
-revisit editorial and evidence holds, but unchanged-context holds do not
-automatically resolve and can remain indefinitely. `checkpointed` alone does
+revisit editorial holds, but those holds do not automatically resolve. Typed
+grounding evidence-contract failures instead retain their paid candidate and
+use bounded recovery with a positive deadline and the existing grounding budget.
+A pending round retains its paid association across restart; recovery does not
+repeat quality scoring, extraction or assembly. `checkpointed` alone does
 not guarantee queued progress. Inspect `checkpoint_statuses` for the recorded
 disposition and `checkpoint_statuses_partial` for incomplete displayed details;
 these fields do not establish current policy/evidence compatibility or a remote
@@ -94,7 +97,7 @@ For publishing failures, retain the database/outbox and inspect the configured b
 
 A completed negative merge assessment retains the source and its selected extraction as an editorial hold. It leaves the canonical draft and publication state unchanged. Identical evidence, processing policy and semantic target do not repeat model calls or warning logs, including after restart. Review the evidence and related draft before making a correction. Changed evidence or policy, or a meaningful change to the target's identity, narrative, accepted claims or status, permits reassessment; polling timestamps and publication bookkeeping alone do not.
 
-Assessment failures retain their error, saved extraction and retry deadline. Retries use the configured grounding backoff and attempt limit; reaching the limit retains the work for review. Preserve this state during recovery instead of repeatedly deleting checkpoints or replaying unchanged inputs to force another paid attempt. See [brief safeguards](brief-quality-safeguards.md) for the evidence and retry boundaries.
+Assessment failures retain their error, saved extraction and retry deadline. Contract-recovery retries use the configured grounding backoff and attempt limit, with a positive one-minute floor when delays are disabled; reaching the limit atomically retains the candidate as an open durable source review and completes only that source revision. A valid unsupported discovery claim is completed as a source-specific negative assessment instead of rotating indefinitely. Preserve this state during recovery instead of repeatedly deleting checkpoints or replaying unchanged inputs to force another paid attempt. See [brief safeguards](brief-quality-safeguards.md) for the evidence and retry boundaries.
 
 A restore drill should show that an existing draft and pending publication state survive restart without sending anything to the production feed. Production rollout and restore approval are separate from building or releasing the application. See [commands](commands.md), [security model](security-model.md), and [releases](releases.md).
 
@@ -103,3 +106,11 @@ A restore drill should show that an existing draft and pending publication state
 The executable, module, configuration environment variable, and source repository use `threat-bot`. Existing SQLite publication receipts retain their original `ti-bot-draft-publication-v1` comment marker so both this version and the previous deployed version can recover them. It is a persisted compatibility identifier, not an application setting; do not rewrite it in a database. Restores and image rollbacks still require the schema and configuration checks described above.
 
 Durable structured-request keys also retain their established `ti-bot-json-v2` namespace. Batch recovery recognizes both the old and current job display-name prefixes. These compatibility identifiers prevent completed or uncertain paid work from being submitted again during the rename; they are not branding or configuration choices. Inspect state with `efficiency`; use its explicit recovery flags only after reviewing the retained job reference.
+
+## Durable source reviews
+
+Use `sources review list`, `sources review show --out NEW_PRIVATE_DIR REVIEW_ID`, and the default preview of `sources review resolve REVIEW_ID` to inspect an exhausted technical assessment. The list is paged without an age limit; a coverage alert still follows its configured news window and source-count rules. Its silence is not proof that the operator queue is empty or that an article was published. Exported candidate/source/checker material is private and is not validated evidence merely because it was retained.
+
+Resolve only the exact assessment after human review, with the displayed SHA256, operator, reason and a new private receipt directory. Files and directory entries are synced before any database write. The database decision is append-only, and the original source assessment cannot be rewritten or deleted. A later source revision creates a different assessment and cannot erase an open one. No quarantine mirror or seven-day replay copy owns this evidence. Existing source/merge editorial holds are unchanged and are not converted automatically.
+
+A completed negative source revision follows ordinary seen-state semantics. A changed delivered source/input/evidence revision can progress separately; unchanged input is not periodically refetched for external-only changes or retried on a release/model change. Deliberate reassessment remains an explicit operator replay, which can incur model cost. Do not replay merely to clear the coverage alert, treat invalid checker metadata as a factual rejection, or bypass accepted-grounding and normal draft review/publication gates.

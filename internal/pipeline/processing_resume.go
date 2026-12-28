@@ -72,15 +72,16 @@ type processingCandidate struct {
 	MergeDraftID              string
 	MergeTargetKey            string
 	// Bump the digest contract whenever merge grounding transport or validation changes.
-	MergeRejectedDigest     string            `yaml:",omitempty"`
-	MergeOriginalExtraction *ExtractionResult `yaml:",omitempty"`
-	MergeReviewEvidence     string            `yaml:",omitempty"`
-	MergeReviewDuplicate    string            `yaml:",omitempty"`
-	MergeAttempts           int
-	GroundingFailure        *processingGroundingFailure
-	ClaimAssessment         *processingClaimAssessment
-	RefreshRetries          map[string]time.Time
-	RefreshRetryAttempts    map[string]int
+	MergeRejectedDigest       string            `yaml:",omitempty"`
+	MergeOriginalExtraction   *ExtractionResult `yaml:",omitempty"`
+	MergeReviewEvidence       string            `yaml:",omitempty"`
+	MergeReviewDuplicate      string            `yaml:",omitempty"`
+	MergeAttempts             int
+	GroundingContractRecovery *groundingContractRecovery `yaml:",omitempty"`
+	GroundingFailure          *processingGroundingFailure
+	ClaimAssessment           *processingClaimAssessment
+	RefreshRetries            map[string]time.Time
+	RefreshRetryAttempts      map[string]int
 	// PinnedInput is the evidence revision of the source input for which Item
 	// holds a complete refresh. That evidence is reused until the source input
 	// itself changes. Empty means incomplete or written before pinning existed.
@@ -103,6 +104,7 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.GroundingIssueHistory = nil
 	s.GroundingRepairedIssues = nil
 	s.GroundingAttemptCount = 0
+	s.GroundingContractRecovery = nil
 	s.clearDeferredGrounding()
 	s.GroundingRecheckFailed = false
 	s.SploitusPoCRecheckPending = false
@@ -340,6 +342,8 @@ type processingGroundingFailure struct {
 	ContextDigest  string
 	EvidenceDigest string
 	Detail         string
+	Reason         string `yaml:",omitempty"`
+	Subcode        string `yaml:",omitempty"`
 }
 
 // durableGroundingHoldError marks an item that was safely retained for
@@ -373,9 +377,13 @@ func (p *Pipeline) currentCandidateItem(s processingCandidate) (scraper.RawItem,
 	if p.processingKey(s.Item) == s.EvidenceKey {
 		return s.Item, true
 	}
-	item := s.Item
-	// nilEmptyCollections traverses pointers. Copy them so the comparison does
-	// not mutate the source item shared by the candidate and caller.
+	item := durableEvidenceItem(s.Item)
+	return item, p.processingKey(item) == s.EvidenceKey
+}
+
+// durableEvidenceItem restores the nil/empty representation lost in YAML,
+// without mutating pointer-bearing source evidence shared with the caller.
+func durableEvidenceItem(item scraper.RawItem) scraper.RawItem {
 	if item.Discovery != nil {
 		discovery := *item.Discovery
 		item.Discovery = &discovery
@@ -385,7 +393,7 @@ func (p *Pipeline) currentCandidateItem(s processingCandidate) (scraper.RawItem,
 		item.SigmaRule = &rule
 	}
 	nilEmptyCollections(reflect.ValueOf(&item).Elem())
-	return item, p.processingKey(item) == s.EvidenceKey
+	return item
 }
 
 func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
@@ -444,6 +452,17 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 	scope, ok := p.groundingScopeDigest(*state)
 	if !ok {
 		return nil, durableGroundingHoldError{err: fmt.Errorf("deferred grounding checker input changed; candidate retained for review")}
+	}
+	if state.GroundingContractRecovery != nil {
+		recovery := state.GroundingContractRecovery
+		if recovery.Version != contractRecoveryVersion || recovery.Token != token || recovery.Round != state.GroundingAttemptCount || token == "" {
+			return nil, durableGroundingHoldError{err: fmt.Errorf("grounding recovery reservation changed; retaining work")}
+		}
+		ctx = llm.WithGroundingRecoveryRound(ctx, token)
+		state.GroundingDeferredReservation, state.GroundingDeferredStage = token, stage
+		if err := p.saveCandidate(p.processingInputKey(state.Item), *state, time.Now().Add(p.contractRecoveryDelay(state.GroundingAttemptCount))); err != nil {
+			return nil, err
+		}
 	}
 	ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
 	return p.groundingCheckerFor(state).Check(ctx, state.Item.Title,
@@ -567,10 +586,11 @@ func (p *Pipeline) holdGroundingContractFailure(key string, state *processingCan
 	if state.EvidenceKey == "" {
 		state.EvidenceKey = p.processingKey(state.Item)
 	}
-	state.GroundingFailure = &processingGroundingFailure{Kind: failure.FailureKind(), RequestDigest: failure.RequestDigest(), Detail: failure.Error()}
+	state.GroundingFailure = &processingGroundingFailure{Kind: failure.FailureKind(), RequestDigest: failure.RequestDigest(), Detail: failure.Error(), Reason: failure.ReasonCode(), Subcode: failure.EvidenceDetailCode()}
 	state.GroundingFailure.EvidenceDigest = p.groundingFailureEvidenceDigest(*state)
 	state.GroundingFailure.ContextDigest = p.groundingFailureContextDigest(*state)
-	if saveErr := p.saveCandidate(key, *state, time.Time{}); saveErr != nil {
+	state.GroundingContractRecovery = &groundingContractRecovery{Version: contractRecoveryVersion, ContextDigest: state.GroundingFailure.ContextDigest, Failure: state.GroundingFailure}
+	if saveErr := p.saveCandidate(key, *state, time.Now().Add(p.contractRecoveryDelay(state.GroundingAttemptCount))); saveErr != nil {
 		return fmt.Errorf("saving grounding contract hold: %w", errors.Join(err, saveErr))
 	}
 	if failure.ReasonCode() == "invalid_corrected_evidence" {

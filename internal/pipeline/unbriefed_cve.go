@@ -95,6 +95,7 @@ type UnbriefedCVE struct {
 	heldDrafts    []string
 	// Diagnostics cover only checkpointed items among the displayed IDs.
 	// The complete coarse count remains in states; no payload is retained.
+	sourceReviewIDs    []string
 	checkpointCount    int
 	checkpointIDs      []checkpointIdentity
 	checkpointStatuses []recordedCheckpointStatus
@@ -142,6 +143,9 @@ func (c UnbriefedCVE) Fields() []any {
 		"source_item_ids", strings.Join(c.itemIDs, ","),
 		"public_exploit", c.publicExploit,
 	}
+	if len(c.sourceReviewIDs) > 0 {
+		fields = append(fields, "source_review_ids", strings.Join(c.sourceReviewIDs, ","))
+	}
 	if c.checkpointCount > 0 {
 		statuses := c.checkpointStatuses
 		if statuses == nil {
@@ -174,6 +178,7 @@ type evidenceItem struct {
 	source, state  string
 	stateAt, first time.Time
 	cves           []string
+	sourceReviewID string
 }
 
 func (it *evidenceItem) observe(row storage.EvidenceRow, cves []string) {
@@ -246,6 +251,34 @@ func (m *UnbriefedCVEMonitor) qualifying(ctx context.Context, now time.Time, dra
 			items[row.SourceID] = it
 		}
 		it.observe(row, cves)
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	err = m.db.StreamSourceReviewEvidence(now.Add(-cfg.Window), func(r storage.SourceReview, body storage.SourceReviewPayload) error {
+		it := items[r.SourceID]
+		if it == nil || it.source != r.Source || (it.state != storage.EvidenceSeen && it.sourceReviewID == "") {
+			return ctx.Err()
+		}
+		item, err := sourceReviewEvidenceItem(r, body)
+		if err != nil {
+			return err
+		}
+		for _, cve := range subjectCVEs(item) {
+			// Regexp matches can share the archived body; retain only the ID.
+			it.cves = appendUniqueString(it.cves, strings.Clone(cve))
+		}
+		if r.ObservedAt.Before(it.first) {
+			it.first = r.ObservedAt
+		}
+		if r.Disposition == storage.SourceReviewOpen {
+			if it.sourceReviewID == "" {
+				it.state, it.stateAt, it.sourceReviewID = storage.EvidenceQuarantined, r.ObservedAt, r.ID
+			} else if r.ObservedAt.Before(it.stateAt) {
+				it.stateAt = r.ObservedAt
+			}
+		}
 		return ctx.Err()
 	})
 	if err != nil {
@@ -348,6 +381,11 @@ func (m *UnbriefedCVEMonitor) assess(cve string, ids []string, items map[string]
 	c.states = stateCounts(counts)
 	c.ids = pickItemIDs(ids, items, len(ids))
 	c.itemIDs = c.ids[:min(len(c.ids), unbriefedCVEMaxItemIDs)]
+	for _, id := range c.itemIDs {
+		if reviewID := items[id].sourceReviewID; reviewID != "" {
+			c.sourceReviewIDs = append(c.sourceReviewIDs, reviewID)
+		}
+	}
 	c.checkpointCount = counts[storage.EvidenceCheckpointed]
 	for _, id := range c.itemIDs {
 		if items[id].state == storage.EvidenceCheckpointed {

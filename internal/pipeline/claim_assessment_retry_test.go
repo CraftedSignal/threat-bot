@@ -94,14 +94,14 @@ func TestDiscoveryClaimRequestSurvivesCheckpointSerialization(t *testing.T) {
 	}
 }
 
-func assertClaimUnconsumed(t *testing.T, db *storage.DB, item scraper.RawItem, pub *shutdownTestPublisher) {
+func assertClaimCompleted(t *testing.T, db *storage.DB, item scraper.RawItem, pub *shutdownTestPublisher) {
 	t.Helper()
-	if seen, err := db.HasSeen(item.SourceID); err != nil || seen {
-		t.Fatalf("held claim consumed: seen=%v err=%v", seen, err)
+	if seen, err := db.HasSeen(item.SourceID); err != nil || !seen {
+		t.Fatalf("negative source revision not completed: seen=%v err=%v", seen, err)
 	}
 	queued, err := db.NextIngestionCandidates(10)
-	if err != nil || len(queued) != 1 {
-		t.Fatalf("held claim queue removed: count=%d err=%v", len(queued), err)
+	if err != nil || len(queued) != 0 {
+		t.Fatalf("completed negative source remains queued: count=%d err=%v", len(queued), err)
 	}
 	if pub.publishes != 0 {
 		t.Fatalf("unsupported claim published %d times", pub.publishes)
@@ -125,10 +125,14 @@ func TestDiscoveryClaimRejectionSurvivesRedeliveryAndDatabaseRestart(t *testing.
 	for delivery := range 3 {
 		p := New(Config{DB: db, LLMClient: client, Publisher: pub, AutoPublish: true, QualityThreshold: 1, ProcessingPolicy: "provider/region/main/fast/repair", Logger: quietLogger()})
 		item.UpdatedAt = time.Unix(int64(delivery+1), 0)
+		delivered, _ := json.Marshal(item)
+		if err := db.CommitIngestion(item.Source, time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(delivered)}}); err != nil {
+			t.Fatal(err)
+		}
 		if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 			t.Fatal(err)
 		}
-		assertClaimUnconsumed(t, db, item, pub)
+		assertClaimCompleted(t, db, item, pub)
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -141,8 +145,8 @@ func TestDiscoveryClaimRejectionSurvivesRedeliveryAndDatabaseRestart(t *testing.
 	if client.checks != 1 || client.extractions != 1 || client.qualities != 1 || client.assemblies != 0 {
 		t.Fatalf("unchanged rejected claim purchased repeated work: checks=%d extraction=%d quality=%d assembly=%d", client.checks, client.extractions, client.qualities, client.assemblies)
 	}
-	if checkpoint, err := db.GetProcessingCheckpoint(item.SourceID); err != nil || checkpoint == nil {
-		t.Fatalf("rejected claim has no durable assessment: checkpoint=%v err=%v", checkpoint, err)
+	if checkpoint, err := db.GetProcessingCheckpoint(item.SourceID); err != nil || checkpoint != nil {
+		t.Fatalf("completed negative claim retains active checkpoint: checkpoint=%v err=%v", checkpoint, err)
 	}
 }
 
@@ -156,7 +160,7 @@ func TestDiscoveryClaimSemanticChangesRetryFactualAssessment(t *testing.T) {
 				item.Content = strings.Repeat("A synthetic source observation. ", 3000) + "old"
 			}
 			cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, ProcessingPolicy: "provider/model-v1", Logger: quietLogger()}
-			_ = New(cfg).Process(context.Background(), []scraper.RawItem{item})
+			seedLegacyUnsupportedClaim(t, New(cfg), item)
 			switch change {
 			case "source":
 				item.Content += " Actual new evidence changes the reported impact."
@@ -214,7 +218,7 @@ func TestDiscoveryClaimRefreshesActualEvidenceAndPreservesHoldDuringOutage(t *te
 	provider := &claimRetrySocialProvider{content: "Initial researcher source observations."}
 	client := &claimRetryLLM{}
 	cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, SocialProvider: provider, Logger: quietLogger()}
-	_ = New(cfg).Process(context.Background(), []scraper.RawItem{item})
+	seedLegacyUnsupportedClaim(t, New(cfg), item)
 	provider.fail = true
 	_ = New(cfg).Process(context.Background(), []scraper.RawItem{item})
 	if client.checks != 1 {
@@ -222,6 +226,8 @@ func TestDiscoveryClaimRefreshesActualEvidenceAndPreservesHoldDuringOutage(t *te
 	}
 	provider.fail = false
 	provider.content = "Researcher corrects the actual source evidence and scope."
+	item.Content += " Revised delivered source evidence."
+	item.Revision = ""
 	for range 3 {
 		_ = New(cfg).Process(context.Background(), []scraper.RawItem{item})
 	}
@@ -251,6 +257,8 @@ func TestDiscoveryClaimSearchQueryChangeDoesNotRepeatInference(t *testing.T) {
 		t.Fatalf("search provenance change repeated paid work: checks=%d quality=%d extraction=%d assembly=%d", client.checks, client.qualities, client.extractions, client.assemblies)
 	}
 	provider.content = "Researcher corrects the actual source evidence and scope."
+	item.Content += " Revised delivered source evidence."
+	item.Revision = ""
 	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 		t.Fatal(err)
 	}
@@ -269,9 +277,7 @@ func TestDiscoveryClaimSearchQueryChangeDoesNotTrustMismatchedCheckpoint(t *test
 	provider := &claimRetrySocialProvider{content: "Initial researcher source observations."}
 	client := &claimRetryLLM{}
 	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, SocialProvider: provider, Logger: quietLogger()})
-	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
-		t.Fatal(err)
-	}
+	seedLegacyUnsupportedClaim(t, p, item)
 	cp, err := db.GetProcessingCheckpoint(item.SourceID)
 	if err != nil || cp == nil {
 		t.Fatalf("missing checkpoint: %v", err)
@@ -430,7 +436,7 @@ func TestDiscoveryClaimUnknownStageNeverEntersBriefValidator(t *testing.T) {
 	defer db.Close()
 	client, item := &claimRetryLLM{}, claimRetryItem()
 	cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, Logger: quietLogger()}
-	_ = New(cfg).Process(context.Background(), []scraper.RawItem{item})
+	seedLegacyUnsupportedClaim(t, New(cfg), item)
 	cp, err := db.GetProcessingCheckpoint(item.SourceID)
 	if err != nil || cp == nil {
 		t.Fatal("no initial checkpoint")
@@ -486,5 +492,41 @@ func TestDiscoveryClaimProviderFailureBacksOffAndRecovers(t *testing.T) {
 	}
 	if client.assemblies != 0 {
 		t.Fatal("below-gate rumour assembled")
+	}
+}
+
+// A real pre-release negative checkpoint: canonical extraction, source refresh
+// and claim checker all run, but this fixture deliberately retains the old CP.
+func seedLegacyUnsupportedClaim(t *testing.T, p *Pipeline, item scraper.RawItem) {
+	t.Helper()
+	item.Revision = item.ContentRevision()
+	pinned := item.EvidenceRevision()
+	refreshed, err := p.refreshSourceEvidence(context.Background(), item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var q QualityScore
+	if err := p.llmClient.GenerateJSON(context.Background(), "", qualitySystemPrompt, &q); err != nil {
+		t.Fatal(err)
+	}
+	var ex ExtractionResult
+	if err := p.llmClient.GenerateJSON(context.Background(), "", extractionSystemPrompt, &ex); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := canonicalDiscoveryClaimExtraction(&ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta, err := p.grounding.CheckMergeDelta(context.Background(), refreshed, canonical)
+	if err != nil || delta.Grounded {
+		t.Fatal("legacy fixture must be a typed negative", err)
+	}
+	digest, err := p.discoveryClaimRequestDigest(refreshed, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := processingCandidate{Stage: discoveryClaimStage, Item: refreshed, Extraction: canonical, PolicyKey: p.processingPolicyKey(), EvidenceKey: p.processingKey(refreshed), PinnedInput: pinned, Issues: delta.Issues, ClaimAssessment: &processingClaimAssessment{RequestDigest: digest, Outcome: "unsupported", Attempts: 1}}
+	if err := p.saveCandidate(p.processingInputKey(item), state, time.Time{}); err != nil {
+		t.Fatal(err)
 	}
 }

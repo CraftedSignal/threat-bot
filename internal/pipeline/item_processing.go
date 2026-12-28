@@ -281,17 +281,23 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 	}
 	p.decisions.record(outcomeProcessed)
 	p.logger.Info("processing item", "source_id", item.SourceID, "source", item.Source, "title", item.Title)
+	reviewBinding, err := p.currentDiscoveryReview(item)
+	if err != nil {
+		return err
+	}
 	var sourceRefreshErr error
 	item, sourceRefreshErr = p.refreshSourceEvidence(ctx, item)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	pinnedInput := ""
 	if sourceRefreshErr == nil {
 		pinnedInput = inputEvidence
 	}
+	if reused, err := p.completedDiscoveryEvidence(item, reviewBinding, sourceRefreshErr == nil); reused || err != nil {
+		return err
+	}
 	if sourceRefreshErr == nil {
-		item, err = p.completedDiscoveryEvidence(item)
-		if err != nil {
-			return err
-		}
 		unchanged, err := p.db.SeenEvidenceMatches(item.SourceID, item.EvidenceRevision())
 		if err != nil {
 			return err

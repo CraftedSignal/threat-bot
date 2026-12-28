@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	SourceReviewVersion    = 1
-	SourceReviewMaxPayload = 2 << 20
-	SourceReviewGrounding  = "grounding_contract"
-	SourceReviewDiscovery  = "discovery_claim"
-	SourceReviewOpen       = "open_technical"
-	SourceReviewNegative   = "completed_source_negative"
-	SourceReviewClosed     = "operator_closed"
-	sourceReviewDecision   = "source_not_actionable"
+	SourceReviewVersion           = 1
+	SourceReviewMaxPayload        = 2 << 20
+	SourceReviewGrounding         = "grounding_contract"
+	SourceReviewDiscovery         = "discovery_claim"
+	SourceReviewOpen              = "open_technical"
+	SourceReviewNegative          = "completed_source_negative"
+	SourceReviewClosed            = "operator_closed"
+	SourceReviewContextIncomplete = "discovery_context_incomplete"
+	sourceReviewDecision          = "source_not_actionable"
 )
 
 // SourceReviewPayload is a private, versioned archive, never validated grounding
@@ -88,7 +89,10 @@ func migrateSourceReviews(db *sql.DB) error {
  CREATE TRIGGER IF NOT EXISTS source_review_decisions_no_update BEFORE UPDATE ON source_review_decisions BEGIN SELECT RAISE(ABORT,'source review decisions are append-only'); END;
  CREATE TRIGGER IF NOT EXISTS source_review_decisions_no_delete BEFORE DELETE ON source_review_decisions BEGIN SELECT RAISE(ABORT,'source review decisions are append-only'); END;
  `)
-	return err
+	if err != nil {
+		return err
+	}
+	return migrateSourceReviewAliases(db)
 }
 
 func DecodeSourceReview(r SourceReview) (SourceReviewPayload, error) {
@@ -112,9 +116,12 @@ func DecodeSourceReview(r SourceReview) (SourceReviewPayload, error) {
 		return p, fmt.Errorf("source review disposition is unknown")
 	}
 	switch p.Reason {
-	case "unknown", "checker_metadata_unusable", "source_claim_unsupported":
+	case "unknown", "checker_metadata_unusable", "source_claim_unsupported", SourceReviewContextIncomplete:
 	default:
 		return p, fmt.Errorf("source review reason is unknown")
+	}
+	if p.Reason == SourceReviewContextIncomplete && (r.Kind != SourceReviewDiscovery || r.Disposition == SourceReviewNegative) {
+		return p, fmt.Errorf("incomplete context requires a technical discovery review")
 	}
 	if p.Subcode != "unknown" {
 		return p, fmt.Errorf("source review subcode is unknown")
@@ -174,10 +181,21 @@ func (d *DB) CompleteSourceReview(r SourceReview, cp ProcessingCheckpoint, title
 	if err := completeSeenRevision(tx, r.SourceID, r.Source, title, r.Revision, evidenceKey); err != nil {
 		return err
 	}
+	if err := setSourceReviewSeenAt(tx, r.SourceID, r.ObservedAt.UTC()); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM grounding_attempts WHERE source_id=?`, r.SourceID); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Review completion preserves the original observation, rather than renewing
+// news coverage. Initial handoff uses the native time.Time storage encoding;
+// canonical reuse restores its exact CAS-captured SQL representation.
+func setSourceReviewSeenAt(tx *sql.Tx, sourceID string, seenAt any) error {
+	_, err := tx.Exec(`UPDATE seen_items SET seen_at=? WHERE source_id=?`, seenAt, sourceID)
+	return err
 }
 
 const sourceReviewColumns = `id,source_id,source,revision,input_key,attempt_id,payload,payload_sha256,kind,disposition,evidence_key,observed_at,created_at,resolved_at`
@@ -257,10 +275,14 @@ func (d *DB) LatestNegativeSourceReview(id string) (*SourceReview, error) {
 // membership; only an open technical review is actionable. A payload outlives
 // neither its callback nor the bounded row iteration. fn must not use the DB.
 func (d *DB) StreamSourceReviewEvidence(since time.Time, fn func(SourceReview, SourceReviewPayload) error) error {
+	if err := d.validateCurrentSourceReviewAliases(); err != nil {
+		return err
+	}
 	columns := "r." + strings.ReplaceAll(sourceReviewColumns, ",", ",r.")
 	rows, err := d.db.Query(`SELECT `+columns+` FROM source_reviews r
  JOIN seen_items s USING(source_id) JOIN seen_revisions v USING(source_id) JOIN seen_evidence e USING(source_id)
- WHERE s.source=r.source AND v.revision=r.revision AND e.evidence_key=r.evidence_key AND s.seen_at>=?
+ WHERE s.source=r.source AND e.evidence_key=r.evidence_key AND (v.revision=r.revision OR EXISTS
+ (SELECT 1 FROM source_review_aliases a WHERE a.source_id=r.source_id AND a.source=r.source AND a.revision=v.revision AND a.review_id=r.id AND a.evidence_key=r.evidence_key)) AND s.seen_at>=?
  ORDER BY r.created_at,r.id LIMIT ?`, since.UTC(), evidenceSeenLimit+1)
 	if err != nil {
 		return err

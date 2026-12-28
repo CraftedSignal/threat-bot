@@ -111,9 +111,17 @@ func (p *Pipeline) batchItemReady(ctx context.Context, item scraper.RawItem) (re
 	if _, ok, err := p.sourceRevisionTargetChecked(item); err != nil || ok {
 		return true, true, nil
 	}
-	item, _ = p.refreshSourceEvidence(ctx, item)
+	reviewBinding, err := p.currentDiscoveryReview(item)
+	if err != nil {
+		return false, false, nil
+	}
+	var refreshErr error
+	item, refreshErr = p.refreshSourceEvidence(ctx, item)
 	if ctx.Err() != nil {
 		return false, false, nil
+	}
+	if _, reusable, err := canonicalDiscoveryReviewEvidence(item, reviewBinding, refreshErr == nil); err != nil || reusable {
+		return err == nil, err == nil, nil
 	}
 	decision, _, _ := p.dedup.checkPreExtraction(item, false)
 	if decision == DedupSkip || decision == DedupNew && item.CorroborationOnly {
@@ -297,6 +305,11 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 		if _, ok, err := p.sourceRevisionTargetChecked(*item); err != nil || ok {
 			continue
 		}
+		reviewBinding, err := p.currentDiscoveryReview(*item)
+		if err != nil {
+			p.logger.Warn("checking completed discovery assessment before prefetch", "source_id", item.SourceID)
+			continue
+		}
 		refreshed, refreshErr := p.refreshSourceEvidence(ctx, *item)
 		if result, ok := ctx.Value(sourceRefreshMemoKey{}).(sourceRefreshMemo)[item.SourceID+"\x00"+item.ContentRevision()]; ok {
 			// Waiting consumption reconstructs social context from the original
@@ -304,6 +317,12 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 			*item = result.articleBase
 		}
 		item = &refreshed
+		if ctx.Err() != nil {
+			return plan
+		}
+		if _, reusable, err := canonicalDiscoveryReviewEvidence(*item, reviewBinding, refreshErr == nil); err != nil || reusable {
+			continue
+		}
 		// Match processItem's existing unchanged-evidence gate before
 		// spending on batch inference for a delivery-clock-only revision.
 		// A failed refresh is not proof of equivalence.

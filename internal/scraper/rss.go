@@ -18,6 +18,8 @@ const userAgent = "threat-bot/1.0 (threat-intelligence aggregator; +https://gith
 
 const maxHTTPErrorBodyBytes = 512
 
+const ossSecuritySourceName = "oss-security"
+
 // browserUserAgent mimics a real browser UA for feeds behind Cloudflare Bot Management,
 // which challenges or blocks non-browser UAs originating from cloud provider ASNs.
 const browserUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -147,15 +149,18 @@ func (r *RSS) Poll(ctx context.Context, since time.Time) ([]RawItem, error) {
 			duplicateBytes = len(entry.Description)
 		}
 		items = append(items, RawItem{
-			SourceID:            fmt.Sprintf("%s:%s", r.name, guid),
-			Source:              r.name,
-			Title:               entry.Title,
-			URL:                 entry.Link,
-			Content:             entry.Description + "\n\n" + entry.Content,
-			RSSDuplicateBytes:   duplicateBytes,
-			PublishedAt:         published,
-			UpdatedAt:           updated,
-			NeedsFullArticle:    r.authoritativeArticleCVEs,
+			SourceID:          fmt.Sprintf("%s:%s", r.name, guid),
+			Source:            r.name,
+			Title:             entry.Title,
+			URL:               entry.Link,
+			Content:           entry.Description + "\n\n" + entry.Content,
+			RSSDuplicateBytes: duplicateBytes,
+			PublishedAt:       published,
+			UpdatedAt:         updated,
+			// Seclists summaries can exceed the optional enrichment threshold
+			// while truncating the advisory. Fetch the message without treating
+			// every CVE in quoted mailing-list context as its subject.
+			NeedsFullArticle:    r.authoritativeArticleCVEs || r.name == ossSecuritySourceName,
 			BodyCVEsAreSubjects: r.authoritativeArticleCVEs,
 		})
 	}
@@ -303,7 +308,7 @@ func NewSecurelist() *RSS {
 // high so the LLM extractor is selective; the actionable items still
 // surface.
 func NewOSSSec() *RSS {
-	return NewRSS("oss-security", "https://seclists.org/rss/oss-sec.rss")
+	return NewRSS(ossSecuritySourceName, "https://seclists.org/rss/oss-sec.rss")
 }
 
 // WatchTowr publishes a broad threat intelligence feed with research and

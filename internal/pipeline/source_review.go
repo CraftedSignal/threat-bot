@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -37,6 +38,9 @@ func (p *Pipeline) completeCandidateSourceReview(key string, state processingCan
 	reason := "checker_metadata_unusable"
 	if kind == storage.SourceReviewDiscovery {
 		reason = "source_claim_unsupported"
+		if disposition == storage.SourceReviewOpen && state.Item.Discovery != nil && !state.Item.Discovery.ContextComplete {
+			reason = storage.SourceReviewContextIncomplete
+		}
 	}
 	body := storage.SourceReviewPayload{Version: storage.SourceReviewVersion, Kind: kind, SourceID: state.Item.SourceID, Source: state.Item.Source, Revision: state.Item.ContentRevision(), InputKey: key, AttemptID: state.AttemptID, Reason: reason, Subcode: "unknown", Candidate: expected.Payload}
 	raw, err := json.Marshal(body)
@@ -53,43 +57,106 @@ func (p *Pipeline) completeCandidateSourceReview(key string, state processingCan
 }
 
 func (p *Pipeline) completeUnsupportedSource(key string, state processingCandidate) error {
-	a := state.ClaimAssessment
-	if state.Stage != discoveryClaimStage || a == nil || a.Outcome != "unsupported" || a.Attempts < 1 || a.BatchPending || a.AcceptedDigest != "" || state.Extraction == nil || state.Extraction.ClaimAssessment == nil || state.Item.Discovery == nil || !state.Item.Discovery.ContextComplete || state.ReviewHold || state.GroundingFailure != nil || len(state.Issues) == 0 || state.PolicyKey != p.processingPolicyKey() || state.EvidenceKey != p.processingKey(state.Item) {
+	if err := p.validateUnsupportedSource(state); err != nil {
+		return err
+	}
+	disposition := storage.SourceReviewNegative
+	if !state.Item.Discovery.ContextComplete {
+		disposition = storage.SourceReviewOpen
+	}
+	return p.completeCandidateSourceReview(key, state, storage.SourceReviewDiscovery, disposition)
+}
+
+func (p *Pipeline) validateUnsupportedSource(state processingCandidate) error {
+	if err := validateUnsupportedSourceShape(state); err != nil {
+		return err
+	}
+	if state.PolicyKey != p.processingPolicyKey() || state.EvidenceKey != p.processingKey(state.Item) {
 		return fmt.Errorf("incomplete unsupported source assessment; retaining work")
 	}
 	digest, err := p.discoveryClaimRequestDigest(state.Item, state.Extraction)
 	if err != nil {
 		return err
 	}
-	if !digestPresent(a.RequestDigest) || a.RequestDigest != digest {
+	if !digestPresent(state.ClaimAssessment.RequestDigest) || state.ClaimAssessment.RequestDigest != digest {
 		return fmt.Errorf("unsupported source assessment request changed; retaining work")
 	}
-	return p.completeCandidateSourceReview(key, state, storage.SourceReviewDiscovery, storage.SourceReviewNegative)
+	return nil
+}
+
+func validateUnsupportedSourceShape(state processingCandidate) error {
+	a := state.ClaimAssessment
+	if state.Stage != discoveryClaimStage || a == nil || a.Outcome != "unsupported" || a.Attempts < 1 || a.BatchPending || a.AcceptedDigest != "" || state.Extraction == nil || state.Extraction.ClaimAssessment == nil || state.Item.Discovery == nil || state.ReviewHold || state.GroundingFailure != nil || len(state.Issues) == 0 {
+		return fmt.Errorf("incomplete unsupported source assessment; retaining work")
+	}
+	return nil
+}
+
+func (p *Pipeline) currentDiscoveryReview(item scraper.RawItem) (*storage.SourceReviewReuse, error) {
+	if item.Discovery == nil {
+		return nil, nil
+	}
+	return p.db.CurrentSourceReviewReuse(item.SourceID, item.ContentRevision())
+}
+
+func (p *Pipeline) completedDiscoveryEvidence(item scraper.RawItem, binding *storage.SourceReviewReuse, refreshed bool) (bool, error) {
+	canonical, reusable, err := canonicalDiscoveryReviewEvidence(item, binding, refreshed)
+	if err != nil || !reusable {
+		return false, err
+	}
+	return true, p.db.CompleteSourceReviewReuse(*binding, canonical.SourceID, canonical.Source, canonical.Title, canonical.ContentRevision(), canonical.EvidenceRevision())
 }
 
 // A rotating discovery query is provenance, not a new factual input. Reuse an
-// already completed negative only for identical source evidence after removing
-// that provenance. Genuine revised source content follows ordinary processing.
-func (p *Pipeline) completedDiscoveryEvidence(item scraper.RawItem) (scraper.RawItem, error) {
-	if item.Discovery == nil {
-		return item, nil
+// already completed assessment only for identical source evidence after
+// removing that provenance. Genuine revised context follows ordinary processing.
+// This proof is read-only so speculative batch planning cannot consume work.
+// Only completedDiscoveryEvidence commits its current delivery with a CAS.
+func canonicalDiscoveryReviewEvidence(item scraper.RawItem, binding *storage.SourceReviewReuse, refreshed bool) (scraper.RawItem, bool, error) {
+	if item.Discovery == nil || binding == nil {
+		return item, false, nil
 	}
-	r, err := p.db.LatestNegativeSourceReview(item.SourceID)
-	if err != nil || r == nil {
-		return item, err
-	}
-	body, err := storage.DecodeSourceReview(*r)
+	r := binding.Review
+	body, err := storage.DecodeSourceReview(r)
 	if err != nil {
-		return item, err
+		return item, false, err
+	}
+	incomplete := body.Reason == storage.SourceReviewContextIncomplete && (r.Disposition == storage.SourceReviewOpen || r.Disposition == storage.SourceReviewClosed)
+	negative := body.Reason == "source_claim_unsupported" && r.Disposition == storage.SourceReviewNegative
+	if r.Kind != storage.SourceReviewDiscovery || (!incomplete && !negative) || (!refreshed && !incomplete) {
+		return item, false, nil
 	}
 	var old processingCandidate
-	if len(body.Candidate) > storage.SourceReviewMaxPayload || yaml.Unmarshal([]byte(body.Candidate), &old) != nil || old.Item.SourceID != item.SourceID || old.Item.Source != item.Source || old.ClaimAssessment == nil || old.ClaimAssessment.Outcome != "unsupported" {
-		return item, fmt.Errorf("completed source review candidate is invalid")
+	if len(body.Candidate) > storage.SourceReviewMaxPayload || yaml.Unmarshal([]byte(body.Candidate), &old) != nil || old.Item.SourceID != item.SourceID || old.Item.Source != item.Source || old.AttemptID != r.AttemptID {
+		return item, false, fmt.Errorf("completed source review candidate is invalid")
+	}
+	old.Item, err = sourceReviewEvidenceItem(r, body)
+	if err != nil {
+		return item, false, err
+	}
+	if err := validateUnsupportedSourceShape(old); err != nil {
+		return item, false, err
+	}
+	// Creation attested to the then-current policy/request and exact checkpoint
+	// CAS. Old prompts/providers are not retained, so their fingerprints cannot
+	// be recomputed using today's configuration. The immutable archive binds
+	// these original canonical keys; it never becomes a new factual verdict.
+	for _, key := range []string{old.PolicyKey, old.EvidenceKey, r.InputKey, old.ClaimAssessment.RequestDigest} {
+		if !digestPresent(key) || key != strings.ToLower(key) {
+			return item, false, fmt.Errorf("completed source review fingerprint is invalid")
+		}
+	}
+	if incomplete == old.Item.Discovery.ContextComplete {
+		return item, false, fmt.Errorf("completed source review context disposition is invalid")
 	}
 	if sameDiscoveryEvidenceExceptSearch(old.Item, item) {
-		return restoreDiscoverySearch(item, old.Item), nil
+		item = restoreDiscoverySearch(item, old.Item)
+		if item.EvidenceRevision() != r.EvidenceKey {
+			return item, false, fmt.Errorf("completed source review canonical evidence changed")
+		}
+		return item, true, nil
 	}
-	return item, nil
+	return item, false, nil
 }
 
 // sourceReviewEvidenceItem restores only an immutable source observation. The

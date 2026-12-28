@@ -329,5 +329,8 @@ func migrate(db *sql.DB) error {
 	if err := migratePublicationJournal(db); err != nil {
 		return err
 	}
-	return migrateNoticeLedger(db)
+	if err := migrateNoticeLedger(db); err != nil {
+		return err
+	}
+	return migrateSourceReviews(db)
 }

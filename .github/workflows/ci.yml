@@ -38,9 +38,28 @@ jobs:
           go mod download
           go mod verify
           python3 .github/scripts/test-release-attestation-retry.py
-          make test-race
+          python3 .github/scripts/test-race-packages.py
+          python3 .github/scripts/race-packages.py other
       - name: Required deterministic brief quality corpus
         run: go test -count=1 ./internal/eval -run '^TestEvalGate$'
+  race_pipeline:
+    name: Pipeline race tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify modules and run pipeline race tests
+        run: |
+          go mod download
+          go mod verify
+          python3 .github/scripts/race-packages.py pipeline
   lint:
     name: Go and workflow lint
     runs-on: ubuntu-24.04
@@ -88,17 +107,19 @@ jobs:
   go:
     name: Go checks
     if: always()
-    needs: [race, lint, package_checks]
+    needs: [race, race_pipeline, lint, package_checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require every Go check
         env:
           RACE_RESULT: ${{ needs.race.result }}
+          PIPELINE_RACE_RESULT: ${{ needs.race_pipeline.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           PACKAGE_RESULT: ${{ needs.package_checks.result }}
         run: |
           test "$RACE_RESULT" = success
+          test "$PIPELINE_RACE_RESULT" = success
           test "$LINT_RESULT" = success
           test "$PACKAGE_RESULT" = success
   security:

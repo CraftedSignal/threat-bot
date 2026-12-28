@@ -29,8 +29,8 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 		t.Fatal("Go check aggregation must always report to existing status")
 	}
 	needed := jobNeeds(t, gate)
-	for _, id := range []string{"race", "lint", "package_checks", "security", "container"} {
-		if (id == "race" || id == "lint" || id == "package_checks") && !needed[id] {
+	for _, id := range []string{"race", "race_pipeline", "lint", "package_checks", "security", "container"} {
+		if (id == "race" || id == "race_pipeline" || id == "lint" || id == "package_checks") && !needed[id] {
 			t.Errorf("Go checks does not require %s", id)
 		}
 		job := jobs[id].(map[string]any)
@@ -59,22 +59,24 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 		fmt.Fprint(&commands, step["run"])
 		env, _ := step["env"].(map[string]any)
 		for name, want := range map[string]string{
-			"RACE_RESULT":    "${{ needs.race.result }}",
-			"LINT_RESULT":    "${{ needs.lint.result }}",
-			"PACKAGE_RESULT": "${{ needs.package_checks.result }}",
+			"RACE_RESULT":          "${{ needs.race.result }}",
+			"PIPELINE_RACE_RESULT": "${{ needs.race_pipeline.result }}",
+			"LINT_RESULT":          "${{ needs.lint.result }}",
+			"PACKAGE_RESULT":       "${{ needs.package_checks.result }}",
 		} {
 			if env[name] != want {
 				t.Errorf("aggregate does not bind %s to %s", name, want)
 			}
 		}
 	}
-	for _, id := range []string{"RACE_RESULT", "LINT_RESULT", "PACKAGE_RESULT"} {
+	for _, id := range []string{"RACE_RESULT", "PIPELINE_RACE_RESULT", "LINT_RESULT", "PACKAGE_RESULT"} {
 		if !strings.Contains(commands.String(), `test "$`+id+`" = success`) {
 			t.Errorf("Go aggregate does not fail closed on %s", id)
 		}
 	}
 	for id, required := range map[string][]string{
-		"race":           {"go mod verify", "make test-race", "test-release-attestation-retry.py", "go test -count=1 ./internal/eval -run '^TestEvalGate$'"},
+		"race":           {"go mod download", "go mod verify", "python3 .github/scripts/race-packages.py other", "python3 .github/scripts/test-race-packages.py", "test-release-attestation-retry.py", "go test -count=1 ./internal/eval -run '^TestEvalGate$'"},
+		"race_pipeline":  {"go mod download", "go mod verify", "python3 .github/scripts/race-packages.py pipeline"},
 		"lint":           {"golangci-lint/v2/cmd/golangci-lint@v2.15.0", "actionlint/cmd/actionlint@v1.7.12", "make lint actionlint"},
 		"package_checks": {"make format-check vet docs-check", "make release-check release-snapshot", "config validate"},
 	} {

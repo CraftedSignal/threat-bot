@@ -132,6 +132,9 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 	if state.ReviewHold {
 		return nil
 	}
+	if state.ClaimAssessment.Outcome == "unsupported" && (state.ClaimAssessment.BatchPending || state.ClaimAssessment.AcceptedDigest != "") {
+		return fmt.Errorf("invalid unsupported claim checkpoint; retaining work")
+	}
 	refreshed, err := p.refreshSourceEvidence(ctx, item)
 	if err != nil {
 		return fmt.Errorf("claim source refresh unavailable; retaining assessment: %w", err)
@@ -184,7 +187,13 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 		state.ClaimAssessment = nil
 		state.Issues = nil
 	} else {
-		if state.ClaimAssessment.Outcome == "unsupported" || (state.ClaimAssessment.Outcome != "accepted" && time.Now().Before(checkpoint.RetryAt)) {
+		if state.ClaimAssessment.Outcome == "unsupported" {
+			if err := p.saveCandidate(key, state, checkpoint.RetryAt); err != nil {
+				return err
+			}
+			return p.completeUnsupportedSource(key, state)
+		}
+		if state.ClaimAssessment.Outcome != "accepted" && time.Now().Before(checkpoint.RetryAt) {
 			if err := p.saveCandidate(key, state, checkpoint.RetryAt); err != nil {
 				return err
 			}
@@ -320,7 +329,14 @@ func (p *Pipeline) assessDiscoveryClaim(ctx context.Context, key string, state *
 		if err := p.saveCandidate(key, *state, time.Time{}); err != nil {
 			return false, fmt.Errorf("saving unsupported discovery claim hold: %w", err)
 		}
-		p.logger.Warn("holding unsupported discovery claim", "source_id", state.Item.SourceID, "stage", discoveryClaimStage, "error_class", "discovery_claim_unsupported", "request_digest", digest)
+		state.PolicyKey = p.processingPolicyKey()
+		if state.EvidenceKey == "" {
+			state.EvidenceKey = p.processingKey(state.Item)
+		}
+		if err := p.completeUnsupportedSource(key, *state); err != nil {
+			return false, err
+		}
+		p.logger.Info("completed unsupported discovery source assessment", "source_id", state.Item.SourceID, "stage", discoveryClaimStage, "error_class", "discovery_claim_unsupported", "request_digest", digest)
 		return false, nil
 	}
 	state.ClaimAssessment.Outcome = "accepted"

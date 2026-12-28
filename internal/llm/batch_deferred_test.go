@@ -275,6 +275,21 @@ func TestVertexBatchDeferredPollingReadFailuresKeepSQLiteOwnership(t *testing.T)
 	}
 }
 
+// A real SQLite reservation may finish after a race-loaded runner has paused
+// the caller. Keep the reservation durable; delay only returning to the caller.
+type deferredClaimLatencyStore struct {
+	*storage.DB
+	delay time.Duration
+}
+
+func (s deferredClaimLatencyStore) ClaimBatchJob(keys []string, intent string) (bool, error) {
+	claimed, err := s.DB.ClaimBatchJob(keys, intent)
+	if claimed && err == nil {
+		time.Sleep(s.delay)
+	}
+	return claimed, err
+}
+
 func TestVertexBatchDeferredPollingAmbiguousCreateStaysHeldAcrossSQLiteRestart(t *testing.T) {
 	api := &fakeBatchAPI{states: []string{"JOB_STATE_RUNNING"}, createStatus: http.StatusInternalServerError}
 	srv, counts := deferredServer(t, api, func(w http.ResponseWriter, r *http.Request) bool {
@@ -287,10 +302,23 @@ func TestVertexBatchDeferredPollingAmbiguousCreateStaysHeldAcrossSQLiteRestart(t
 	path := filepath.Join(t.TempDir(), "batch.db")
 	db := deferredSQLite(t, path)
 	req := Request{Prompt: "ambiguous-create", JSON: true, Schema: MustSchemaOf[structuredBatchReply]()}
-	_, err := deferredBatch(srv, db).run(context.Background(), []Request{req})
+	// This scenario must reach the ambiguous provider POST even when a durable
+	// reservation takes longer than the unrelated single-poll fixture budget.
+	store := deferredClaimLatencyStore{DB: db, delay: 150 * time.Millisecond}
+	batch := deferredBatch(srv, store)
+	// The short shared budget detects repeated polling. This test instead
+	// exercises ambiguous creation after a durable commit, not timer expiry.
+	batch.maxWait = time.Minute
+	_, err := batch.run(context.Background(), []Request{req})
+	if got := counts.creates.Load(); got != 1 {
+		t.Fatalf("ambiguous create scenario not reached: creates=%d err=%v", got, err)
+	}
 	var pending *PendingBatchError
 	if !errors.As(err, &pending) {
 		t.Fatalf("ambiguous create escaped pending guard: %v", err)
+	}
+	if code, ok := HTTPStatus(err); !ok || code != http.StatusInternalServerError {
+		t.Fatalf("ambiguous create did not retain the provider failure: %v", err)
 	}
 	ref, exists, err := db.GetBatchJob(persistentRequestKey("gemini-test", req))
 	if err != nil || !exists || !strings.HasPrefix(ref, creationIntentPrefix) {

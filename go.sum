@@ -1,9 +1,9 @@
 cloud.google.com/go/compute/metadata v0.10.0 h1:pyKMUQSwchgkIBBJGdILqQbs/BNJXqwSA7Ej6LAvvtY=
 cloud.google.com/go/compute/metadata v0.10.0/go.mod h1:rGFHRrIif570kSibjFTMbt6/4/tzgJWFGI/HVol4GIk=
-github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
-github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
-github.com/craftedsignal/sigma-parser v0.9.1 h1:CXbGoir4jg+R3Wf5gA0nxN6HLlWZLo42TficHz0Bv4c=
-github.com/craftedsignal/sigma-parser v0.9.1/go.mod h1:rUEle6AMnl4C7zeF7jlzwzL1sd+ZBMEby2mNSdo/3mU=
+github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
+github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
+github.com/craftedsignal/sigma-parser v0.10.0 h1:XjBgnogFYo4bpr4YPGOvdFtYED/nri5H0FTaJmN5lG8=
+github.com/craftedsignal/sigma-parser v0.10.0/go.mod h1:rUEle6AMnl4C7zeF7jlzwzL1sd+ZBMEby2mNSdo/3mU=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=

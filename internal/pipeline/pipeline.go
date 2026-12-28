@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -370,6 +371,12 @@ func New(cfg Config) *Pipeline {
 const flushBatchSize = 25
 
 func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
+	return p.ProcessWithPriority(ctx, items, nil)
+}
+
+// ProcessWithPriority keeps urgency within this one admission and publication
+// counter. Its prefix is isolated from unrelated speculative prefetch.
+func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawItem, priorities []storage.IngestionIdentity) error {
 	var err error
 	items, err = p.retainAdmissionItems(items)
 	if err != nil {
@@ -409,16 +416,37 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
 		p.logger.Error("asking again for the hunt leads of held drafts failed", "error", err)
 	}
+	urgent, ordinary := scraper.SplitIngestionPriority(items, priorities)
+	items = append(urgent, ordinary...)
+	priorityEnd := len(urgent)
 	published := 0
-	for start := 0; start < len(items); start += prefetchChunkSize {
-		chunk := append([]scraper.RawItem(nil), items[start:min(start+prefetchChunkSize, len(items))]...)
-		if err := p.processBatchChunk(ctx, chunk, &published); err != nil {
+	var priorityBlocks map[string]bool
+	for start := 0; start < len(items); {
+		end := min(start+prefetchChunkSize, len(items))
+		if start < priorityEnd {
+			end = min(end, priorityEnd)
+		}
+		chunk := append([]scraper.RawItem(nil), items[start:end]...)
+		var chunkErr error
+		if priorityEnd > 0 {
+			// Only the urgent prefix's unfinished identities cross the added boundary.
+			// Ordinary chunks retain their existing independent blocking lifetime.
+			blocks := maps.Clone(priorityBlocks)
+			chunkErr = p.processBatchChunkWithBlocks(ctx, chunk, &published, &blocks)
+			if start < priorityEnd {
+				priorityBlocks = blocks
+			}
+		} else {
+			chunkErr = p.processBatchChunk(ctx, chunk, &published)
+		}
+		if err := chunkErr; err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) {
 				return errors.Join(err, p.deferPaidWork(ctx, items[start:]))
 			}
 			return p.finishShutdown(err)
 		}
 		p.releasePrefetch()
+		start = end
 	}
 	if p.paidAdmissionClosed() {
 		return p.deferPaidWork(ctx, items)
@@ -453,7 +481,11 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 // processBatchChunk owns one optional provider worker. Only this parent
 // processes, deduplicates, assembles and publishes. Joining precedes every
 // return, including shutdown, so answers cannot be released under the worker.
-func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) (resultErr error) {
+func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawItem, published *int) error {
+	return p.processBatchChunkWithBlocks(ctx, chunk, published, nil)
+}
+
+func (p *Pipeline) processBatchChunkWithBlocks(ctx context.Context, chunk []scraper.RawItem, published *int, blocks *map[string]bool) (resultErr error) {
 	if err := p.checkPaidAdmission(); err != nil {
 		return err
 	}
@@ -493,6 +525,12 @@ func (p *Pipeline) processBatchChunk(ctx context.Context, chunk []scraper.RawIte
 	}
 	defer func() { cancel(); <-done }()
 	structuredWork := newStructuredBatchWork(p, published)
+	if blocks != nil {
+		for key := range *blocks {
+			structuredWork.blocked[key] = true
+		}
+		defer func() { *blocks = structuredWork.blocked }()
+	}
 	defer func() {
 		// Keep same-chunk waves immediately eligible. Only outstanding work
 		// receives a due marker when the parent leaves, including on shutdown.

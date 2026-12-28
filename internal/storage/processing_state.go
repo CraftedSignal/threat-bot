@@ -196,6 +196,11 @@ func (d *DB) MarkSeenRevision(id, source, title, revision string, evidenceKeys .
 }
 
 func completeSeenRevision(tx *sql.Tx, id, source, title, revision string, evidenceKeys ...string) error {
+	// An ordinary completion cannot inherit another revision's review. Only
+	// CompleteSourceReviewReuse may install a new proven canonical binding.
+	if _, err := tx.Exec(`DELETE FROM source_review_aliases WHERE source_id=?`, id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`INSERT INTO seen_items(source_id,source,title,seen_at) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET source=excluded.source,title=excluded.title,seen_at=excluded.seen_at`, id, source, title, time.Now().UTC()); err != nil {
 		return err
 	}

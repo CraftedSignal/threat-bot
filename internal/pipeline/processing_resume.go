@@ -24,6 +24,7 @@ const processingPolicyVersion = "evidence-quality-2026-11-15-v5"
 const groundingFindingPolicyVersion = "source-evidence-v2"
 
 type processingCandidate struct {
+	owner              candidatePersistence
 	Stage              string
 	PolicyKey          string
 	EvidenceKey        string
@@ -327,7 +328,11 @@ func (p *Pipeline) saveCandidate(key string, state processingCandidate, retry ti
 	if err != nil {
 		return err
 	}
-	return p.db.PutProcessingCheckpoint(storage.ProcessingCheckpoint{SourceID: state.Item.SourceID, InputKey: key, Payload: string(b), RetryAt: retry})
+	cp := storage.ProcessingCheckpoint{SourceID: state.Item.SourceID, InputKey: key, Payload: string(b), RetryAt: retry}
+	if state.owner != nil {
+		return state.owner.save(cp)
+	}
+	return p.db.PutProcessingCheckpoint(cp)
 }
 func (p *Pipeline) markSeen(item scraper.RawItem) error {
 	return p.db.MarkSeenRevision(item.SourceID, item.Source, item.Title, item.ContentRevision(), item.EvidenceRevision())
@@ -544,7 +549,7 @@ func (p *Pipeline) reserveFinalization(ctx context.Context, key string, state *p
 	if err := p.checkPaidAdmission(); err != nil {
 		return false, err
 	}
-	saved, err := p.db.GetProcessingCheckpoint(state.Item.SourceID)
+	saved, err := p.candidateCheckpointRead(*state)
 	if err != nil {
 		return false, err
 	}
@@ -605,6 +610,9 @@ func (p *Pipeline) holdGroundingContractFailure(key string, state *processingCan
 // primary evidence changed; a cache miss or transport outage is not a new
 // factual input and must not spend another full model check.
 func (p *Pipeline) refreshHeldGroundingEvidence(ctx context.Context, state processingCandidate) error {
+	if state.owner != nil {
+		return ctx.Err()
+	}
 	if p.cveVerifier == nil {
 		return nil
 	}

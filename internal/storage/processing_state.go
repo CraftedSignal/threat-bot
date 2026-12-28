@@ -312,7 +312,7 @@ func (d *DB) PruneProcessingArtifacts(now time.Time) error {
 	// A typed parent report can be consumed before its dependent correction
 	// finishes. Preserve those scoped artifacts while the source checkpoint
 	// remains unresolved, even after the parent's remote association clears.
-	const prunableCache = "cache_key NOT IN (SELECT request_key FROM llm_batch_jobs) AND COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json,'$.source_id') END,'') NOT IN (SELECT source_id FROM processing_checkpoints WHERE source_id<>'')"
+	const prunableCache = "cache_key NOT IN (SELECT request_key FROM llm_batch_jobs) AND COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json,'$.source_id') END,'') NOT IN (SELECT source_id FROM processing_checkpoints WHERE source_id<>'' UNION SELECT source_id FROM held_corrections WHERE state IN ('ready','running','waiting','retry','review'))"
 	if _, err := tx.Exec("DELETE FROM llm_cache WHERE created_at < ? AND "+prunableCache, now.Add(-30*24*time.Hour)); err != nil {
 		return err
 	}

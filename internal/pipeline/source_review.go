@@ -23,6 +23,9 @@ func (p *Pipeline) candidateCheckpoint(key string, state processingCandidate) (s
 	return storage.ProcessingCheckpoint{SourceID: state.Item.SourceID, InputKey: key, Payload: string(raw)}, err
 }
 func (p *Pipeline) completeCandidateSourceReview(key string, state processingCandidate, kind, disposition string) error {
+	if state.owner != nil {
+		return state.owner.terminal("checker metadata requires technical review: "+kind+"/"+disposition, false)
+	}
 	expected, err := p.candidateCheckpoint(key, state)
 	if err != nil {
 		return err

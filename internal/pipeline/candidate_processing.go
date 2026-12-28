@@ -34,7 +34,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if err := p.checkPaidAdmission(); err != nil {
 				return err
 			}
-			if err := p.db.ClearGroundingAttempts(state.Item.SourceID); err != nil {
+			if err := p.candidateClearGrounding(state); err != nil {
 				return fmt.Errorf("clearing accepted grounding attempts: %w", err)
 			}
 			return p.finishGroundedCandidate(ctx, key, state, state.GroundingValidationNotes)
@@ -59,7 +59,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	}
 	priorDoS := state
 	if state.GroundingFailure != nil && state.GroundingContractRecovery == nil {
-		if err := p.db.ClearGroundingAttempts(state.Item.SourceID); err != nil {
+		if err := p.candidateClearGrounding(state); err != nil {
 			return err
 		}
 	}
@@ -85,7 +85,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return durableGroundingHoldError{err: fmt.Errorf("unrecognized deferred grounding stage; candidate retained for review")}
 	}
 	if resumeGroundingRound {
-		token, err := p.db.GroundingAttemptToken(state.Item.SourceID, state.GroundingAttemptCount)
+		token, err := p.candidateGroundingToken(state, state.GroundingAttemptCount)
 		if err != nil {
 			return err
 		}
@@ -164,7 +164,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if repeated {
 			attempts := max(1, state.GroundingAttemptCount)
 			p.logger.Warn("quarantining repeated grounding finding", "source_id", state.Item.SourceID, "attempt", attempts, "issues", state.Issues)
-			return p.quarantineUngrounded(state.Item, state.BriefYAML, &UngroundedBriefError{Attempts: attempts, Issues: state.Issues})
+			return p.candidateUngrounded(state, state.BriefYAML, &UngroundedBriefError{Attempts: attempts, Issues: state.Issues})
 		}
 		state.GroundingRecheckFailed = false
 	}
@@ -221,7 +221,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// that would make the public site reject the entire deployment batch.
 	briefYAML, err = ensureInitialSourceReference(briefYAML, item.URL)
 	if err != nil {
-		return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: err, Raw: briefYAML})
+		return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: err, Raw: briefYAML})
 	}
 	briefYAML = normalizeDetectionSeverity(briefYAML, item)
 
@@ -245,7 +245,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// Validate and clean the brief.
 	cleanedYAML, validationNotes, dosCapped, valErr := p.validator.validateWithDoSCap(briefYAML)
 	if valErr != nil {
-		return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: valErr, Raw: briefYAML})
+		return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: valErr, Raw: briefYAML})
 	}
 	validationNotes = append(repairNotes, validationNotes...)
 	if len(validationNotes) > 0 {
@@ -274,7 +274,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if rejectGenericCVEBrief(item, cleanedYAML) {
 		p.logger.Warn("rejecting generic CVE brief — no affected vendor/product extracted",
 			"source_id", item.SourceID, "title", item.Title)
-		if err := p.markSeen(item); err != nil {
+		if err := p.candidateSeen(state); err != nil {
 			return fmt.Errorf("recording seen item: %w", err)
 		}
 		return nil
@@ -311,7 +311,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		attempts = state.GroundingAttemptCount
 	} else if state.GroundingContractRecovery != nil {
 		var reserved bool
-		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
+		attempts, reserved, err = p.candidateReserveGrounding(state, p.maxGroundingAttempts)
 		if err == nil && !reserved {
 			state.GroundingAttemptCount = attempts
 			if err := p.saveCandidate(key, state, time.Now().Add(p.contractRecoveryDelay(attempts))); err != nil {
@@ -321,13 +321,13 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 	} else if staleRecheck && len(state.Issues) == 0 {
 		var reserved bool
-		attempts, reserved, err = p.db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
+		attempts, reserved, err = p.candidateReserveGrounding(state, p.maxGroundingAttempts)
 		if err == nil && !reserved {
 			state.GroundingAttemptCount = attempts
 			return holdStaleRecheck()
 		}
 	} else {
-		attempts, err = p.db.RecordGroundingAttempt(item.SourceID)
+		attempts, _, err = p.candidateReserveGrounding(state, 0)
 	}
 	if err != nil {
 		return fmt.Errorf("reserving grounding attempt: %w", err)
@@ -337,7 +337,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			state.GroundingAttemptCount = attempts
 			return holdStaleRecheck()
 		}
-		return p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: p.maxGroundingAttempts, Issues: []string{"grounding retry budget exhausted"}})
+		return p.candidateUngrounded(state, cleanedYAML, &UngroundedBriefError{Attempts: p.maxGroundingAttempts, Issues: []string{"grounding retry budget exhausted"}})
 	}
 	retryDelay := p.groundingRetryDelay(attempts)
 	if state.GroundingContractRecovery != nil {
@@ -348,7 +348,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	groundingRoundComplete := false
 	groundingDispatchStage := ""
 	if p.admission != nil || resumeGroundingRound || llm.StructuredBatchActive(ctx) || state.GroundingContractRecovery != nil {
-		reservationToken, err = p.db.GroundingAttemptToken(item.SourceID, attempts)
+		reservationToken, err = p.candidateGroundingToken(state, attempts)
 		if err != nil {
 			return err
 		}
@@ -404,7 +404,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if !groundingUnavailable || resultErr == nil || ctx.Err() != nil || state.GroundingFailure != nil {
 			return
 		}
-		_ = p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "unavailable")
+		_ = p.candidateEvent(state, key, "grounding", "unavailable")
 		if attempts >= p.maxGroundingAttempts {
 			if state.GroundingContractRecovery != nil {
 				resultErr = p.completeCandidateSourceReview(key, state, storage.SourceReviewGrounding, storage.SourceReviewOpen)
@@ -414,7 +414,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 				resultErr = holdStaleRecheck()
 				return
 			}
-			resultErr = p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: []string{"grounding unavailable within retry budget: " + resultErr.Error()}})
+			resultErr = p.candidateUngrounded(state, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: []string{"grounding unavailable within retry budget: " + resultErr.Error()}})
 		}
 	}()
 
@@ -503,7 +503,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			}
 			var invalid *InvalidBriefYAMLError
 			if errors.As(err, &invalid) {
-				return p.quarantineInvalidBrief(item, invalid)
+				return p.candidateInvalid(state, invalid)
 			}
 			consumeDeferredGrounding()
 			groundingUnavailable = true
@@ -518,7 +518,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		var repairCapped bool
 		cleanedYAML, _, repairCapped, err = p.validator.validateWithDoSCap(repaired)
 		if err != nil {
-			return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair validation: %w", err), Raw: repaired})
+			return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair validation: %w", err), Raw: repaired})
 		}
 		cleanedYAML, _ = p.iocVerifier.Verify(cleanedYAML)
 		cleanedYAML, _ = p.cveVerifier.Verify(ctx, cleanedYAML)
@@ -603,7 +603,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			history, repeated := trackGroundingIssueCycle(state.GroundingIssueHistory, groundingResult.Issues)
 			if repeated {
 				p.logger.Warn("quarantining repeated grounding finding", "source_id", item.SourceID, "attempt", attempts, "issues", groundingResult.Issues)
-				return p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: groundingResult.Issues})
+				return p.candidateUngrounded(state, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: groundingResult.Issues})
 			}
 			state.GroundingIssueHistory = history
 			state.Issues = groundingResult.Issues
@@ -612,11 +612,11 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
 				return err
 			}
-			if err := p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "rejected"); err != nil {
+			if err := p.candidateEvent(state, key, "grounding", "rejected"); err != nil {
 				return err
 			}
 			if attempts >= p.maxGroundingAttempts {
-				return p.quarantineUngrounded(item, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: groundingResult.Issues})
+				return p.candidateUngrounded(state, cleanedYAML, &UngroundedBriefError{Attempts: attempts, Issues: groundingResult.Issues})
 			}
 			p.logger.Warn("retaining ungrounded item for retry", "source_id", item.SourceID, "attempt", attempts, "max_attempts", p.maxGroundingAttempts, "issues", groundingResult.Issues)
 			return nil
@@ -632,10 +632,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if err := p.checkPaidAdmission(); err != nil {
 		return err
 	}
-	if err := p.db.ClearGroundingAttempts(item.SourceID); err != nil {
+	if err := p.candidateClearGrounding(state); err != nil {
 		return fmt.Errorf("clearing grounding attempts: %w", err)
 	}
-	if err := p.db.RecordProcessingEvent(item.SourceID, key, state.AttemptID, "grounding", "accepted"); err != nil {
+	if err := p.candidateEvent(state, key, "grounding", "accepted"); err != nil {
 		return err
 	}
 	return p.finishGroundedCandidate(ctx, key, state, validationNotes)
@@ -758,7 +758,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 		// likely gate instead of building a brief that is always quarantined.
 		p.logger.Info("holding rumour: low-confidence source with no CVE, corroboration or claim assessment cannot meet the likely-rumour contract; no brief created",
 			"source_id", item.SourceID, "confidence", confidence)
-		if err := p.markSeen(item); err != nil {
+		if err := p.candidateSeen(state); err != nil {
 			return fmt.Errorf("recording seen item: %w", err)
 		}
 		return nil
@@ -769,12 +769,16 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 	// saved or auto-published.
 	finalYAML, finalNotes, finalErr := p.validator.Validate(cleanedYAML)
 	if finalErr != nil {
-		return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: finalErr, Raw: cleanedYAML})
+		return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: finalErr, Raw: cleanedYAML})
 	}
 	cleanedYAML = finalYAML
 	validationNotes = append(validationNotes, finalNotes...)
 	if err := ValidateBriefContract(cleanedYAML); err != nil {
-		return p.quarantineInvalidBrief(item, &InvalidBriefYAMLError{Err: err, Raw: cleanedYAML})
+		return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: err, Raw: cleanedYAML})
+	}
+
+	if state.owner != nil {
+		return p.finishCorrectionCandidate(ctx, state, cleanedYAML, validationNotes)
 	}
 
 	// Reject briefs without detection evidence or a supported operational action.
@@ -783,7 +787,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 			return p.holdDraftRebuild(key, state, cleanedYAML, "rebuilt candidate has no supported operational action")
 		}
 		p.logger.Info("skipping non-actionable brief", "source_id", item.SourceID, "title", item.Title)
-		if err := p.markSeen(item); err != nil {
+		if err := p.candidateSeen(state); err != nil {
 			return fmt.Errorf("recording seen item: %w", err)
 		}
 		return nil
@@ -800,7 +804,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 	} else if handled {
 		p.decisions.record(outcomeMerged)
 		p.logger.Info("merged assembled same-week product brief", "source_id", item.SourceID, "title", item.Title)
-		if err := p.markSeen(item); err != nil {
+		if err := p.candidateSeen(state); err != nil {
 			return fmt.Errorf("recording seen item: %w", err)
 		}
 		return nil
@@ -820,7 +824,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 		return nil
 	} else if handled {
 		p.decisions.record(outcomeMerged)
-		if err := p.markSeen(item); err != nil {
+		if err := p.candidateSeen(state); err != nil {
 			return fmt.Errorf("recording seen item: %w", err)
 		}
 		return nil
@@ -928,8 +932,8 @@ func (p *Pipeline) quarantineKeptGroundingClaims(key string, state *processingCa
 	if err := p.saveCandidate(key, *state, time.Now().Add(p.groundingRetryDelay(attempts))); err != nil {
 		return err
 	}
-	if err := p.db.RecordProcessingEvent(state.Item.SourceID, key, state.AttemptID, "grounding", "rejected"); err != nil {
+	if err := p.candidateEvent(*state, key, "grounding", "rejected"); err != nil {
 		return err
 	}
-	return p.quarantineUngrounded(state.Item, briefYAML, &UngroundedBriefError{Attempts: attempts, Issues: issues})
+	return p.candidateUngrounded(*state, briefYAML, &UngroundedBriefError{Attempts: attempts, Issues: issues})
 }

@@ -62,6 +62,9 @@ func retryDo(client *http.Client, req *http.Request) (*http.Response, error) {
 		if err := checkPaidAdmission(req.Context()); err != nil {
 			return nil, err
 		}
+		if err := authorizeDispatch(req); err != nil {
+			return nil, err
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			// Network error — retry if we have attempts left.

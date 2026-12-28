@@ -329,6 +329,9 @@ func (b *VertexBatch) upload(ctx context.Context, object string, inputs []vertex
 	if err := checkGate(b.admission); err != nil {
 		return err
 	}
+	if err := authorizeDispatch(req); err != nil {
+		return err
+	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return &RequestError{Err: err}
@@ -465,6 +468,9 @@ func (b *VertexBatch) call(ctx context.Context, method, endpoint string, body []
 		// has an unknown-paid-work boundary, so retain the original response.
 		client := *b.httpClient
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		if err = authorizeDispatch(req); err != nil {
+			return err
+		}
 		resp, err = client.Do(req)
 	}
 	if err != nil {

@@ -378,7 +378,7 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 	}
 	// Apply confidence multiplier: adjustedScore = rawScore * (0.5 + confidence * 0.5)
 	// confidence=1.0 → full score, 0.5 → 75%, 0.0 → 50%
-	score := rawScore * (0.5 + confidence*0.5)
+	score := adjustedQualityScore(rawScore, confidence)
 	pass = pass && score >= p.quality.threshold
 	p.logger.Info("quality score", "source_id", item.SourceID, "raw_score", rawScore, "adjusted_score", score, "confidence", confidence, "pass", pass)
 

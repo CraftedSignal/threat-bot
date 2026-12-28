@@ -332,5 +332,8 @@ func migrate(db *sql.DB) error {
 	if err := migrateNoticeLedger(db); err != nil {
 		return err
 	}
-	return migrateSourceReviews(db)
+	if err := migrateSourceReviews(db); err != nil {
+		return err
+	}
+	return migrateHeldCorrections(db)
 }

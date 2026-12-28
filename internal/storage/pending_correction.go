@@ -37,6 +37,13 @@ func checkPendingCorrection(tx *sql.Tx, id, briefID, expectedSnapshot string) er
 			return fmt.Errorf("pending draft snapshot changed since preview; re-preview required: %w", ErrDraftChanged)
 		}
 	}
+	active, _, err := draftCandidateOwnership(tx, id)
+	if err != nil {
+		return err
+	}
+	if active {
+		return fmt.Errorf("pending correction refused: active ordinary candidate owns selected draft")
+	}
 	checks := []struct {
 		query, message string
 		args           []any

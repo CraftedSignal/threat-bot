@@ -60,3 +60,23 @@ func CleanProductList(in []string) []string {
 	}
 	return out
 }
+
+// singleProductIdentity accepts several supported release scopes of the same
+// canonical product. Unparsed version qualifiers and distinct names remain
+// ambiguous; display cleanup must not merge them into one evidence owner.
+func singleProductIdentity(products []string) (string, bool) {
+	var identity string
+	for _, raw := range products {
+		value := strings.Join(strings.Fields(raw), " ")
+		name, scope := SplitProductVersionScope(value)
+		if name == "" || isPlaceholder(name) || scope == "" && productScopeSuffix.MatchString(value) {
+			return "", false
+		}
+		if identity == "" {
+			identity = name
+		} else if !strings.EqualFold(identity, name) {
+			return "", false
+		}
+	}
+	return identity, identity != ""
+}

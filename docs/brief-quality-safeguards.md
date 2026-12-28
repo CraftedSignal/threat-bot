@@ -62,6 +62,13 @@ restarts and releases. Qualified widely reported cases receive priority, with
 a durable one-in-four admission fallback for older holds; this read-only
 qualification does not require alert notifications to be enabled.
 
+Several supported version ranges of one canonical product remain one evidence
+owner; different or ambiguous product identities and explicitly foreign CVE
+corrective links stay excluded. If optional correction ownership cannot be read,
+correction stays closed and emits a paced `held_correction_unavailable` warning;
+unrelated ordinary ingestion continues. Cancellation and global paid admission
+still stop work normally.
+
 Manual corrections, reviewed/updated/published drafts, other editorial holds,
 source ReviewHolds, active ordinary rebuild/merge owners and unresolved
 publication work remain excluded. Each intent owns its checkpoint, paid round,

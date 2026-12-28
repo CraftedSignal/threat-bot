@@ -417,7 +417,21 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 	}
 	published := 0
 	if err := p.processHeldCorrections(ctx, &published); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			return err
+		}
+		if p.paidAdmissionClosed() {
+			return errors.Join(err, p.deferPaidWork(ctx, items))
+		}
+		// Correction eligibility stays fail-closed, but it is optional work:
+		// unreadable foreign ownership must not stop ordinary ingestion. Reuse
+		// the bounded failure reminder owner and expose only a safe class.
+		if p.heldFailureDue(heldCorrectionUnavailableClass) {
+			p.logger.Warn("automatic held correction unavailable; ordinary work continues", "error_class", heldCorrectionUnavailableClass)
+		}
 	}
 	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
 		p.logger.Error("asking again for the hunt leads of held drafts failed", "error", err)

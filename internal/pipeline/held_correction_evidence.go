@@ -159,7 +159,7 @@ func correctionNodeText(n *html.Node) string {
 	}
 	return strings.Join(lines, "\n")
 }
-func (d correctionDocument) correctiveLinks(product string) []string {
+func (d correctionDocument) correctiveLinks(product, subject string) []string {
 	var out []string
 	product = strings.ToLower(strings.TrimSpace(product))
 	if product == "" {
@@ -168,7 +168,12 @@ func (d correctionDocument) correctiveLinks(product string) []string {
 	for _, link := range d.Links {
 		text := strings.ToLower(link.Context)
 		u, err := url.Parse(link.URL)
-		if err != nil || !strings.Contains(text, product) {
+		if err != nil || productNameLocation(link.Context, product) == nil {
+			continue
+		}
+		// An explicitly scoped neighboring CVE cannot lend its corrective
+		// bulletin to this subject, even when both share a product/article.
+		if ids := ExtractCVEsFromText("", link.Context); len(ids) > 0 && (len(ids) != 1 || ids[0] != subject) {
 			continue
 		}
 		if !containsAny(text, []string{"bulletin", "security advisory", "sécurité", "correctif", "changelog", "security release"}) {
@@ -240,8 +245,8 @@ func (p *Pipeline) resolveHeldCorrectionEvidence(ctx context.Context, draft *sto
 		return nil, fmt.Errorf("complete current primary record unavailable")
 	}
 	evidence := &heldCorrectionEvidence{Version: 1, Subjects: subjects, Item: item, Primary: map[string]*CVEMeta{id: meta}}
-	product := yamlStringList(doc["affected_products"])
-	if len(product) != 1 {
+	product, unambiguous := singleProductIdentity(yamlStringList(doc["affected_products"]))
+	if !unambiguous {
 		return nil, fmt.Errorf("unambiguous held product required")
 	}
 	// Preserve complete current primary text and its exact original identity.
@@ -263,7 +268,7 @@ func (p *Pipeline) resolveHeldCorrectionEvidence(ctx context.Context, draft *sto
 		if !slices.Contains(ExtractCVEsFromText("", advisory.Text), id) {
 			continue
 		}
-		links := advisory.correctiveLinks(product[0])
+		links := advisory.correctiveLinks(product, id)
 		if len(links) == 0 {
 			continue
 		}

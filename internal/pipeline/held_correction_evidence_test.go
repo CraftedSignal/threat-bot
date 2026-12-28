@@ -25,7 +25,7 @@ func TestHeldCorrectionEvidenceDocumentHTTPBoundary(t *testing.T) {
 	if strings.Contains(doc.Text, "chrome") || strings.Contains(doc.Text, "timestamp") || !strings.Contains(doc.Text, "CVE-2026-160309") {
 		t.Fatal("chrome or missing factual evidence", doc.Text)
 	}
-	edges := doc.correctiveLinks("Easypanel")
+	edges := doc.correctiveLinks("Easypanel", "CVE-2026-160309")
 	if len(edges) != 1 || edges[0] != "https://easypanel.io/changelog/2-32-2" {
 		t.Fatalf("corrective evidence edges=%v", edges)
 	}

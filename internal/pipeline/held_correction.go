@@ -23,6 +23,7 @@ const heldCorrectionResponseFinding = "CVE brief requires a substantive recommen
 const heldCorrectionLease = 10 * time.Minute
 const heldCorrectionHeartbeat = time.Minute
 const heldCorrectionProbePause = 2 * time.Hour
+const heldCorrectionUnavailableClass = "held_correction_unavailable"
 
 type heldCorrectionEvidenceSource struct{ SourceID, URL, Revision, RawSHA256, Text string }
 type heldCorrectionEvidence struct {
@@ -365,12 +366,6 @@ func normalizedCorrectionCVEs(ids []string) []string {
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
-}
-func sourceConfidenceFor(p *Pipeline, source string) float64 {
-	if n, ok := p.sourceConfidence[source]; ok {
-		return n
-	}
-	return 0.6
 }
 
 type heldCandidateOwner struct {

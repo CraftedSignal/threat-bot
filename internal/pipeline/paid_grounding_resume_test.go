@@ -408,6 +408,9 @@ func groundingQueueItems(t *testing.T, db *storage.DB, limit int) []scraper.RawI
 // The independent expectation is service on the next normal queue delivery,
 // even when a full rotation would take twenty passes. A pending provider call
 // spends one reservation, keeps its exact request, and is never an outage.
+// A delivered positive-due candidate can be skipped before processItem (for
+// example, by the structured identity guard). Dispatch is not paid progress:
+// an unchanged, exactly owned reservation must receive another normal turn.
 func TestPaidGroundingResumesThroughIngestionAheadOfEditorialHolds(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("persisted_zero_retry_%v", legacy), func(t *testing.T) {
@@ -464,8 +467,14 @@ func TestPaidGroundingResumesThroughIngestionAheadOfEditorialHolds(t *testing.T)
 			if !legacy && cp.RetryAt.IsZero() {
 				t.Fatal("normal pending grounding has no due-retry scheduling marker")
 			}
+			// The scheduler must use a real exact-key retained manifest owner,
+			// not merely trust a nonempty checkpoint reservation.
+			ownerKey := retainGroundingManifest(t, db, p, state, "retained-provider-reference")
+			ownerBefore, ownerExists, ownerErr := db.GetLLMCache(ownerKey)
+			if ownerErr != nil || !ownerExists {
+				t.Fatalf("retained paid owner missing: %v", ownerErr)
+			}
 			if legacy {
-				retainGroundingManifest(t, db, p, state, "retained-provider-reference")
 				cp.RetryAt = time.Time{}
 				if err := db.PutProcessingCheckpoint(*cp); err != nil {
 					t.Fatal(err)
@@ -497,7 +506,38 @@ func TestPaidGroundingResumesThroughIngestionAheadOfEditorialHolds(t *testing.T)
 				}
 				time.Sleep(delay + time.Millisecond)
 			}
+			// Reproduce a dropped admission without consuming or changing the
+			// candidate, request or reservation. A provider result becomes ready
+			// afterward, while the pipeline is otherwise processing ordinary holds.
+			dropped := groundingQueueItems(t, db, 200)
+			droppedTarget := false
+			for _, item := range dropped {
+				droppedTarget = droppedTarget || item.SourceID == target.SourceID
+			}
+			if !droppedTarget {
+				t.Fatal("fixture did not deliver the active paid candidate before the pre-consumption drop")
+			}
+			afterDrop, _, _ := pendingCheckpoint(t, db, target.SourceID)
+			if !reflect.DeepEqual(afterDrop, cp) || len(requests) != 1 {
+				t.Fatal("discarded delivery consumed paid work or changed its checkpoint")
+			}
 			complete = true
+			if err := p.Process(ctx, groundingQueueItems(t, db, 200)); err != nil {
+				t.Fatal(err)
+			}
+			rearmed, _, _ := pendingCheckpoint(t, db, target.SourceID)
+			if rearmed.Payload != cp.Payload || rearmed.InputKey != cp.InputKey || !rearmed.RetryAt.After(cp.RetryAt) || len(requests) != 1 {
+				t.Errorf("normal Process did not rearm the unchanged paid checkpoint after dropped admission: old=%s next=%s calls=%d", cp.RetryAt, rearmed.RetryAt, len(requests))
+			}
+			if delay := time.Until(rearmed.RetryAt); delay > 0 {
+				if delay > time.Second {
+					t.Fatalf("rearmed paid work received a penalty backoff: %s", delay)
+				}
+				time.Sleep(delay + time.Millisecond)
+			}
+			if ownerAfter, ok, err := db.GetLLMCache(ownerKey); err != nil || !ok || ownerAfter != ownerBefore {
+				t.Fatal("normal scheduling changed the retained exact paid request/model/owner")
+			}
 			next := groundingQueueItems(t, db, 200)
 			found := false
 			for _, item := range next {
@@ -765,4 +805,132 @@ func TestReviewColdRestartSchedulesPaidCVEPrimaryEvidence(t *testing.T) {
 		t.Fatal("scheduling populated transient primary evidence")
 	}
 	t.Logf("cold CNA restart; 4000 held checkpoints; next delivery=%d; retained payload unchanged", len(next))
+}
+
+// A valid retained owner does not authorize resetting a future backoff or the
+// original due age of work that has not been delivered since it became due.
+// This also catches a per-pass repair that blindly retimes every paid owner.
+func TestRetainedPaidScheduleDoesNotMoveFutureOrUnconsumedRetries(t *testing.T) {
+	for _, kind := range []string{"unconsumed", "future", "superseded_revision", "future_source_outage"} {
+		t.Run(kind, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preserved-retry.db")
+			db, err := storage.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			p := New(Config{DB: db, LLMClient: noopLLM{}, Logger: quietLogger()})
+			item := structuredWaveCandidate(t, p, "paid:preserved", "Harbor")
+			_, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			count, reserved, err := db.ReserveGroundingAttemptWithinLimit(item.SourceID, p.maxGroundingAttempts)
+			if err != nil || !reserved {
+				t.Fatalf("reservation: %v %v", reserved, err)
+			}
+			token, err := db.GroundingAttemptToken(item.SourceID, count)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.GroundingAttemptCount, state.GroundingDeferredReservation, state.GroundingDeferredStage = count, token, "grounding"
+			state.GroundingDeferredInputDigest = p.groundingInputDigest(state)
+			state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+			retry := time.Now().UTC().Add(-time.Hour)
+			if kind == "future" {
+				retry = time.Now().UTC().Add(time.Hour)
+			}
+			if kind == "future_source_outage" {
+				state.RefreshRetries = map[string]time.Time{p.processingInputKey(item): time.Now().Add(time.Hour)}
+				state.RefreshRetryAttempts = map[string]int{p.processingInputKey(item): 2}
+			}
+			if err := p.saveCandidate(p.processingInputKey(item), state, retry); err != nil {
+				t.Fatal(err)
+			}
+			ownerKey := retainGroundingManifest(t, db, p, state, "retained-provider-reference")
+			ownerBefore, _, _ := db.GetLLMCache(ownerKey)
+			payload, err := json.Marshal(item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision := item.ContentRevision()
+			if kind == "superseded_revision" {
+				revision = "new-source-revision"
+			}
+			if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: item.Source, Revision: revision, Payload: string(payload)}}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			delivered := time.Now().UTC()
+			if kind == "unconsumed" {
+				delivered = delivered.Add(-2 * time.Hour)
+			}
+			if _, err := raw.Exec(`UPDATE ingestion_candidates SET delivered_at=? WHERE source_id=?`, delivered.Format(time.RFC3339Nano), item.SourceID); err != nil {
+				t.Fatal(err)
+			}
+			before, _, _ := pendingCheckpoint(t, db, item.SourceID)
+			for pass := 0; pass < 2; pass++ {
+				if err := p.Process(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				after, _, _ := pendingCheckpoint(t, db, item.SourceID)
+				if !reflect.DeepEqual(before, after) {
+					t.Fatalf("pass %d moved unconsumed/future paid retry: before=%s after=%s", pass, before.RetryAt, after.RetryAt)
+				}
+				if ownerAfter, ok, err := db.GetLLMCache(ownerKey); err != nil || !ok || ownerAfter != ownerBefore {
+					t.Fatal("preservation probe changed retained request/model/owner")
+				}
+			}
+		})
+	}
+}
+
+// An already admitted exact source revision must consume its due paid result
+// before recovery can advance that checkpoint deadline for another queue turn.
+func TestReviewAlreadySelectedPaidOwnerConsumesWithoutFutureRetiming(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			complete, calls := false, 0
+			client := referenceTestLLM{respond: func(context.Context, string, string, *llm.Schema, any) error {
+				calls++
+				if !complete {
+					return &llm.PendingBatchError{Keys: []string{"paid"}}
+				}
+				return nil
+			}}
+			p := New(Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 1, RetryBackoff: time.Hour})
+			item := structuredWaveCandidate(t, p, "review:selected-paid", "Harbor")
+			payload, _ := json.Marshal(item)
+			if err := db.CommitIngestion("", time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)}}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, _ := llm.WithStructuredBatch(context.Background())
+			if err := p.Process(ctx, []scraper.RawItem{item}); err != nil {
+				t.Fatal(err)
+			}
+			cp, state, _ := pendingCheckpoint(t, db, item.SourceID)
+			retainGroundingManifest(t, db, p, state, "retained-provider-reference")
+			if delay := time.Until(cp.RetryAt); delay > 0 {
+				time.Sleep(delay + time.Millisecond)
+			}
+			complete = true
+			selected := groundingQueueItems(t, db, 200)
+			if len(selected) != 1 {
+				t.Fatalf("selected=%d", len(selected))
+			}
+			if err := p.Process(ctx, selected); err != nil {
+				t.Fatal(err)
+			}
+			seen, err := db.HasSeen(item.SourceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !seen || calls != 2 {
+				t.Fatalf("already selected ready paid result postponed by recovery: seen=%v calls=%d want2", seen, calls)
+			}
+		})
+	}
 }

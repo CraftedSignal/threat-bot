@@ -98,8 +98,6 @@ type Pipeline struct {
 	// heldFailure paces ERROR logs for publication failures during a hold.
 	heldFailureMu sync.Mutex
 	heldFailure   heldFailureState
-	// Mark complete only after every legacy page was read and scheduled.
-	pendingGroundingScheduleRecovered bool
 }
 
 type Config struct {
@@ -377,7 +375,7 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 	if err != nil {
 		return err
 	}
-	if err := p.recoverPendingGroundingSchedule(ctx); err != nil {
+	if err := p.recoverPendingGroundingSchedule(ctx, items); err != nil {
 		return fmt.Errorf("recovering pending grounding schedule: %w", err)
 	}
 	releaseErr := p.releaseClearedEditorialHolds(time.Now())

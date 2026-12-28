@@ -110,10 +110,34 @@ func (d *DB) PutProcessingCheckpoint(cp ProcessingCheckpoint) error {
 // ReplaceProcessingCheckpointIfUnchanged cannot overwrite a newer or deleted
 // candidate. The original delivery identity must remain the same.
 func (d *DB) ReplaceProcessingCheckpointIfUnchanged(old, next ProcessingCheckpoint) (bool, error) {
+	return d.replaceProcessingCheckpointIfUnchanged(old, next, "")
+}
+
+// RearmProcessingCheckpointAfterDelivery changes only the retry timestamp of
+// an unchanged due checkpoint whose exact source revision was already served.
+// The delivery and due checks share the checkpoint CAS, so a newer candidate,
+// unserved retry or future backoff cannot be retimed by a stale observation.
+func (d *DB) RearmProcessingCheckpointAfterDelivery(old ProcessingCheckpoint, revision string, retryAt time.Time) (bool, error) {
+	if old.RetryAt.IsZero() || revision == "" || !retryAt.After(old.RetryAt) {
+		return false, nil
+	}
+	next := old
+	next.RetryAt = retryAt
+	return d.replaceProcessingCheckpointIfUnchanged(old, next, revision)
+}
+
+func (d *DB) replaceProcessingCheckpointIfUnchanged(old, next ProcessingCheckpoint, deliveredRevision string) (bool, error) {
 	if old.SourceID != next.SourceID {
 		return false, fmt.Errorf("checkpoint source identity changed")
 	}
-	result, err := d.db.Exec(`UPDATE processing_checkpoints SET input_key=?,payload=?,retry_at=? WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?`, next.InputKey, next.Payload, next.RetryAt.UTC().Format(time.RFC3339Nano), old.SourceID, old.InputKey, old.Payload, old.RetryAt.UTC().Format(time.RFC3339Nano))
+	query := `UPDATE processing_checkpoints SET input_key=?,payload=?,retry_at=? WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?`
+	args := []any{next.InputKey, next.Payload, next.RetryAt.UTC().Format(time.RFC3339Nano), old.SourceID, old.InputKey, old.Payload, old.RetryAt.UTC().Format(time.RFC3339Nano)}
+	if deliveredRevision != "" {
+		query += ` AND julianday(retry_at)>julianday(?) AND julianday(retry_at)<=julianday('now')
+ AND EXISTS (SELECT 1 FROM ingestion_candidates c WHERE c.source_id=processing_checkpoints.source_id AND c.revision=? AND julianday(c.delivered_at)>=julianday(processing_checkpoints.retry_at))`
+		args = append(args, time.Time{}.UTC().Format(time.RFC3339Nano), deliveredRevision)
+	}
+	result, err := d.db.Exec(query, args...)
 	if err != nil {
 		return false, err
 	}
@@ -204,7 +228,9 @@ type PublicationIntent struct {
 }
 
 func (d *DB) ListPublicationIntents() ([]PublicationIntent, error) {
-	rows, err := d.db.Query("SELECT draft_id,brief_yaml,claim_key,complete_draft FROM publication_intents ORDER BY created_at,draft_id")
+	// Intents store UTC RFC3339Nano timestamps. Removing the trailing Z keeps
+	// variable-precision fractions in chronological order, including legacy rows.
+	rows, err := d.db.Query("SELECT draft_id,brief_yaml,claim_key,complete_draft FROM publication_intents ORDER BY rtrim(created_at,'Z'),draft_id")
 	if err != nil {
 		return nil, err
 	}

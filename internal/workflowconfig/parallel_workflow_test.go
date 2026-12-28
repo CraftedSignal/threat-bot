@@ -38,6 +38,7 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 			t.Errorf("%s can skip or ignore a required check", id)
 		}
 		exact := false
+		receiptUploads := 0
 		for _, raw := range job["steps"].([]any) {
 			step := raw.(map[string]any)
 			uses, _ := step["uses"].(string)
@@ -45,12 +46,28 @@ func TestParallelGoChecksRemainMandatoryAndUseExactCommit(t *testing.T) {
 				opts, _ := step["with"].(map[string]any)
 				exact = opts["ref"] == "${{ github.sha }}" && opts["persist-credentials"] == false
 			}
-			if step["continue-on-error"] == true || step["if"] != nil {
+			opts, _ := step["with"].(map[string]any)
+			receiptUpload := id == "race_pipeline" && step["name"] == "Retain pipeline race coverage receipt" &&
+				uses == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" && step["if"] == "always()" &&
+				opts["name"] == "pipeline-race-coverage-${{ github.run_id }}-${{ github.run_attempt }}" && opts["path"] == "${{ runner.temp }}/pipeline-race-coverage.json" && opts["if-no-files-found"] == "error"
+			if receiptUpload {
+				receiptUploads++
+			}
+			if step["continue-on-error"] == true || (step["if"] != nil && !receiptUpload) {
 				t.Errorf("%s has a skippable/failure-tolerant step", id)
+			}
+			if id == "race_pipeline" && strings.Contains(fmt.Sprint(step["run"]), "python3 .github/scripts/race-packages.py pipeline") {
+				env, _ := step["env"].(map[string]any)
+				if env["CI_RACE_COVERAGE_RECEIPT"] != "${{ runner.temp }}/pipeline-race-coverage.json" {
+					t.Error("pipeline execution does not bind the retained coverage receipt")
+				}
 			}
 		}
 		if !exact {
 			t.Errorf("%s does not check out the exact workflow commit", id)
+		}
+		if id == "race_pipeline" && receiptUploads != 1 {
+			t.Error("pipeline coverage receipt must be retained once even after failure")
 		}
 	}
 	var commands strings.Builder

@@ -639,7 +639,7 @@ func (p *Pipeline) dropAbandonedBatchItem(item scraper.RawItem) error {
 
 // finishShutdown releases batch state and publishes work completed before the
 // service context was canceled. Cancellation itself is not an operational
-// failure; a flush failure still is.
+// failure; publication errors retain their normal classification.
 func (p *Pipeline) finishShutdown(err error) error {
 	if errors.Is(err, paidadmission.ErrDeferred) {
 		p.releasePrefetch()
@@ -648,7 +648,7 @@ func (p *Pipeline) finishShutdown(err error) error {
 	p.releasePrefetch()
 	if p.autoPublish && p.publisher != nil {
 		if flushErr := p.publisher.Flush(); flushErr != nil {
-			p.logger.Error("bundle flush failed during shutdown", "error", flushErr)
+			p.logPublicationFailure("bundle flush failed during shutdown", flushErr)
 		}
 	}
 	return err

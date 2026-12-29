@@ -183,13 +183,17 @@ func (p *Pipeline) heldFailureDue(class string) bool {
 	return true
 }
 
-// logPublicationFailure logs a publication failure. A pure deferral is quiet:
-// nothing was attempted. A failed attempt during a hold raises an ERROR the
-// first time, when its class is new, and as a periodic reminder; in between it
-// is INFO that still carries the cause.
+// logPublicationFailure logs a publication failure. Admission deferral or a
+// competing journal owner leaves work for retry. A failed attempt during a hold
+// raises an ERROR the first time, when its class is new, and as a periodic
+// reminder; in between it is INFO that still carries the cause.
 func (p *Pipeline) logPublicationFailure(message string, err error) {
 	if paidadmission.OnlyDeferred(err) {
 		p.logger.Info("publication backpressure; paid work deferred")
+		return
+	}
+	if paidadmission.OnlyDeferred(err, storage.ErrPublicationBusy) {
+		p.logger.Info("publication deferred; another writer owns the journal", "error", err, "error_class", "publication_busy")
 		return
 	}
 	class := paidadmission.FailureClass(err)

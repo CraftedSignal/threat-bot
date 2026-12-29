@@ -73,10 +73,11 @@ func (g *Gate) Episode() uint64 {
 	return g.reopened.Load()
 }
 
-// OnlyDeferred reports whether every leaf of err's tree is ErrDeferred, meaning
-// nothing was attempted. errors.Is is not enough: errors.Join(ErrDeferred, e)
-// carries a real failure. nil is not deferred.
-func OnlyDeferred(err error) bool {
+// OnlyDeferred reports whether every leaf is ErrDeferred or an additional
+// expected deferral sentinel supplied by the caller. Identity matters:
+// errors.Is is not enough, and a joined real failure must remain a failure.
+// nil is not deferred.
+func OnlyDeferred(err error, additional ...error) bool {
 	if err == nil {
 		return false
 	}
@@ -87,7 +88,7 @@ func OnlyDeferred(err error) bool {
 			if child == nil {
 				continue
 			}
-			if !OnlyDeferred(child) {
+			if !OnlyDeferred(child, additional...) {
 				return false
 			}
 			deferred = true
@@ -95,12 +96,19 @@ func OnlyDeferred(err error) bool {
 		return deferred
 	case interface{ Unwrap() error }:
 		inner := e.Unwrap()
-		if inner == nil {
-			return err == ErrDeferred
+		if inner != nil {
+			return OnlyDeferred(inner, additional...)
 		}
-		return OnlyDeferred(inner)
 	}
-	return err == ErrDeferred
+	if err == ErrDeferred {
+		return true
+	}
+	for _, sentinel := range additional {
+		if err == sentinel {
+			return true
+		}
+	}
+	return false
 }
 
 // UnclassifiedFailure is the class of errors that carry no typed class.

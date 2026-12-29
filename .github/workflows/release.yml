@@ -107,17 +107,20 @@ jobs:
           [[ "$BUILT_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
           capability_directory="$(mktemp -d "$RUNNER_TEMP/reader-capability.XXXXXX")"
           cleanup() {
+            capture_exit=$?
+            trap - EXIT
             if [ -f "$capability_directory/container.id" ]; then
               container_id="$(cat "$capability_directory/container.id")"
               if [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]; then
-                docker rm --force "$container_id" >/dev/null 2>&1 || true
+                timeout --kill-after=5s 10s docker rm --force "$container_id" >/dev/null 2>&1 || true
               fi
-              rm -f "$capability_directory/container.id"
+              rm -f "$capability_directory/container.id" || true
             fi
-            rmdir "$capability_directory"
+            rmdir "$capability_directory" || true
+            exit "$capture_exit"
           }
           trap cleanup EXIT
-          timeout 30s docker run --rm --cidfile "$capability_directory/container.id" \
+          timeout --kill-after=5s 30s docker run --rm --cidfile "$capability_directory/container.id" \
             --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             "$BUILT_IMAGE_ID" publication-reader-floor --capabilities \
             | head -c 1025 > dist/reader-capabilities.json

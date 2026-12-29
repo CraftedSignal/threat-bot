@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -136,35 +137,85 @@ class ReleaseReaderContractTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "dist/release-record.json").exists())
 
-    def capture(self, payload=CAPABILITIES, exit_code=0):
+    def capture(self, payload=CAPABILITIES, exit_code=0, ignore_term=False, ignore_cleanup_term=False):
         binary = self.root / "bin"
         binary.mkdir(exist_ok=True)
         docker = binary / "docker"
         docker.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''\
-            import json, os, sys
+            import json, os, signal, subprocess, sys, time
             from pathlib import Path
             args = sys.argv[1:]
             with open(os.environ["DOCKER_CALLS"], "a") as stream:
                 stream.write(json.dumps(args) + "\\n")
+            with open(os.environ["STUB_IDENTITIES"], "a") as stream:
+                stream.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0)}) + "\\n")
             if args[0] == "run":
                 Path(args[args.index("--cidfile") + 1]).write_text("d" * 64)
+                if os.environ["IGNORE_TERM"] == "1":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    child = "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)"
+                    child_process = subprocess.Popen([sys.executable, "-c", child])
+                    with open(os.environ["STUB_IDENTITIES"], "a") as stream:
+                        stream.write(json.dumps({"pid": child_process.pid, "pgid": os.getpgid(child_process.pid)}) + "\\n")
                 sys.stdout.buffer.write(bytes.fromhex(os.environ["NATIVE_STDOUT_HEX"]))
                 sys.stdout.buffer.flush()
+                if os.environ["IGNORE_TERM"] == "1":
+                    while True:
+                        time.sleep(1)
                 raise SystemExit(int(os.environ["NATIVE_EXIT_CODE"]))
             if args[:2] == ["rm", "--force"]:
+                if os.environ["IGNORE_CLEANUP_TERM"] == "1":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    while True:
+                        time.sleep(1)
                 raise SystemExit(0)
             raise SystemExit(93)
         '''))
         docker.chmod(0o755)
         runtime = self.root / "runtime"
         runtime.mkdir(exist_ok=True)
+        invocation = getattr(self, "capture_invocation", 0) + 1
+        self.capture_invocation = invocation
+        calls_path = self.root / f"docker-calls-{invocation}.jsonl"
+        identities_path = self.root / f"stub-identities-{invocation}.jsonl"
         env = dict(self.env, PATH=str(binary) + os.pathsep + self.env["PATH"],
                    BUILT_IMAGE_ID=self.IMAGE_ID, RUNNER_TEMP=str(runtime),
-                   DOCKER_CALLS=str(self.root / "docker-calls.jsonl"),
-                   NATIVE_STDOUT_HEX=payload.hex(), NATIVE_EXIT_CODE=str(exit_code))
-        result = subprocess.run(["bash", "-c", self.run_body("Inspect publication reader capabilities")],
-                                cwd=self.root, env=env, capture_output=True, text=True)
-        calls = [json.loads(line) for line in (self.root / "docker-calls.jsonl").read_text().splitlines()]
+                   DOCKER_CALLS=str(calls_path), STUB_IDENTITIES=str(identities_path),
+                   NATIVE_STDOUT_HEX=payload.hex(), NATIVE_EXIT_CODE=str(exit_code),
+                   IGNORE_TERM=str(int(ignore_term)), IGNORE_CLEANUP_TERM=str(int(ignore_cleanup_term)))
+        script = self.run_body("Inspect publication reader capabilities")
+        # Accelerate durations only; use the actual timeout executable and process groups.
+        if ignore_term or ignore_cleanup_term:
+            script = script.replace("30s docker run", "1s docker run")
+            script = script.replace("10s docker rm", "1s docker rm")
+            script = script.replace("--kill-after=5s", "--kill-after=0.2s")
+        process = subprocess.Popen(["bash", "-c", script], cwd=self.root, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        exceeded = False
+        active = []
+        try:
+            stdout, stderr = process.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            exceeded = True
+        finally:
+            identities = [json.loads(line) for line in identities_path.read_text().splitlines()] if identities_path.exists() else []
+            if not exceeded:
+                for identity in identities:
+                    probe = subprocess.run(["ps", "-o", "stat=", "-p", str(identity["pid"])],
+                                           capture_output=True, text=True)
+                    if probe.returncode == 0 and not probe.stdout.strip().startswith("Z"):
+                        active.append(identity["pid"])
+            for pgid in {process.pid, *(identity["pgid"] for identity in identities)}:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            stdout, stderr = process.communicate(timeout=2)
+        self.assertFalse(exceeded, "capture/cleanup exceeded the finite outer safety deadline")
+        self.assertEqual(active, [], "owned Docker-boundary process remained live before harness cleanup")
+        result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+        calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
         return result, calls
 
     def test_build_capture_uses_immutable_image_restrictions_and_cleans_owned_container(self):
@@ -189,6 +240,18 @@ class ReleaseReaderContractTests(unittest.TestCase):
                 self.assertLessEqual((self.root / "dist/reader-capabilities.json").stat().st_size, 1025)
                 self.assertEqual(calls[-1], ["rm", "--force", "d" * 64])
                 self.assertEqual(list((self.root / "runtime").iterdir()), [])
+
+    def test_term_ignoring_capture_and_child_are_killed_before_owned_cid_cleanup(self):
+        result, calls = self.capture(ignore_term=True)
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertEqual(calls[-1], ["rm", "--force", "d" * 64])
+        self.assertEqual(list((self.root / "runtime").iterdir()), [])
+
+    def test_term_ignoring_cleanup_is_bounded_and_preserves_capture_failure(self):
+        result, calls = self.capture(exit_code=7, ignore_cleanup_term=True)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(calls[-1], ["rm", "--force", "d" * 64])
+        self.assertEqual(list((self.root / "runtime").iterdir()), [])
 
 
 if __name__ == "__main__":

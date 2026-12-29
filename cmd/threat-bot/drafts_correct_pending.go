@@ -214,10 +214,10 @@ func validatePendingMetadata(draft *storage.Draft, current *publisher.BundleBrie
 }
 
 // Update writers serialize YAML with RFC3339 seconds while SQL retains nanos.
-// Fractional YAML still has to match exactly; no stored timestamp is rewritten.
+// Only the writer's seconds form may lose precision; fractional YAML stays exact.
 func pendingTimestampMatches(sqlTime time.Time, yamlTime string) bool {
 	at, err := time.Parse(time.RFC3339Nano, yamlTime)
-	return err == nil && (sqlTime.Equal(at) || at.Nanosecond() == 0 && sqlTime.Truncate(time.Second).Equal(at))
+	return err == nil && (sqlTime.Equal(at) || yamlTime == at.Format(time.RFC3339) && sqlTime.Truncate(time.Second).Equal(at))
 }
 
 func backupPendingCorrection(dir, id, original string) (string, error) {

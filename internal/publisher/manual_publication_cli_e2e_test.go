@@ -36,7 +36,7 @@ func TestManualPublicationActualNativeCLI(t *testing.T) {
 				req.Host = ""
 				resp, e := f.p.client.Do(req)
 				if e != nil {
-					http.Error(w, "private fixture transport failed", 502)
+					http.Error(w, "private fixture transport failed", http.StatusBadGateway)
 					return
 				}
 				defer resp.Body.Close()

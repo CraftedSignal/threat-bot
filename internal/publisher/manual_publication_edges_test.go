@@ -193,7 +193,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 		}
 		raw, _ := json.Marshal(r.Intent)
 		if f.intent() != string(raw) {
-			t.Fatal(fmt.Sprintf("refused transition mutated authority %v", e))
+			t.Fatalf("refused transition mutated authority %v", e)
 		}
 	})
 	t.Run("selected_source_sql_type_is_revision_identity", func(t *testing.T) {

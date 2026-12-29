@@ -191,8 +191,7 @@ func validatePendingMetadata(draft *storage.Draft, current *publisher.BundleBrie
 		return fmt.Errorf("selected SQL/YAML lastmod metadata disagrees; separate review required")
 	}
 	if draft.Lastmod != nil {
-		at, err := time.Parse(time.RFC3339Nano, current.Lastmod)
-		if err != nil || !draft.Lastmod.Equal(at) {
+		if !pendingTimestampMatches(*draft.Lastmod, current.Lastmod) {
 			return fmt.Errorf("selected SQL/YAML lastmod metadata disagrees; separate review required")
 		}
 	}
@@ -207,12 +206,18 @@ func validatePendingMetadata(draft *storage.Draft, current *publisher.BundleBrie
 	}
 	for i, event := range events {
 		update := current.UpdateLog[i]
-		at, err := time.Parse(time.RFC3339Nano, update.At)
-		if err != nil || !event.At.Equal(at) || event.Level != update.Level || event.Summary != update.Summary || !slices.Equal(event.Sources, update.Sources) || !slices.Equal(event.SourceURLs, update.SourceURLs) {
+		if !pendingTimestampMatches(event.At, update.At) || event.Level != update.Level || event.Summary != update.Summary || !slices.Equal(event.Sources, update.Sources) || !slices.Equal(event.SourceURLs, update.SourceURLs) {
 			return fmt.Errorf("selected SQL/YAML update metadata disagrees; separate review required")
 		}
 	}
 	return nil
+}
+
+// Update writers serialize YAML with RFC3339 seconds while SQL retains nanos.
+// Only the writer's seconds form may lose precision; fractional YAML stays exact.
+func pendingTimestampMatches(sqlTime time.Time, yamlTime string) bool {
+	at, err := time.Parse(time.RFC3339Nano, yamlTime)
+	return err == nil && (sqlTime.Equal(at) || yamlTime == at.Format(time.RFC3339) && sqlTime.Truncate(time.Second).Equal(at))
 }
 
 func backupPendingCorrection(dir, id, original string) (string, error) {

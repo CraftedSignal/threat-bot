@@ -605,9 +605,18 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 		}
 		return db.UpdateDraftStatus(draft.ID, storage.StatusApproved, "")
 	}
-	var published int
+	batch := draftPublicationBatch{pub: pub}
+	hadErrors := false
+	recordFailure := func(err error) {
+		hadErrors = true
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	}
 	bufferForPublish := func(id, briefYAML string) {
-		var err error
+		brief, err := publisher.ParseBriefYAML(briefYAML)
+		if err != nil {
+			recordFailure(fmt.Errorf("parsing draft %s for publish: %w", id, err))
+			return
+		}
 		if pub.IsGCS() {
 			err = pub.PublishDraft(briefYAML, id, "")
 			if err == nil {
@@ -617,12 +626,11 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 			err = pub.Publish(briefYAML)
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error buffering %s for publish: %v\n", id, err)
+			recordFailure(fmt.Errorf("buffering %s for publish: %w", id, err))
 			return
 		}
-		published++
-		if published%publishBatchSize == 0 {
-			flushPublished(pub)
+		if err := batch.add(brief.ID); err != nil {
+			recordFailure(err)
 		}
 	}
 
@@ -641,11 +649,11 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 		for _, id := range ids {
 			d, err := db.GetDraft(id)
 			if err != nil || d == nil {
-				fmt.Fprintf(os.Stderr, "error fetching draft %s: %v\n", id, err)
+				recordFailure(fmt.Errorf("fetching draft %s: %w", id, err))
 				continue
 			}
 			if err := approve(d); err != nil {
-				fmt.Fprintf(os.Stderr, "error approving %s: %v\n", d.ID, err)
+				recordFailure(fmt.Errorf("approving %s: %w", d.ID, err))
 				continue
 			}
 			harvestGoldenExamples(db, d.BriefYAML, d.Source)
@@ -655,6 +663,9 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 
 			if *publish {
 				bufferForPublish(d.ID, d.BriefYAML)
+				if batch.failedFlush {
+					break
+				}
 			}
 		}
 		fmt.Printf("\n%d draft(s) approved\n", count)
@@ -668,11 +679,11 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 		for _, id := range remaining {
 			draft, err := db.GetDraft(id)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "error fetching draft %s: %v\n", id, err)
+				recordFailure(fmt.Errorf("fetching draft %s: %w", id, err))
 				continue
 			}
 			if err := approve(draft); err != nil {
-				fmt.Fprintf(os.Stderr, "error approving %s: %v\n", id, err)
+				recordFailure(fmt.Errorf("approving %s: %w", id, err))
 				continue
 			}
 			fmt.Printf("Approved: %s\n", id)
@@ -681,27 +692,33 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 
 			if *publish {
 				bufferForPublish(id, draft.BriefYAML)
+				if batch.failedFlush {
+					break
+				}
 			}
 		}
 	}
 
-	if *publish && published > 0 {
-		fmt.Printf("Flushing %d brief(s) to threat-feed repo...\n", published)
-		flushPublished(pub)
-		fmt.Printf("Published %d brief(s) successfully.\n", published)
+	if *publish {
+		if err := batch.flush(); err != nil {
+			recordFailure(err)
+		}
+		if batch.count() > 0 {
+			if hadErrors {
+				fmt.Printf("Published %d brief(s); one or more requested drafts failed.\n", batch.count())
+			} else {
+				fmt.Printf("Published %d brief(s) successfully.\n", batch.count())
+			}
+		}
+	}
+	if hadErrors {
+		os.Exit(1)
 	}
 }
 
 // publishBatchSize bounds how many briefs the publisher buffers before a
 // flush, so bulk approvals and republishes never hold every brief at once.
 const publishBatchSize = 100
-
-func flushPublished(pub *publisher.Publisher) {
-	if err := pub.Flush(); err != nil {
-		fmt.Fprintf(os.Stderr, "error publishing to threat-feed: %v\n", err)
-		os.Exit(1)
-	}
-}
 
 func handleDraftsReject(db *storage.DB, args []string) {
 	ids, reason, err := parseRejectArgs(args)
@@ -793,26 +810,47 @@ func handleDraftsRepublish(db *storage.DB, pub *publisher.Publisher, args []stri
 	}
 
 	fmt.Printf("Republishing %d approved draft(s) to bundle...\n", len(ids))
-	published := 0
+	batch := draftPublicationBatch{pub: pub}
+	hadErrors := false
+	recordFailure := func(err error) {
+		hadErrors = true
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	}
 	for _, id := range ids {
 		d, err := db.GetDraft(id)
 		if err != nil || d == nil {
-			fmt.Fprintf(os.Stderr, "error fetching %s: %v\n", id, err)
+			recordFailure(fmt.Errorf("fetching %s: %w", id, err))
+			continue
+		}
+		brief, err := publisher.ParseBriefYAML(d.BriefYAML)
+		if err != nil {
+			recordFailure(fmt.Errorf("parsing draft %s for publish: %w", id, err))
 			continue
 		}
 		if err := pub.Publish(d.BriefYAML); err != nil {
-			fmt.Fprintf(os.Stderr, "error buffering %s: %v\n", d.ID, err)
+			recordFailure(fmt.Errorf("buffering %s: %w", d.ID, err))
 			continue
 		}
-		published++
-		if published%publishBatchSize == 0 {
-			flushRepublished(pub)
+		if err := batch.add(brief.ID); err != nil {
+			recordFailure(err)
+		}
+		if batch.failedFlush {
+			break
 		}
 	}
 
-	if published > 0 {
-		flushRepublished(pub)
-		fmt.Printf("Published %d brief(s) to bundle.\n", published)
+	if err := batch.flush(); err != nil {
+		recordFailure(err)
+	}
+	if batch.count() > 0 {
+		if hadErrors {
+			fmt.Printf("Published %d brief(s); one or more requested drafts failed.\n", batch.count())
+		} else {
+			fmt.Printf("Published %d brief(s) to bundle.\n", batch.count())
+		}
+	}
+	if hadErrors {
+		os.Exit(1)
 	}
 }
 
@@ -846,13 +884,6 @@ func republishDraftIDs(db *storage.DB, since time.Time, excludeID, onlyID string
 		ids = append(ids, d.ID)
 	}
 	return ids, nil
-}
-
-func flushRepublished(pub *publisher.Publisher) {
-	if err := pub.Flush(); err != nil {
-		fmt.Fprintf(os.Stderr, "error flushing bundle: %v\n", err)
-		os.Exit(1)
-	}
 }
 
 // harvestGoldenExamples records each TTP (technique, evidence) pair from an

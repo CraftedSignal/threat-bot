@@ -192,7 +192,7 @@ func groundingTargetCVEs(doc map[string]any) map[string]bool {
 const maxAssemblyEvidenceCVEs = 32
 const assemblyEvidenceIncomplete = "Initial primary evidence coverage incomplete: some source CVEs could not be checked or exceeded the lookup budget. Do not infer their applicability or remediation.\n"
 
-func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, rules []sigma.Rule) (string, error) {
+func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, rules []sigma.Rule, revision ...*editorialCorrectionFeedback) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -220,7 +220,7 @@ func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scrape
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return p.assembler.assemble(ctx, item, extraction, rules, primary)
+	return p.assembler.assemble(ctx, item, extraction, rules, primary, revision...)
 }
 
 // The writer receives the records of the candidate's subject CVEs, the same

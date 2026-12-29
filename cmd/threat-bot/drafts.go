@@ -562,6 +562,10 @@ func handleDraftsShow(db *storage.DB, args []string) {
 	if draft.ValidationNotes != "" {
 		fmt.Printf("Validation Notes: %s\n", draft.ValidationNotes)
 	}
+	fmt.Printf("Draft Lifecycle: LastmodPresent=%t UpdateCount=%d ReviewedAtPresent=%t LastL3DispatchPresent=%t\n", draft.Lastmod != nil, draft.UpdateCount, draft.ReviewedAt != nil, draft.LastL3Dispatch != nil)
+	var sourceIDs []string
+	sourceIDsValid := json.Unmarshal([]byte(draft.SourceIDs), &sourceIDs) == nil
+	fmt.Printf("Source Identity: SourceIDsValid=%t SourceIDCount=%d\n", sourceIDsValid, len(sourceIDs))
 	correction, err := db.LatestHeldCorrectionStatus(draft.ID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error reading held correction: %v\n", err)

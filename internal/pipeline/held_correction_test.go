@@ -144,6 +144,7 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			calls := 0
+			groundingCalls := 0
 			pub := &heldCorrectionTestPublisher{fail: mode == "publication-outage"}
 			oracle := func(prompt string) error {
 				if !strings.Contains(prompt, "CERTFR-2026-AVI-1756") || !strings.Contains(prompt, "2.32.2") {
@@ -163,6 +164,7 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 				case *ExtractionResult:
 					*v = ExtractionResult{CVEs: []string{cve}, AffectedVendors: []string{"Easypanel"}, AffectedProducts: []string{"Easypanel"}, Summary: "CERT-FR lists Easypanel<2.32.2"}
 				case *groundingReport:
+					groundingCalls++
 					if err := oracle(prompt); err != nil {
 						return err
 					}
@@ -180,6 +182,9 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 						*v = groundingReport{}
 					}
 				default:
+					if !strings.Contains(prompt, finding) {
+						return errors.New("exact held finding absent from revision request")
+					}
 					return structuredFromText(revised, out)
 				}
 				return nil
@@ -250,6 +255,12 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 				if calls != 0 || evidenceCalls != 0 {
 					t.Fatalf("operator hold acquired evidence/model work: %d/%d", evidenceCalls, calls)
 				}
+			}
+			if mode == "confirmation-only" && groundingCalls == 0 {
+				t.Fatal("locally acceptable but stale remediation skipped factual grounding")
+			}
+			if wantChanged && groundingCalls == 0 {
+				t.Fatal("successful correction skipped grounding")
 			}
 			if mode == "invalid-primary" && calls != 0 {
 				t.Fatal("paid before complete evidence")

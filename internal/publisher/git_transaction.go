@@ -355,9 +355,9 @@ func isNonFastForward(err error) bool {
 	return message == "update is not a fast forward" || message == "update is not a fast-forward"
 }
 
-func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
+func (p *Publisher) sealGitPublication(tx *gitPublication) (string, string, error) {
 	if len(tx.staged) == 0 {
-		return nil
+		return "", "", nil
 	}
 	paths := make([]string, 0, len(tx.staged))
 	for path := range tx.staged {
@@ -387,7 +387,7 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 		"base_tree": tx.baseTree,
 		"tree":      entries,
 	}, &tree, nil); err != nil {
-		return err
+		return "", "", err
 	}
 
 	var commit struct {
@@ -399,10 +399,21 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 		"parents": []string{tx.baseCommit},
 		"author":  p.publicationAuthor(),
 	}, &commit, nil); err != nil {
-		return err
+		return "", "", err
 	}
 	if commit.SHA == "" {
-		return fmt.Errorf("GitHub returned an empty commit SHA")
+		return "", "", fmt.Errorf("GitHub returned an empty commit SHA")
+	}
+	return tree.SHA, commit.SHA, nil
+}
+
+func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
+	if len(tx.staged) == 0 {
+		return nil
+	}
+	_, target, err := p.sealGitPublication(tx)
+	if err != nil {
+		return err
 	}
 	var ref struct {
 		Object struct {
@@ -410,11 +421,11 @@ func (p *Publisher) commitGitPublicationAttempt(tx *gitPublication) error {
 		} `json:"object"`
 	}
 	if err := p.gitJSON(context.Background(), http.MethodPatch, "git/refs/heads/"+url.PathEscape(p.publicationBranch()), map[string]any{
-		"sha": commit.SHA, "force": false,
+		"sha": target, "force": false,
 	}, &ref, nil); err != nil {
 		return &publicationRefError{err: err}
 	}
-	if ref.Object.SHA != commit.SHA {
+	if ref.Object.SHA != target {
 		return errors.New("GitHub returned an unexpected committed ref SHA")
 	}
 	tx.refUpdated = true

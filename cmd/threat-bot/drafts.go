@@ -579,6 +579,18 @@ func handleDraftsShow(db *storage.DB, args []string) {
 		}
 		fmt.Printf("Correction Reason: %s\n", correction.Reason)
 	}
+	if publication, err := db.ManualPublicationStatus(draft.ID); err != nil {
+		fmt.Fprintf(os.Stderr, "Publication Obligation ERROR: %v\n", err)
+	} else {
+		var state struct {
+			Outstanding bool `json:"outstanding"`
+		}
+		if err = json.Unmarshal([]byte(publication), &state); err != nil {
+			fmt.Fprintf(os.Stderr, "Publication Obligation ERROR: %v\n", err)
+		} else if state.Outstanding {
+			fmt.Printf("Publication Obligation: %s\n", publication)
+		}
+	}
 	fmt.Println("\n--- Brief YAML ---")
 	fmt.Println(draft.BriefYAML)
 }
@@ -594,6 +606,20 @@ func handleDraftsApprove(db *storage.DB, pub *publisher.Publisher, args []string
 	if *publish && pub == nil {
 		fmt.Fprintln(os.Stderr, "error: --publish requires publish config (repo_slug and feed_public_key) in config.yaml")
 		os.Exit(1)
+	}
+
+	// One explicit legacy first publication uses typed durable authority. Bulk
+	// behavior keeps its existing contract and never silently adopts mode3.
+	if *publish && !pub.IsGCS() && *allAboveScore <= 0 && len(opts.ids) == 1 {
+		handled, err := publishSelectedManualDraft(pub, opts.ids[0], false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: manual publication retained or refused: %v\n", err)
+			os.Exit(1)
+		}
+		if handled {
+			fmt.Println("Git ref accepted; downstream site delivery is not verified.")
+			return
+		}
 	}
 
 	approve := func(draft *storage.Draft) error {
@@ -795,6 +821,18 @@ func handleDraftsRepublish(db *storage.DB, pub *publisher.Publisher, args []stri
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid --since: %v\n", err)
 			os.Exit(1)
+		}
+	}
+
+	if *onlyID != "" && !pub.IsGCS() {
+		handled, err := publishSelectedManualDraft(pub, *onlyID, true)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: manual publication retained or refused: %v\n", err)
+			os.Exit(1)
+		}
+		if handled {
+			fmt.Println("Git ref accepted; downstream site delivery is not verified.")
+			return
 		}
 	}
 

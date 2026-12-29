@@ -40,7 +40,7 @@ func (p *Publisher) PublishDraft(briefYAML, draftID, claimKey string) error {
 // is ignored by publication parsers and is never emitted in public artifacts.
 // This persisted wire marker predates the product rename. Keeping it unchanged
 // lets the previous deployed version recover receipts during an image rollback.
-const draftOutboxPrefix = "# ti-bot-draft-publication-v1 "
+const draftOutboxPrefix = storage.DraftPublicationOutboxPrefix
 
 type draftOutboxPayload struct {
 	Purpose   string             `json:"purpose,omitempty"`
@@ -61,6 +61,9 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 	if !strings.HasPrefix(raw, draftOutboxPrefix) {
 		return draftOutboxPayload{BriefYAML: raw}, nil
 	}
+	if storage.ManualPublicationWire(raw) {
+		return draftOutboxPayload{}, fmt.Errorf("typed or unknown publication metadata requires selected recovery")
+	}
 	line, body, ok := strings.Cut(raw, "\n")
 	if !ok {
 		return draftOutboxPayload{}, fmt.Errorf("draft outbox payload lacks metadata terminator")
@@ -70,7 +73,9 @@ func decodeDraftOutboxPayload(raw string) (draftOutboxPayload, error) {
 		return draftOutboxPayload{}, fmt.Errorf("decoding draft outbox metadata: %w", err)
 	}
 	var payload draftOutboxPayload
-	if err := json.Unmarshal(encoded, &payload); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(encoded)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil {
 		return payload, err
 	}
 	payload.BriefYAML = body

@@ -101,6 +101,11 @@ func (p *Publisher) RecoverPublication() (err error) {
 		return err
 	}
 	defer unlock()
+	return p.recoverPublicationLocked()
+}
+
+// The caller already owns the same DB sidecar lock for a selected manual send.
+func (p *Publisher) recoverPublicationLocked() error {
 	if err := p.cleanupInactiveSpools(); err != nil {
 		return err
 	}
@@ -111,7 +116,7 @@ func (p *Publisher) RecoverPublication() (err error) {
 	if p.backend != "gcs" {
 		return fmt.Errorf("unresolved GCS publication %s blocks legacy rollback", a.ID)
 	}
-	if err = p.initializeStorage(); err != nil {
+	if err := p.initializeStorage(); err != nil {
 		return err
 	}
 	return p.recoverStorageAttempt(a)
@@ -698,6 +703,9 @@ func (p *Publisher) backfillStorageMarkdown(slugs []string) error {
 }
 
 func (p *Publisher) publicationTime() time.Time {
+	if !p.manualAt.IsZero() {
+		return p.manualAt
+	}
 	if p.storageTx != nil {
 		return p.storageTx.attempt.RenderTime
 	}

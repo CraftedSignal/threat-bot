@@ -33,8 +33,19 @@ func (d *DB) UpsertPublishOutbox(id, kind, payload string) (int64, error) {
 	if isAdmissionControl(id, kind) {
 		return 0, errReservedAdmissionControl
 	}
+	if ManualPublicationWire(payload) {
+		return 0, manualError("typed_outbox_requires_authority")
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = manualGenericOutboxGuard(tx, id); err != nil {
+		return 0, err
+	}
 	var seq int64
-	err := d.db.QueryRow(
+	err = tx.QueryRow(
 		`INSERT INTO publish_outbox (brief_id, kind, brief_yaml, seq, enqueued_at)
 		 VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publish_outbox), ?)
 		 ON CONFLICT(brief_id) DO UPDATE SET kind = excluded.kind, brief_yaml = excluded.brief_yaml,
@@ -43,7 +54,10 @@ func (d *DB) UpsertPublishOutbox(id, kind, payload string) (int64, error) {
 		 RETURNING seq`,
 		id, kind, payload, time.Now().UTC().Format(time.RFC3339Nano), paidAdmissionKind,
 	).Scan(&seq)
-	return seq, err
+	if err != nil {
+		return 0, err
+	}
+	return seq, tx.Commit()
 }
 
 // ListPublishOutbox returns publication data only, oldest first. Reserved
@@ -73,20 +87,31 @@ func (d *DB) DeletePublishOutboxIfSeq(id string, seq int64) error {
 	if id == paidAdmissionID {
 		return errReservedAdmissionControl
 	}
-	result, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id = ? AND seq = ? AND kind<>?`, id, seq, paidAdmissionKind)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = manualGenericOutboxGuard(tx, id); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`DELETE FROM publish_outbox WHERE brief_id = ? AND seq = ? AND kind<>?`, id, seq, paidAdmissionKind)
 	if err != nil {
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err != nil || n != 0 {
+	if err != nil {
 		return err
 	}
+	if n != 0 {
+		return tx.Commit()
+	}
 	var reserved bool
-	if err = d.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM publish_outbox WHERE brief_id=? AND kind=?)`, id, paidAdmissionKind).Scan(&reserved); err != nil {
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM publish_outbox WHERE brief_id=? AND kind=?)`, id, paidAdmissionKind).Scan(&reserved); err != nil {
 		return err
 	}
 	if reserved {
 		return errReservedAdmissionControl
 	}
-	return nil
+	return tx.Commit()
 }

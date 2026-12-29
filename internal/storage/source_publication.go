@@ -70,6 +70,9 @@ func (d *DB) HoldPublicationIntent(id, payload, reason string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err = manualIntentGuard(tx, id); err != nil {
+		return err
+	}
 	var source, title string
 	err = tx.QueryRow(`SELECT d.source,d.id FROM drafts d JOIN publication_intents p ON p.draft_id=d.id WHERE d.id=? AND d.brief_yaml=? AND p.brief_yaml=?`, id, payload, payload).Scan(&source, &title)
 	if err == sql.ErrNoRows {

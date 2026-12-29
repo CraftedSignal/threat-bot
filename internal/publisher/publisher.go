@@ -86,6 +86,7 @@ type Publisher struct {
 	UseSegmented       bool              // when true, Flush uses FlushSegmented instead
 	retiredInFavourOf  map[string]string // retired brief ID -> canonical brief ID it is retired in favour of
 	rejectedIDs        []string          // brief IDs the latest segmented flush rejected
+	manualAt           time.Time         // nonzero only during selected manual staging
 	publication        *gitPublication
 	outbox             OutboxStore      // optional durable copy of pending briefs and digests
 	outboxSeq          map[string]int64 // outbox ID -> seq of the snapshot currently buffered
@@ -213,6 +214,9 @@ func (p *Publisher) ValidatePublication(briefYAML string) error {
 }
 
 func (p *Publisher) prepareBrief(briefYAML string) (*BundleBrief, error) {
+	return p.prepareBriefAt(briefYAML, time.Now())
+}
+func (p *Publisher) prepareBriefAt(briefYAML string, at time.Time) (*BundleBrief, error) {
 	if err := pipeline.ValidateBriefContract(briefYAML); err != nil {
 		return nil, fmt.Errorf("publication contract: %w", err)
 	}
@@ -220,7 +224,7 @@ func (p *Publisher) prepareBrief(briefYAML string) (*BundleBrief, error) {
 		return nil, fmt.Errorf("brief requires editorial review: %s", strings.Join(issues, "; "))
 	}
 	// Apply IOC confidence decay before parsing into the bundle brief.
-	decayedYAML := pipeline.ApplyDecay(briefYAML, time.Now(), pipeline.DefaultIOCDecayConfig())
+	decayedYAML := pipeline.ApplyDecay(briefYAML, at, pipeline.DefaultIOCDecayConfig())
 	if err := pipeline.ValidateBriefContract(decayedYAML); err != nil {
 		return nil, fmt.Errorf("publication contract: %w", err)
 	}

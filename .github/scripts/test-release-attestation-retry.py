@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Guard the release workflow's bounded provenance-attestation retries."""
 from pathlib import Path
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "release.yml"
@@ -47,6 +53,142 @@ class ReleaseAttestationRetryTests(unittest.TestCase):
         self.assertLess(retry_at, require_at)
         self.assertLess(require_at, container_at)
         self.assertLess(container_at, release_at)
+
+
+class ReleaseReaderContractTests(unittest.TestCase):
+    CAPABILITIES = b'{"schema_version":1,"reader_protocols":["manual-editorial-publication-v1"]}\n'
+    IMAGE_ID = "sha256:" + "b" * 64
+
+    def setUp(self):
+        self.workflow = WORKFLOW.read_text()
+        self.temp = tempfile.TemporaryDirectory(prefix="threat-bot-reader-release-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "dist").mkdir()
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "REPOSITORY": "CraftedSignal/threat-bot",
+            "VERSION": "v0.1.46",
+            "REVISION": "a" * 40,
+            "IMAGE": "ghcr.io/craftedsignal/threat-bot",
+            "DIGEST": "sha256:" + "c" * 64,
+        }
+
+    def run_body(self, name):
+        block = step_block(self.workflow, name)
+        self.assertIn("        run: |\n", block, name)
+        return textwrap.dedent(block.split("        run: |\n", 1)[1])
+
+    def python_body(self, name):
+        match = re.search(r"(?ms)^python3 - <<'PY'\n(.*?)^PY(?:\n|$)", self.run_body(name))
+        self.assertIsNotNone(match, name)
+        return match.group(1)
+
+    def record(self, payload=CAPABILITIES):
+        if payload is not None:
+            (self.root / "dist/reader-capabilities.json").write_bytes(payload)
+        return subprocess.run(
+            [sys.executable, "-c", self.python_body("Record published image identity")],
+            cwd=self.root, env=self.env, capture_output=True, text=True,
+        )
+
+    def test_exact_native_declaration_produces_schema_two_and_preserves_identity(self):
+        result = self.record()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / "dist/release-record.json").read_text()), {
+            "schema_version": 2,
+            "repository": "CraftedSignal/threat-bot",
+            "version": "v0.1.46",
+            "revision": "a" * 40,
+            "image": "ghcr.io/craftedsignal/threat-bot@sha256:" + "c" * 64,
+            "image_digest": "sha256:" + "c" * 64,
+            "platform": "linux/amd64",
+            "workflow": ".github/workflows/release.yml",
+            "reader_protocols": ["manual-editorial-publication-v1"],
+        })
+
+    def test_missing_native_declaration_cannot_create_a_reader_record(self):
+        result = self.record(None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "dist/release-record.json").exists())
+
+    def test_noncanonical_or_unsupported_native_bytes_cannot_create_a_reader_record(self):
+        invalid = [
+            b"", b"x" * 1025, b"help\n", b"\xff", self.CAPABILITIES + b"{}\n",
+            self.CAPABILITIES + b"log\n", self.CAPABILITIES.rstrip(b"\n"),
+            b'{"schema_version":true,"reader_protocols":["manual-editorial-publication-v1"]}\n',
+            b'{"schema_version":2,"reader_protocols":["manual-editorial-publication-v1"]}\n',
+            b'{"schema_version":1,"schema_version":1,"reader_protocols":["manual-editorial-publication-v1"]}\n',
+            b'{"schema_version":1,"reader_protocols":[]}\n',
+            b'{"schema_version":1,"reader_protocols":["unknown"]}\n',
+            b'{"schema_version":1,"reader_protocols":["manual-editorial-publication-v1","manual-editorial-publication-v1"]}\n',
+            b'{"schema_version":1,"reader_protocols":["manual-editorial-publication-v1"],"supports":true}\n',
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload[:100]):
+                result = self.record(payload)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "dist/release-record.json").exists())
+
+    def test_invalid_published_digest_still_refuses(self):
+        self.env["DIGEST"] = "latest"
+        result = self.record()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "dist/release-record.json").exists())
+
+    def capture(self, payload=CAPABILITIES, exit_code=0):
+        binary = self.root / "bin"
+        binary.mkdir(exist_ok=True)
+        docker = binary / "docker"
+        docker.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''\
+            import json, os, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            with open(os.environ["DOCKER_CALLS"], "a") as stream:
+                stream.write(json.dumps(args) + "\\n")
+            if args[0] == "run":
+                Path(args[args.index("--cidfile") + 1]).write_text("d" * 64)
+                sys.stdout.buffer.write(bytes.fromhex(os.environ["NATIVE_STDOUT_HEX"]))
+                sys.stdout.buffer.flush()
+                raise SystemExit(int(os.environ["NATIVE_EXIT_CODE"]))
+            if args[:2] == ["rm", "--force"]:
+                raise SystemExit(0)
+            raise SystemExit(93)
+        '''))
+        docker.chmod(0o755)
+        runtime = self.root / "runtime"
+        runtime.mkdir(exist_ok=True)
+        env = dict(self.env, PATH=str(binary) + os.pathsep + self.env["PATH"],
+                   BUILT_IMAGE_ID=self.IMAGE_ID, RUNNER_TEMP=str(runtime),
+                   DOCKER_CALLS=str(self.root / "docker-calls.jsonl"),
+                   NATIVE_STDOUT_HEX=payload.hex(), NATIVE_EXIT_CODE=str(exit_code))
+        result = subprocess.run(["bash", "-c", self.run_body("Inspect publication reader capabilities")],
+                                cwd=self.root, env=env, capture_output=True, text=True)
+        calls = [json.loads(line) for line in (self.root / "docker-calls.jsonl").read_text().splitlines()]
+        return result, calls
+
+    def test_build_capture_uses_immutable_image_restrictions_and_cleans_owned_container(self):
+        result, calls = self.capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "dist/reader-capabilities.json").read_bytes(), self.CAPABILITIES)
+        invocation = calls[0]
+        self.assertEqual(invocation[-3:], [self.IMAGE_ID, "publication-reader-floor", "--capabilities"])
+        for required in [["--network", "none"], ["--cap-drop", "ALL"],
+                         ["--security-opt", "no-new-privileges"]]:
+            self.assertTrue(any(invocation[index:index + 2] == required for index in range(len(invocation))))
+        self.assertIn("--read-only", invocation)
+        self.assertIn("--rm", invocation)
+        self.assertEqual(calls[-1], ["rm", "--force", "d" * 64])
+        self.assertEqual(list((self.root / "runtime").iterdir()), [])
+
+    def test_failed_or_oversized_capture_refuses_and_cleans_owned_container(self):
+        for payload, exit_code in [(self.CAPABILITIES, 7), (b"x" * 2048, 0), (b"help\n", 0)]:
+            with self.subTest(payload=payload[:30], exit_code=exit_code):
+                result, calls = self.capture(payload, exit_code)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertLessEqual((self.root / "dist/reader-capabilities.json").stat().st_size, 1025)
+                self.assertEqual(calls[-1], ["rm", "--force", "d" * 64])
+                self.assertEqual(list((self.root / "runtime").iterdir()), [])
 
 
 if __name__ == "__main__":

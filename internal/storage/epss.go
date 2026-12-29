@@ -62,54 +62,58 @@ func (d *DB) ReplaceEPSSScores(rows iter.Seq2[EPSSRow, error]) (int, error) {
 // loadEPSSStaging inserts rows into the staging table, committing every
 // epssLoadBatchRows rows.
 func (d *DB) loadEPSSStaging(rows iter.Seq2[EPSSRow, error]) (int, error) {
-	var tx *sql.Tx
-	var stmt *sql.Stmt
-	defer func() {
-		if tx != nil {
-			_ = stmt.Close()
-			_ = tx.Rollback()
-		}
-	}()
-	commit := func() error {
-		if err := stmt.Close(); err != nil {
-			return fmt.Errorf("closing EPSS staging insert: %w", err)
-		}
-		err := tx.Commit()
-		tx, stmt = nil, nil
-		return err
-	}
-
+	// The iterator can read from a live HTTP response. Consume each bounded
+	// window before taking SQLite's writer lock, never while a transaction is open.
+	batch := make([]EPSSRow, 0, epssLoadBatchRows)
 	n := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := d.insertEPSSStagingBatch(batch); err != nil {
+			return err
+		}
+		n += len(batch)
+		batch = batch[:0]
+		return nil
+	}
 	for row, err := range rows {
 		if err != nil {
 			return 0, err
 		}
-		if tx == nil {
-			if tx, err = d.db.Begin(); err != nil {
-				return 0, err
-			}
-			if stmt, err = tx.Prepare("INSERT OR REPLACE INTO epss_scores_next (cve_id, epss, percentile) VALUES (?, ?, ?)"); err != nil {
-				_ = tx.Rollback()
-				tx = nil
-				return 0, err
-			}
-		}
-		if _, err := stmt.Exec(row.CVEID, row.EPSS, row.Percentile); err != nil {
-			return 0, err
-		}
-		n++
-		if n%epssLoadBatchRows == 0 {
-			if err := commit(); err != nil {
+		batch = append(batch, row)
+		if len(batch) == epssLoadBatchRows {
+			if err := flush(); err != nil {
 				return 0, err
 			}
 		}
 	}
-	if tx != nil {
-		if err := commit(); err != nil {
-			return 0, err
-		}
+	if err := flush(); err != nil {
+		return 0, err
 	}
 	return n, nil
+}
+
+func (d *DB) insertEPSSStagingBatch(batch []EPSSRow) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare("INSERT OR REPLACE INTO epss_scores_next (cve_id, epss, percentile) VALUES (?, ?, ?)")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, row := range batch {
+		if _, err := stmt.Exec(row.CVEID, row.EPSS, row.Percentile); err != nil {
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		return fmt.Errorf("closing EPSS staging insert: %w", err)
+	}
+	return tx.Commit()
 }
 
 // EPSSScore returns the stored EPSS score for a CVE and whether one exists.

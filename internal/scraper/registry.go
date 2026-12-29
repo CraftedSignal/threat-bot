@@ -182,8 +182,10 @@ func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.I
 		go func(entry *scraperEntry, s Scraper) {
 			defer wg.Done()
 			failState := func(operation string, err error) {
-				failure := fmt.Errorf("%s: %s: %w", s.Name(), operation, err)
-				r.recordError(s.Name(), failure)
+				failure := scraperPollError{source: s.Name(), operation: operation, err: err}
+				health, _ := r.recordError(s.Name(), failure)
+				failure.errorClass = health.LastErrorClass
+				failure.consecutiveErrors = health.ConsecutiveErrors
 				mu.Lock()
 				errs = append(errs, failure)
 				durableErrs = append(durableErrs, failure)
@@ -257,6 +259,7 @@ func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.I
 					mu.Lock()
 					errs = append(errs, scraperPollError{
 						source:            s.Name(),
+						operation:         scraperPollOperation,
 						err:               err,
 						expectedUpstream:  health.LastErrorExpectedUpstream,
 						errorClass:        health.LastErrorClass,
@@ -438,6 +441,9 @@ func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.I
 		var pollErr scraperPollError
 		if errors.As(err, &pollErr) {
 			args = append(args, "source", pollErr.source, "error_class", pollErr.errorClass, "consecutive_errors", pollErr.consecutiveErrors)
+			if pollErr.operation != "" {
+				args = append(args, "operation", pollErr.operation)
+			}
 		}
 		if isExpectedUpstreamScraperError(err) {
 			r.logger.Warn("scraper upstream unavailable", args...)
@@ -449,8 +455,11 @@ func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.I
 	return allItems, errors.Join(durableErrs...)
 }
 
+const scraperPollOperation = "poll"
+
 type scraperPollError struct {
 	source            string
+	operation         string
 	err               error
 	expectedUpstream  bool
 	errorClass        string
@@ -458,7 +467,11 @@ type scraperPollError struct {
 }
 
 func (e scraperPollError) Error() string {
-	return fmt.Sprintf("%s: poll: %v", e.source, e.err)
+	operation := e.operation
+	if operation == "" {
+		operation = scraperPollOperation
+	}
+	return fmt.Sprintf("%s: %s: %v", e.source, operation, e.err)
 }
 
 func (e scraperPollError) Unwrap() error {
@@ -495,6 +508,9 @@ func isExpectedUpstreamScraperError(err error) bool {
 }
 
 func scraperErrorClass(err error) string {
+	if storage.IsSQLiteBusy(err) {
+		return "storage_busy"
+	}
 	var invalid x509.CertificateInvalidError
 	var unknown x509.UnknownAuthorityError
 	var hostname x509.HostnameError
@@ -522,6 +538,9 @@ func scraperErrorClass(err error) string {
 func boundedScraperError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if storage.IsSQLiteBusy(err) {
+		return "SQLite writer busy"
 	}
 	if scraperErrorClass(err) == "tls_certificate" {
 		return "upstream TLS certificate verification failed"

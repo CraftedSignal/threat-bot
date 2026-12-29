@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -203,4 +204,34 @@ func newCommandPublisher(cfg *config.Config, logger *slog.Logger, db *storage.DB
 		}
 	}
 	return pub, nil
+}
+
+// manualPublicationRecovery constructs a fresh selected publisher with no model,
+// paid gate, pruning or global restore. Explicit operator authority is recoverable
+// independently of AutoPublish; ordinary writer authority is unchanged.
+func manualPublicationRecovery(cfg *config.Config, logger *slog.Logger, db *storage.DB) func(string) error {
+	return func(id string) error {
+		if !publicationConfigured(cfg) || (cfg.Publish.Backend != "" && cfg.Publish.Backend != "git") {
+			return fmt.Errorf("manual publication requires configured native Git backend")
+		}
+		pub, err := newCommandPublisher(cfg, logger, db, nil)
+		if err != nil {
+			return err
+		}
+		pub.UseSegmented = true
+		return pub.RecoverManualDraft(id)
+	}
+}
+
+// A complete pinned existing-identity classification is the only generic
+// fallback. Refusal, unknown remote state and an existing obligation stay held.
+func publishSelectedManualDraft(pub *publisher.Publisher, id string, approvedOnly bool) (bool, error) {
+	_, err := pub.AdmitManualDraft(id, approvedOnly)
+	if errors.Is(err, publisher.ErrManualExistingPublication) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	return true, pub.RecoverManualDraft(id)
 }

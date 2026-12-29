@@ -34,8 +34,10 @@ const (
 	unbriefedCVEStatePrefix = "unbriefed-cve:"
 	// unbriefedCVEActivatedKey holds the time of the first successful check,
 	// written once and never reset: evidence older than it is backlog.
-	unbriefedCVEActivatedKey = "unbriefed-cve:activated"
-	unbriefedCVEStatePeriod  = "alerted"
+	unbriefedCVEActivatedKey               = "unbriefed-cve:activated"
+	unbriefedCVEStatePeriod                = "alerted"
+	manualPublicationStatePrefix           = "manual-publication:"
+	ManualPublicationOutstandingErrorClass = "manual_publication_outstanding"
 )
 
 // UnbriefedCVEMonitor logs an error when several sources report one CVE for
@@ -422,6 +424,9 @@ func (m *UnbriefedCVEMonitor) Check(ctx context.Context, now time.Time) error {
 	if m == nil || !m.cfg.On() {
 		return nil
 	}
+	if err := m.checkManualPublicationObligations(ctx, now); err != nil {
+		return err
+	}
 	drafts := draftCache{}
 	cases, err := m.qualifying(ctx, now, drafts)
 	if err != nil {
@@ -518,4 +523,45 @@ func pickItemIDs(ids []string, items map[string]*evidenceItem, limit int) []stri
 		sorted = sorted[:limit]
 	}
 	return sorted
+}
+
+// PublicationObligations is the separate publication signal. SQL approved
+// coverage remains editorial coverage; no absent historical row proves delivery.
+func (m *UnbriefedCVEMonitor) PublicationObligations(ctx context.Context) ([]storage.ManualPublicationObligation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	facts, err := m.db.InspectManualPublications()
+	if err != nil {
+		return nil, fmt.Errorf("reading manual publication obligations: %w", err)
+	}
+	return facts.Obligations, nil
+}
+func (m *UnbriefedCVEMonitor) checkManualPublicationObligations(ctx context.Context, now time.Time) error {
+	obligations, err := m.PublicationObligations(ctx)
+	if err != nil {
+		return err
+	}
+	for _, o := range obligations {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		identity := o.AcceptanceID
+		if identity == "" {
+			identity = storage.ManualHash([]byte(o.DraftID + "\x00" + o.BriefID + "\x00" + o.IntentSHA256))
+		}
+		key := manualPublicationStatePrefix + identity
+		last, err := m.db.GetDigestState(key)
+		if err != nil {
+			return err
+		}
+		if last != nil && now.Sub(last.LastPublished) < m.cfg.RealertInterval {
+			continue
+		}
+		if err = m.db.SaveDigestState(key, now, unbriefedCVEStatePeriod); err != nil {
+			return err
+		}
+		m.logger.Error("manual publication obligation remains outstanding", "error_class", ManualPublicationOutstandingErrorClass, "publication_contract", storage.ManualPublicationContract, "draft_id", o.DraftID, "brief_id", o.BriefID, "acceptance_id", o.AcceptanceID, "intent_sha256", o.IntentSHA256, "phase", o.Phase, "candidate_sha256", o.CandidateSHA256, "source_sha256", o.SourceSHA256, "target_commit", o.TargetCommit, "physical_sends", o.PhysicalSends, "git_ref_accepted", o.GitRefAccepted, "site_delivery", "unknown", "obligation_error", o.Error, "outbox_only", o.OutboxOnly)
+	}
+	return nil
 }

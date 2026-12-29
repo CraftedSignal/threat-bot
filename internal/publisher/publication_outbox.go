@@ -208,6 +208,17 @@ func (p *Publisher) persistOutbox(id, kind, payload string) error {
 			return fmt.Errorf("gcs outbox must share its durable journal")
 		}
 	}
+	// Legacy command publishers can have a journal without a durable generic
+	// outbox. They must still respect an existing selected manual authority.
+	if p.journal != nil {
+		owned, err := p.journal.ManualPublicationOwnsBrief(id)
+		if err != nil {
+			return err
+		}
+		if owned {
+			return fmt.Errorf("manual authority owns publication identity %q", id)
+		}
+	}
 	if p.outbox == nil {
 		return nil
 	}
@@ -316,6 +327,18 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 		if row.ID == paidadmission.ControlID || row.Kind == paidadmission.ControlKind {
 			continue
 		}
+		if storage.ManualPublicationWire(row.Payload) {
+			return restored, fmt.Errorf("typed manual/foreign outbox requires selected recovery; row retained")
+		}
+		if p.journal != nil {
+			owned, err := p.journal.ManualPublicationOwnsBrief(row.ID)
+			if err != nil {
+				return restored, err
+			}
+			if owned {
+				return restored, fmt.Errorf("manual authority requires selected recovery; row retained")
+			}
+		}
 		switch row.Kind {
 		case storage.OutboxKindRetirement:
 			var payload retirementOutboxPayload
@@ -346,6 +369,9 @@ func (p *Publisher) RestoreOutbox() (int, error) {
 		default:
 			payload, err := decodeDraftOutboxPayload(row.Payload)
 			if err != nil {
+				if strings.HasPrefix(row.Payload, draftOutboxPrefix) {
+					return restored, fmt.Errorf("private publication metadata invalid; row retained: %w", err)
+				}
 				unrestorable[row.ID] = true
 				p.dropUnrestorable(row, err)
 				continue

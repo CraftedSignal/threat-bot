@@ -248,19 +248,44 @@ func (d *DB) DeletePublishOutboxExact(r OutboxRow) error {
 	if isAdmissionControl(r.ID, r.Kind) {
 		return errReservedAdmissionControl
 	}
-	_, err := d.db.Exec(`DELETE FROM publish_outbox WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, r.ID, r.Kind, r.Seq, r.Payload)
-	return err
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = manualGenericOutboxGuard(tx, r.ID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`DELETE FROM publish_outbox WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, r.ID, r.Kind, r.Seq, r.Payload)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (d *DB) ReplacePublishOutboxExact(r OutboxRow, payload string) (bool, error) {
 	if isAdmissionControl(r.ID, r.Kind) {
 		return false, errReservedAdmissionControl
 	}
-	result, err := d.db.Exec(`UPDATE publish_outbox SET brief_yaml=? WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, payload, r.ID, r.Kind, r.Seq, r.Payload)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if ManualPublicationWire(payload) {
+		return false, manualError("typed_outbox_requires_authority")
+	}
+	if err = manualGenericOutboxGuard(tx, r.ID); err != nil {
+		return false, err
+	}
+	result, err := tx.Exec(`UPDATE publish_outbox SET brief_yaml=? WHERE brief_id=? AND kind=? AND seq=? AND brief_yaml=?`, payload, r.ID, r.Kind, r.Seq, r.Payload)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n == 1, err
+	if err != nil {
+		return false, err
+	}
+	return n == 1, tx.Commit()
 }
 
 // PublicationJournalPath returns the SQLite canonical file path without taking a transaction.

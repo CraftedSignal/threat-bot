@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,7 @@ type Pipeline struct {
 	watchlistMu            sync.RWMutex
 	watchlist              *Watchlist
 	correlator             *Correlator
+	manualRecovery         func(string) error
 	publisher              BriefPublisher
 	noticeVerifier         NoticeServedVerifier
 	sigmaIdx               *sigma.Index
@@ -125,6 +127,7 @@ type Config struct {
 	TrustedSources         []string             // deprecated: use SourceConfidence instead
 	SourceConfidence       map[string]float64   // per-source confidence multiplier (0.0-1.0)
 	SourceSignalThresholds map[string]int       // opt-in deterministic pre-LLM gate by source
+	ManualRecovery         func(string) error   // selected operator authority; never generic/paid completion
 	Publisher              BriefPublisher       // nil = no auto-publish
 	NoticeVerifier         NoticeServedVerifier // model-free GCS notice recovery/serving proof only
 	AutoPublish            bool
@@ -349,6 +352,7 @@ func New(cfg Config) *Pipeline {
 		correlator:             correlator,
 		watchlist:              cfg.Watchlist,
 		publisher:              cfg.Publisher,
+		manualRecovery:         cfg.ManualRecovery,
 		noticeVerifier:         cfg.NoticeVerifier,
 		sigmaIdx:               cfg.SigmaIdx,
 		logger:                 cfg.Logger,
@@ -389,6 +393,9 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 	}
 	releaseErr := p.releaseClearedEditorialHolds(time.Now())
 	intents, _ := p.db.ListPublicationIntents()
+	ordinaryIntentPending := slices.ContainsFunc(intents, func(intent storage.PublicationIntent) bool {
+		return intent.Mode != storage.ManualPublicationMode
+	})
 	recoveryErr := errors.Join(releaseErr, p.recoverPublicationIntents())
 	if recoveryErr != nil {
 		p.logPublicationFailure("publication recovery failed", recoveryErr)
@@ -399,7 +406,7 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 				p.logPublicationFailure("held bundle flush failed", err)
 			}
 		}
-	} else if (p.hasPrefetcher() || len(intents) > 0) && p.autoPublish && p.publisher != nil {
+	} else if (p.hasPrefetcher() || ordinaryIntentPending) && p.autoPublish && p.publisher != nil {
 		if err := p.publisher.Flush(); err != nil {
 			p.logPublicationFailure("recovered bundle flush failed", err)
 		}

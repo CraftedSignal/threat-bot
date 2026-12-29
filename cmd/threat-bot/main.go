@@ -64,6 +64,11 @@ func main() {
 		}
 	}
 	switch cmd {
+	case "publication-reader-floor":
+		if err := runPublicationReaderFloor(args[1:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "publication-reader-floor: %v\n", err)
+			os.Exit(2)
+		}
 	case "batch-recovery":
 		if err := runBatchRecovery(args[1:], os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "batch-recovery: %v\n", err)
@@ -107,6 +112,8 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Commands:")
 	fmt.Fprintln(os.Stderr, "  version          Show version and source revision (offline)")
+	fmt.Fprintln(os.Stderr, "  publication-reader-floor --capabilities  Report reader protocol capability offline")
+	fmt.Fprintln(os.Stderr, "  publication-reader-floor --db PATH --binding-json FILE --pod-uid-env POD_UID [--output FILE]  Inspect publication metadata with read-only SQL")
 	fmt.Fprintln(os.Stderr, "  config validate [--command run]  Validate configuration offline; no database writes")
 	fmt.Fprintln(os.Stderr, "  run              Poll sources and generate drafts (network, provider calls, database writes; optional publish)")
 	fmt.Fprintln(os.Stderr, "  drafts list      List pending draft briefs")

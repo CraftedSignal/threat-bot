@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -101,6 +102,19 @@ func runSourcesUnbriefedCVEs(args []string) {
 }
 
 func listUnbriefedCVEs(ctx context.Context, out io.Writer, m *pipeline.UnbriefedCVEMonitor, now time.Time) error {
+	obligations, err := m.PublicationObligations(ctx)
+	if err != nil {
+		return err
+	}
+	for _, o := range obligations {
+		raw, err := json.Marshal(o)
+		if err != nil {
+			return err
+		}
+		if _, err = fmt.Fprintf(out, "Manual publication outstanding (site delivery unknown): %s\n", raw); err != nil {
+			return err
+		}
+	}
 	cases, err := m.Qualifying(ctx, now)
 	if err != nil {
 		return err

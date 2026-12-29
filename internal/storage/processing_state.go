@@ -230,12 +230,13 @@ func completeSeenRevision(tx *sql.Tx, id, source, title, revision string, eviden
 type PublicationIntent struct {
 	DraftID, BriefYAML, ClaimKey string
 	CompleteDraft                bool
+	Mode                         int // 3 is selected manual authority, never generic completion.
 }
 
 func (d *DB) ListPublicationIntents() ([]PublicationIntent, error) {
 	// Intents store UTC RFC3339Nano timestamps. Removing the trailing Z keeps
 	// variable-precision fractions in chronological order, including legacy rows.
-	rows, err := d.db.Query("SELECT draft_id,brief_yaml,claim_key,complete_draft FROM publication_intents ORDER BY rtrim(created_at,'Z'),draft_id")
+	rows, err := d.db.Query("SELECT draft_id,CASE WHEN complete_draft=3 THEN '' ELSE brief_yaml END,claim_key,complete_draft FROM publication_intents ORDER BY rtrim(created_at,'Z'),draft_id")
 	if err != nil {
 		return nil, err
 	}
@@ -243,18 +244,36 @@ func (d *DB) ListPublicationIntents() ([]PublicationIntent, error) {
 	var out []PublicationIntent
 	for rows.Next() {
 		var p PublicationIntent
-		if err := rows.Scan(&p.DraftID, &p.BriefYAML, &p.ClaimKey, &p.CompleteDraft); err != nil {
+		if err := rows.Scan(&p.DraftID, &p.BriefYAML, &p.ClaimKey, &p.Mode); err != nil {
 			return nil, err
 		}
+		if p.Mode != 0 && p.Mode != 1 && p.Mode != ManualPublicationMode {
+			return nil, manualError("unsupported_intent_mode")
+		}
+		p.CompleteDraft = p.Mode == 1
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 func (d *DB) DeletePublicationIntent(id, payload string) error {
-	_, err := d.db.Exec("DELETE FROM publication_intents WHERE draft_id=? AND brief_yaml=?", id, payload)
-	return err
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = manualIntentGuard(tx, id); err != nil {
+		return err
+	}
+	_, err = tx.Exec("DELETE FROM publication_intents WHERE draft_id=? AND brief_yaml=? AND complete_draft IN (0,1)", id, payload)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func insertPublicationIntent(tx *sql.Tx, id, payload, claim string, complete bool) error {
+	if err := manualIntentGuard(tx, id); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`INSERT INTO publication_intents(draft_id,brief_yaml,claim_key,complete_draft,created_at) VALUES(?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET brief_yaml=excluded.brief_yaml,claim_key=CASE WHEN excluded.claim_key<>'' THEN excluded.claim_key ELSE publication_intents.claim_key END,complete_draft=MAX(publication_intents.complete_draft,excluded.complete_draft),created_at=excluded.created_at`, id, payload, claim, complete, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }

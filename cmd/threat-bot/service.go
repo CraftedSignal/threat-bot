@@ -203,6 +203,7 @@ func runScraper() {
 		MaxGroundingAttempts:     cfg.Pipeline.MaxGroundingAttempts,
 		SourceConfidence:         cfg.Pipeline.SourceConfidence,
 		SourceSignalThresholds:   cfg.Pipeline.SourceSignalThresholds,
+		ManualRecovery:           manualPublicationRecovery(cfg, logger, db),
 		Publisher:                briefPublisherOrNil(pub),
 		NoticeVerifier:           noticeVerifier,
 		AutoPublish:              cfg.Pipeline.AutoPublish,

@@ -24,6 +24,7 @@ const heldCorrectionLease = 10 * time.Minute
 const heldCorrectionHeartbeat = time.Minute
 const heldCorrectionProbePause = 2 * time.Hour
 const heldCorrectionUnavailableClass = "held_correction_unavailable"
+const heldCorrectionEditorialUnresolved = "editorial_target_unresolved"
 
 type heldCorrectionEvidenceSource struct{ SourceID, URL, Revision, RawSHA256, Text string }
 type heldCorrectionEvidence struct {
@@ -33,12 +34,51 @@ type heldCorrectionEvidence struct {
 	Primary    map[string]*CVEMeta
 	Provenance []heldCorrectionEvidenceSource
 }
+
+// The payload already owns the immutable candidate in BeforeYAML. Persist
+// only the finding here; build the complete revision input at request time.
+type heldCorrectionFeedback struct{ Finding string }
+
 type heldCorrectionPayload struct {
 	Version                 int
 	BeforeYAML, BeforeNotes string
 	Evidence                heldCorrectionEvidence
+	Feedback                *heldCorrectionFeedback `json:",omitempty"`
 }
 type heldEvidenceProvider func(context.Context, *storage.Draft) (*heldCorrectionEvidence, error)
+
+// Payload versions pin behavior at admission. Existing v1 intents retain their
+// exact assembly request and paid-call identities; a new release never upgrades
+// an already admitted attempt or renews its evidence-bound budget.
+func (payload heldCorrectionPayload) editorialFeedback() (*editorialCorrectionFeedback, error) {
+	if payload.Version == 1 {
+		return nil, nil
+	}
+	if payload.Version != 2 || payload.Feedback == nil {
+		return nil, fmt.Errorf("invalid held editorial feedback")
+	}
+	feedback := &editorialCorrectionFeedback{Finding: payload.Feedback.Finding, PreviousCandidate: payload.BeforeYAML}
+	if err := feedback.validate(); err != nil {
+		return nil, err
+	}
+	notes, _, ok := splitDraftNotes(payload.BeforeNotes)
+	if !ok {
+		return nil, fmt.Errorf("invalid held editorial notes")
+	}
+	holds := 0
+	for _, note := range notes {
+		if strings.HasPrefix(note, storage.EditorialHoldNotePrefix) {
+			if note != storage.EditorialHoldNotePrefix+payload.Feedback.Finding {
+				return nil, fmt.Errorf("mismatched held editorial finding")
+			}
+			holds++
+		}
+	}
+	if holds != 1 {
+		return nil, fmt.Errorf("missing exact held editorial finding")
+	}
+	return feedback, nil
+}
 
 func (p *Pipeline) heldCorrectionEligible(d *storage.Draft, owners map[string]storage.DraftCandidateOwnership) (bool, error) {
 	if owner := owners[d.ID]; owner.Active || owner.Review {
@@ -187,7 +227,7 @@ func (p *Pipeline) processHeldCorrections(ctx context.Context, published *int) e
 			p.logger.Debug("held correction current evidence incomplete", "draft_id", d.ID, "error", err)
 			break
 		}
-		payload, _ := json.Marshal(heldCorrectionPayload{Version: 1, BeforeYAML: d.BriefYAML, BeforeNotes: d.ValidationNotes, Evidence: *evidence})
+		payload, _ := json.Marshal(heldCorrectionPayload{Version: 2, BeforeYAML: d.BriefYAML, BeforeNotes: d.ValidationNotes, Evidence: *evidence, Feedback: &heldCorrectionFeedback{Finding: heldCorrectionResponseFinding}})
 		_, err = p.db.AdmitHeldCorrection(storage.HeldCorrectionProposal{DraftID: d.ID, BriefID: briefID, SnapshotSHA256: snapshot, EvidenceSHA256: evidence.semanticDigest(), SourceID: evidence.Item.SourceID, Subjects: subjects, Payload: string(payload)}, time.Now())
 		if err != nil {
 			p.logger.Debug("held correction admission fenced", "draft_id", d.ID, "error", err)
@@ -203,8 +243,11 @@ func (p *Pipeline) processHeldCorrections(ctx context.Context, published *int) e
 		return p.db.YieldHeldCorrection(claim, "superseded", time.Time{}, err.Error(), time.Now())
 	}
 	var payload heldCorrectionPayload
-	if json.Unmarshal([]byte(claim.Payload), &payload) != nil || payload.Version != 1 || payload.Evidence.semanticDigest() != claim.EvidenceSHA256 || payload.Evidence.validate(claim.Subjects) != nil {
+	if json.Unmarshal([]byte(claim.Payload), &payload) != nil || (payload.Version != 1 && payload.Version != 2) || payload.Evidence.semanticDigest() != claim.EvidenceSHA256 || payload.Evidence.validate(claim.Subjects) != nil {
 		return owner.terminal("malformed frozen correction evidence", false)
+	}
+	if _, err := payload.editorialFeedback(); err != nil {
+		return owner.terminal("malformed frozen editorial feedback", false)
 	}
 	owner.payload = payload
 	workCtx, cancel := context.WithCancel(ctx)
@@ -344,7 +387,11 @@ func (p *Pipeline) runHeldCandidate(ctx context.Context, o *heldCandidateOwner) 
 		}
 	}
 	if state.Stage == "assembly" {
-		body, err := p.assembleWithVerifiedEvidence(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "assembly"}), state.Item, state.Extraction, nil)
+		feedback, err := o.payload.editorialFeedback()
+		if err != nil {
+			return o.terminal("malformed frozen editorial feedback", false)
+		}
+		body, err := p.assembleWithVerifiedEvidence(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "assembly"}), state.Item, state.Extraction, nil, feedback)
 		if err != nil {
 			return err
 		}
@@ -356,6 +403,15 @@ func (p *Pipeline) runHeldCandidate(ctx context.Context, o *heldCandidateOwner) 
 	}
 	if state.Stage != "grounding" {
 		return o.terminal("unrecognized correction candidate stage", false)
+	}
+	// Fresh v2 attempts must fix their precise editorial target before buying
+	// independent grounding. v1 checkpoints and paid identities retain their
+	// original path, including the original later publication gate.
+	if o.payload.Version == 2 && slices.Contains(p.editorialIssues(state.BriefYAML), o.payload.Feedback.Finding) {
+		if err := o.event("editorial", heldCorrectionEditorialUnresolved); err != nil {
+			return err
+		}
+		return o.terminal(heldCorrectionEditorialUnresolved+": "+o.payload.Feedback.Finding, true)
 	}
 	return p.processCandidate(ctx, key, state)
 }

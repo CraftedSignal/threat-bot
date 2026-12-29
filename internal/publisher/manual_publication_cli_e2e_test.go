@@ -88,7 +88,7 @@ func TestManualPublicationActualNativeCLI(t *testing.T) {
 				if showErr != nil || !strings.Contains(string(shown), "Publication Obligation:") || !strings.Contains(string(shown), `"outstanding":true`) {
 					t.Fatalf("actual show hid selected manual state %v %s", showErr, shown)
 				}
-				f.hook = nil
+				f.setHook(nil)
 				raw, e = run("recover", "drafts", "republish", "--id", "selected")
 				if e != nil {
 					t.Fatalf("actual exact republish recovery %v %s", e, raw)

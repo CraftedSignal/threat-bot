@@ -21,7 +21,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 		f := newManualNative(t)
 		f.admit()
 		physical := 0
-		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method != http.MethodPatch {
 				return false
 			}
@@ -29,7 +29,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 			w.Header().Set("Location", "/repos/CraftedSignal/threat-feed/git/refs/heads/main")
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			return true
-		}
+		})
 		for i := 0; i < 5; i++ {
 			f.recoverError()
 		}
@@ -44,7 +44,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 		f := newManualNative(t)
 		f.admit()
 		physical := 0
-		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method != http.MethodPatch {
 				return false
 			}
@@ -52,7 +52,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 			w.WriteHeader(422)
 			_, _ = w.Write([]byte(`{"message":"Update is not a fast forward"}`))
 			return true
-		}
+		})
 		f.recoverError()
 		f.recoverError()
 		if physical != 3 || countPublicationRequests(f.repo, "POST git/commits") != 1 {
@@ -63,14 +63,14 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 		f := newManualNative(t)
 		f.admit()
 		entered, release := make(chan struct{}), make(chan struct{})
-		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method != http.MethodPatch {
 				return false
 			}
 			close(entered)
 			<-release
 			return false
-		}
+		})
 		first := make(chan error, 1)
 		go func() { first <- f.api.RecoverManualDraft("selected") }()
 		select {
@@ -129,12 +129,12 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 	t.Run("source_change_between_stage_and_seal", func(t *testing.T) {
 		f := newManualNative(t)
 		f.admit()
-		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/commits") {
 				f.exec(`UPDATE processing_checkpoints SET input_key='during-stage' WHERE source_id='s1'`)
 			}
 			return false
-		}
+		})
 		f.recoverError()
 		f.noPublication()
 	})
@@ -221,7 +221,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 	t.Run("ref_response_requires_one_bounded_complete_json", func(t *testing.T) {
 		f := newManualNative(t)
 		f.admit()
-		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method != http.MethodPatch {
 				return false
 			}
@@ -231,7 +231,7 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"object":{"sha":"` + m.Epochs[len(m.Epochs)-1].TargetCommit + `"}} trailing`))
 			return true
-		}
+		})
 		f.recoverError()
 		m, e := storage.DecodeManualPublication(f.intent())
 		if e != nil {
@@ -277,14 +277,14 @@ func TestManualPublicationNativeEdges(t *testing.T) {
 				f := newManualNative(t)
 				acceptance := f.admit()
 				failed := false
-				f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+				f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 					if !failed && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/commits") {
 						failed = true
 						http.Error(w, "fixture staging failure", 400)
 						return true
 					}
 					return false
-				}
+				})
 				f.recoverError()
 				f.noPublication()
 				if !failed {
@@ -474,7 +474,7 @@ func TestManualRefSuccessStatusDomain(t *testing.T) {
 			f.admit()
 			before := f.protected()
 			if status != http.StatusOK {
-				f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+				f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 					if r.Method != http.MethodPatch {
 						return false
 					}
@@ -485,7 +485,7 @@ func TestManualRefSuccessStatusDomain(t *testing.T) {
 					w.WriteHeader(status)
 					_ = json.NewEncoder(w).Encode(map[string]any{"object": map[string]string{"sha": m.Epochs[len(m.Epochs)-1].TargetCommit}})
 					return true
-				}
+				})
 			}
 			e := f.api.RecoverManualDraft("selected")
 			if status == http.StatusOK {

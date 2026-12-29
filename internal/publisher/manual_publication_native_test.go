@@ -36,7 +36,14 @@ type manualNativeFixture struct {
 	api       manualNativeAPI
 	messages  map[string]string
 	callbacks int
+	hookMu    sync.RWMutex
 	hook      func(http.ResponseWriter, *http.Request) bool
+}
+
+func (f *manualNativeFixture) setHook(hook func(http.ResponseWriter, *http.Request) bool) {
+	f.hookMu.Lock()
+	f.hook = hook
+	f.hookMu.Unlock()
 }
 
 func newManualNative(t *testing.T) *manualNativeFixture {
@@ -77,7 +84,10 @@ func newManualNative(t *testing.T) *manualNativeFixture {
 		}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if f.hook != nil && f.hook(w, r) {
+		f.hookMu.RLock()
+		hook := f.hook
+		f.hookMu.RUnlock()
+		if hook != nil && hook(w, r) {
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/git/ref/heads/main") {
@@ -206,7 +216,7 @@ func (f *manualNativeFixture) noPublication() {
 	}
 }
 func (f *manualNativeFixture) loseResponse(accept bool) {
-	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+	f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method != http.MethodPatch {
 			return false
 		}
@@ -217,7 +227,7 @@ func (f *manualNativeFixture) loseResponse(accept bool) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"object":`))
 		return true
-	}
+	})
 }
 func (f *manualNativeFixture) advance(name string, selected bool) {
 	f.repo.mu.Lock()
@@ -378,7 +388,7 @@ func TestManualPublicationNative(t *testing.T) {
 		"G3_seal_before_send": func(t *testing.T) {
 			f := newManualNative(t)
 			f.admit()
-			f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+			f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 				if r.Method != http.MethodPatch {
 					return false
 				}
@@ -387,9 +397,9 @@ func TestManualPublicationNative(t *testing.T) {
 				}
 				w.WriteHeader(503)
 				return true
-			}
+			})
 			f.recoverError()
-			f.hook = nil
+			f.setHook(nil)
 			f.recoverOK()
 			if f.repo.refUpdates != 1 || countPublicationRequests(f.repo, "POST git/commits") != 1 {
 				t.Fatal("same target not retained")
@@ -403,7 +413,7 @@ func TestManualPublicationNative(t *testing.T) {
 			if f.repo.refUpdates != 1 {
 				t.Fatal("unknown acceptance fixture")
 			}
-			f.hook = nil
+			f.setHook(nil)
 			f.recoverOK()
 			if f.repo.refUpdates != 1 || f.count("publication_intents") != "0" {
 				t.Fatal("unknown restart republished")
@@ -428,7 +438,7 @@ func TestManualPublicationNative(t *testing.T) {
 			f.admit()
 			f.loseResponse(false)
 			f.recoverError()
-			f.hook = nil
+			f.setHook(nil)
 			f.advance("unrelated-head", false)
 			raw := f.intent()
 			f.recoverError()
@@ -441,7 +451,7 @@ func TestManualPublicationNative(t *testing.T) {
 			f := newManualNative(t)
 			f.admit()
 			once := false
-			f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+			f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 				if r.Method != http.MethodPatch || once {
 					return false
 				}
@@ -450,9 +460,9 @@ func TestManualPublicationNative(t *testing.T) {
 				w.WriteHeader(422)
 				_, _ = w.Write([]byte(`{"message":"Update is not a fast forward"}`))
 				return true
-			}
+			})
 			_ = f.api.RecoverManualDraft("selected")
-			f.hook = nil
+			f.setHook(nil)
 			if f.count("publication_intents") != "0" {
 				f.recoverOK()
 			}
@@ -483,7 +493,7 @@ func TestManualPublicationNative(t *testing.T) {
 			f.admit()
 			f.loseResponse(true)
 			f.recoverError()
-			f.hook = nil
+			f.setHook(nil)
 			f.advance("after-accepted", false)
 			f.recoverOK()
 			if f.repo.refUpdates != 1 {
@@ -494,7 +504,7 @@ func TestManualPublicationNative(t *testing.T) {
 			f := newManualNative(t)
 			f.admit()
 			sends := 0
-			f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+			f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 				if r.Method != http.MethodPatch {
 					return false
 				}
@@ -502,7 +512,7 @@ func TestManualPublicationNative(t *testing.T) {
 				w.WriteHeader(200)
 				_, _ = w.Write([]byte(`{"object":`))
 				return true
-			}
+			})
 			for i := 0; i < 6; i++ {
 				f.recoverError()
 			}
@@ -544,7 +554,7 @@ func TestManualPublicationNative(t *testing.T) {
 			f.recoverError()
 			raw := f.intent()
 			f.exec(`DELETE FROM publish_outbox WHERE brief_id='manual-selected'`)
-			f.hook = nil
+			f.setHook(nil)
 			f.recoverOK()
 			if f.repo.refUpdates != 1 || f.count("publication_intents") != "0" || raw == "" {
 				t.Fatal("reconstruction replayed")
@@ -618,7 +628,7 @@ func TestManualPublicationNative(t *testing.T) {
 		"P2_source_after_ref": func(t *testing.T) {
 			f := newManualNative(t)
 			f.admit()
-			f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+			f.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 				if r.Method != http.MethodPatch {
 					return false
 				}
@@ -631,12 +641,12 @@ func TestManualPublicationNative(t *testing.T) {
 				w.WriteHeader(rec.Code)
 				_, _ = w.Write(rec.Body.Bytes())
 				return true
-			}
+			})
 			f.recoverError()
 			if !strings.Contains(f.intent(), `"committed"`) || f.repo.refUpdates != 1 || f.count("publication_intents") != "1" {
 				t.Fatal("source mismatch erased known Git fact")
 			}
-			f.hook = nil
+			f.setHook(nil)
 			f.recoverError()
 			if f.repo.refUpdates != 1 {
 				t.Fatal("mismatch republished")

@@ -203,3 +203,5 @@ func (g *QualityGate) evaluateScore(score QualityScore) (float64, bool, error) {
 	}
 	return avg, avg >= g.threshold, nil
 }
+
+func adjustedQualityScore(raw, confidence float64) float64 { return raw * (0.5 + confidence*0.5) }

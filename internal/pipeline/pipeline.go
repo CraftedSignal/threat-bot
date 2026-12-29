@@ -50,6 +50,8 @@ type BriefRetirementPublisher interface {
 }
 
 type Pipeline struct {
+	heldMonitor            *UnbriefedCVEMonitor
+	heldEvidenceProvider   heldEvidenceProvider
 	admission              *paidadmission.Gate
 	beforePaidWork         func(context.Context) error
 	build                  string
@@ -413,13 +415,30 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 			return err
 		}
 	}
+	published := 0
+	if err := p.processHeldCorrections(ctx, &published); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, paidadmission.ErrDeferred) {
+			return err
+		}
+		if p.paidAdmissionClosed() {
+			return errors.Join(err, p.deferPaidWork(ctx, items))
+		}
+		// Correction eligibility stays fail-closed, but it is optional work:
+		// unreadable foreign ownership must not stop ordinary ingestion. Reuse
+		// the bounded failure reminder owner and expose only a safe class.
+		if p.heldFailureDue(heldCorrectionUnavailableClass) {
+			p.logger.Warn("automatic held correction unavailable; ordinary work continues", "error_class", heldCorrectionUnavailableClass)
+		}
+	}
 	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
 		p.logger.Error("asking again for the hunt leads of held drafts failed", "error", err)
 	}
 	urgent, ordinary := scraper.SplitIngestionPriority(items, priorities)
 	items = append(urgent, ordinary...)
 	priorityEnd := len(urgent)
-	published := 0
 	var priorityBlocks map[string]bool
 	for start := 0; start < len(items); {
 		end := min(start+prefetchChunkSize, len(items))

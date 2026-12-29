@@ -23,3 +23,12 @@ The final Sigma parser adoption follows first-party application commit
 rules and reject parser limits and malformed authored values. The added
 regressions use synthetic rules; processing schemas, policy keys, persisted
 identifiers and checkpoint semantics are unchanged by this dependency adoption.
+
+The evidence-keyed held-correction regression retains two first-party generated
+brief YAML snapshots (Rocket155261 and Easypanel160309) with capture provenance
+and SHA256 in `internal/pipeline/testdata/held-correction/provenance.json`.
+The incident control identifies Rocket's actual operator ownership as excluded;
+the older retained candidate is not a claim about a newer complete payload.
+Current third-party primary/advisory/vendor captures remain private. Committed
+pipeline oracles use small attributed factual projections and perform no external
+model/provider calls.

@@ -51,6 +51,34 @@ about one CVE that are only held, the older is released. A later revision of a
 draft's own source is kept for an editor and never applied to the draft, so the
 draft may state what its source has changed or withdrawn since.
 
+A separate bounded correction path can revisit an untouched, never-published
+CVE draft of any age whose sole editorial hold is missing substantive
+operational guidance. It first acquires complete current primary and scoped
+advisory/vendor evidence, then runs the existing quality, extraction, assembly,
+factual and publication gates. A generic confirmation sentence cannot replace
+stale remediation facts. At most one new intent is admitted per processing
+cycle, with two full attempts per draft and semantic evidence key across
+restarts and releases. Qualified widely reported cases receive priority, with
+a durable one-in-four admission fallback for older holds; this read-only
+qualification does not require alert notifications to be enabled.
+
+Several supported version ranges of one canonical product remain one evidence
+owner; different or ambiguous product identities and explicitly foreign CVE
+corrective links stay excluded. If optional correction ownership cannot be read,
+correction stays closed and emits a paced `held_correction_unavailable` warning;
+unrelated ordinary ingestion continues. Cancellation and global paid admission
+still stop work normally.
+
+Manual corrections, reviewed/updated/published drafts, other editorial holds,
+source ReviewHolds, active ordinary rebuild/merge owners and unresolved
+publication work remain excluded. Each intent owns its checkpoint, paid round,
+lease and completed-call journal without changing original source state. An
+ambiguous dispatched call or unusable evidence contract stays in technical
+review; lease expiry cannot authorize another inference. A successful correction
+replaces only the exact held snapshot and enters the normal publication outbox.
+`drafts show ID` reports its latest state, attempt count, evidence key, retry and
+safe reason class without exposing retained requests or provider responses.
+
 A brief that names TTPs must offer a rule or a hunt lead to look for them. The
 lead is written by a model and fact-checked when the brief is assembled. A lead
 the check refuses is written once more, by a request that names the findings of

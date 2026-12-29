@@ -51,7 +51,7 @@ Pending paid checkpoints receive an immediate due-retry marker when their
 processing chunk exits, after its grouped resumption waves. Waiting for an
 existing provider job does not spend another grounding attempt or receive the
 failure backoff. Due retries retain their existing bounded queue share. Ordinary rotation may
-revisit editorial holds, but those holds do not automatically resolve. Typed
+revisit editorial holds. The narrow first-publication operational-response hold may enter the bounded current-evidence correction workflow described in [brief quality safeguards](brief-quality-safeguards.md); other editorial holds retain their existing review lifecycle. Typed
 grounding evidence-contract failures instead retain their paid candidate and
 use bounded recovery with a positive deadline and the existing grounding budget.
 A pending round retains its paid association across restart; recovery does not

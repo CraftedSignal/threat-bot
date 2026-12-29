@@ -562,6 +562,19 @@ func handleDraftsShow(db *storage.DB, args []string) {
 	if draft.ValidationNotes != "" {
 		fmt.Printf("Validation Notes: %s\n", draft.ValidationNotes)
 	}
+	correction, err := db.LatestHeldCorrectionStatus(draft.ID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading held correction: %v\n", err)
+		os.Exit(1)
+	}
+	if correction != nil {
+		fmt.Printf("Held Correction: %s (attempts %d/%d)\n", correction.State, correction.Attempts, storage.HeldCorrectionAttemptLimit)
+		fmt.Printf("Evidence Key: %s\n", correction.EvidenceKey)
+		if !correction.RetryAt.IsZero() {
+			fmt.Printf("Correction Retry: %s\n", correction.RetryAt.UTC().Format(time.RFC3339))
+		}
+		fmt.Printf("Correction Reason: %s\n", correction.Reason)
+	}
 	fmt.Println("\n--- Brief YAML ---")
 	fmt.Println(draft.BriefYAML)
 }

@@ -650,6 +650,11 @@ func (d *DB) AdmitManualPublication(core ManualPublicationCore, expectedDraft, e
 	if existing {
 		return nil, manualError("existing_intent")
 	}
+	// Intent-only accepted work already owns its public identity, even before
+	// queue reconstruction. Check in the same transaction before approval.
+	if e = manualBriefGuard(tx, core.Identity.ID); e != nil {
+		return nil, e
+	}
 	a, b, e := manualSnapshot(tx, core.DraftID)
 	if e != nil {
 		return nil, e

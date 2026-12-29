@@ -582,7 +582,14 @@ func handleDraftsShow(db *storage.DB, args []string) {
 	if publication, err := db.ManualPublicationStatus(draft.ID); err != nil {
 		fmt.Fprintf(os.Stderr, "Publication Obligation ERROR: %v\n", err)
 	} else {
-		fmt.Printf("Publication Obligation: %s\n", publication)
+		var state struct {
+			Outstanding bool `json:"outstanding"`
+		}
+		if err = json.Unmarshal([]byte(publication), &state); err != nil {
+			fmt.Fprintf(os.Stderr, "Publication Obligation ERROR: %v\n", err)
+		} else if state.Outstanding {
+			fmt.Printf("Publication Obligation: %s\n", publication)
+		}
 	}
 	fmt.Println("\n--- Brief YAML ---")
 	fmt.Println(draft.BriefYAML)

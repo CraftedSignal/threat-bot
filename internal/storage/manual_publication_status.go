@@ -74,14 +74,14 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 	h := sha256.New()
 	frame := func(v string) { _, _ = fmt.Fprintf(h, "%d:", len(v)); _, _ = io.WriteString(h, v) }
 	owners := map[string]ManualPublicationIntent{}
-	rows, e := tx.Query(`SELECT draft_id,claim_key,created_at,typeof(complete_draft),length(CAST(brief_yaml AS BLOB)),substr(CAST(brief_yaml AS BLOB),1,2097153) FROM publication_intents WHERE complete_draft=? ORDER BY draft_id`, ManualPublicationMode)
+	rows, e := tx.Query(`SELECT draft_id,claim_key,created_at,typeof(complete_draft),typeof(draft_id),typeof(claim_key),typeof(created_at),typeof(brief_yaml),length(CAST(brief_yaml AS BLOB)),substr(CAST(brief_yaml AS BLOB),1,2097153) FROM publication_intents WHERE complete_draft=? ORDER BY draft_id`, ManualPublicationMode)
 	if e != nil {
 		return nil, e
 	}
 	for rows.Next() {
-		var id, claim, created, modeType, raw string
+		var id, claim, created, modeType, idType, claimType, createdType, rawType, raw string
 		var size int
-		if e = rows.Scan(&id, &claim, &created, &modeType, &size, &raw); e != nil {
+		if e = rows.Scan(&id, &claim, &created, &modeType, &idType, &claimType, &createdType, &rawType, &size, &raw); e != nil {
 			_ = rows.Close()
 			return nil, e
 		}
@@ -91,6 +91,10 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 		frame(claim)
 		frame(created)
 		frame(modeType)
+		frame(idType)
+		frame(claimType)
+		frame(createdType)
+		frame(rawType)
 		frame(fmt.Sprint(size))
 		frame(o.IntentSHA256)
 		var m ManualPublicationIntent
@@ -99,7 +103,7 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 		} else {
 			m, e = DecodeManualPublication(raw)
 		}
-		if e != nil || modeType != "integer" || claim != "" || m.Core.DraftID != id || m.Core.AdmittedAt.Format(time.RFC3339Nano) != created {
+		if e != nil || modeType != "integer" || idType != "text" || claimType != "text" || createdType != "text" || rawType != "text" || claim != "" || m.Core.DraftID != id || m.Core.AdmittedAt.Format(time.RFC3339Nano) != created {
 			o.Error = "invalid_manual_descriptor"
 			f.MalformedIntents++
 		} else {
@@ -127,15 +131,17 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 	if e != nil {
 		return nil, e
 	}
-	rows, e = tx.Query(`SELECT brief_id,kind,seq,length(CAST(brief_yaml AS BLOB)),substr(CAST(brief_yaml AS BLOB),1,524289) FROM publish_outbox WHERE substr(brief_yaml,1,?)=? ORDER BY brief_id`, len(DraftPublicationOutboxPrefix), DraftPublicationOutboxPrefix)
+	// SQLite columns are dynamically typed. Compare prefix bytes, not TEXT
+	// affinity, so a BLOB cannot hide a typed obligation from shared inspection.
+	rows, e = tx.Query(`SELECT brief_id,kind,seq,typeof(brief_id),typeof(kind),typeof(seq),typeof(brief_yaml),length(CAST(brief_yaml AS BLOB)),substr(CAST(brief_yaml AS BLOB),1,524289) FROM publish_outbox WHERE substr(CAST(brief_yaml AS BLOB),1,?)=CAST(? AS BLOB) ORDER BY brief_id`, len(DraftPublicationOutboxPrefix), DraftPublicationOutboxPrefix)
 	if e != nil {
 		return nil, e
 	}
 	for rows.Next() {
-		var id, kind, raw string
+		var id, kind, raw, idType, kindType, seqType, rawType string
 		var seq int64
 		var size int
-		if e = rows.Scan(&id, &kind, &seq, &size, &raw); e != nil {
+		if e = rows.Scan(&id, &kind, &seq, &idType, &kindType, &seqType, &rawType, &size, &raw); e != nil {
 			_ = rows.Close()
 			return nil, e
 		}
@@ -146,6 +152,10 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 		frame("typed_row")
 		frame(id)
 		frame(kind)
+		frame(idType)
+		frame(kindType)
+		frame(seqType)
+		frame(rawType)
 		frame(fmt.Sprint(seq))
 		frame(fmt.Sprint(size))
 		frame(ManualHash([]byte(raw)))
@@ -159,7 +169,7 @@ func (d *DB) InspectManualPublications() (*ManualPublicationFacts, error) {
 			f.Obligations = append(f.Obligations, ManualPublicationObligation{BriefID: id, OutboxOnly: true, IntentSHA256: ManualHash([]byte(raw)), Error: "orphan_or_foreign_typed_row"})
 			continue
 		}
-		if kind != OutboxKindBrief || size > ManualOutboxBytes || manualOutboxMatches(raw, m) != nil {
+		if idType != "text" || kindType != "text" || seqType != "integer" || rawType != "text" || kind != OutboxKindBrief || size > ManualOutboxBytes || manualOutboxMatches(raw, m) != nil {
 			for i := range f.Obligations {
 				if f.Obligations[i].DraftID == m.Core.DraftID {
 					f.Obligations[i].Error = "manual_outbox_binding"

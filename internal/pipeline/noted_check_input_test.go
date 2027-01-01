@@ -14,6 +14,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -33,6 +34,7 @@ type notedCheckItem struct {
 	reports    []groundingReport // answers of the checker, in order; then "no issues"
 	waiting    bool              // the answer of a recheck is not there yet
 	stages     []string
+	repairs    []string // what a correction and a recheck were asked, prompts
 	rechecks   []string
 	logs       bytes.Buffer
 }
@@ -60,6 +62,7 @@ func (n *notedCheckItem) process() *Pipeline {
 		stage := llm.CallMetadataFromContext(ctx).Stage
 		n.stages = append(n.stages, stage)
 		if system == groundingRepairSystemPrompt {
+			n.repairs = append(n.repairs, prompt)
 			return structuredFromText(n.correction, out)
 		}
 		report, ok := out.(*groundingReport)
@@ -110,8 +113,11 @@ func (n *notedCheckItem) drafts() []string {
 	return briefs
 }
 
-func disputedClaim() []groundingReport {
-	return []groundingReport{{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: notedCheckClaim, Reason: "The source reports no attacks."}}}}
+// disputedClaim is the answer of a check that disputes the claim about attacks,
+// and what else is given.
+func disputedClaim(disputed ...groundingIssue) []groundingReport {
+	claim := groundingIssue{Kind: groundingKindUnsupported, Field: "content", BriefQuote: notedCheckClaim, Reason: "The source reports no attacks."}
+	return []groundingReport{{Issues: append([]groundingIssue{claim}, disputed...)}}
 }
 
 const kernelBrief = `id: brief-2026-12-28-example-driver
@@ -126,7 +132,7 @@ affected_products: [Linux]
 cves: [CVE-2026-150001]
 `
 
-func kernelItem(t *testing.T, brief string) *notedCheckItem {
+func kernelItem(t *testing.T, brief string, disputed ...groundingIssue) *notedCheckItem {
 	t.Helper()
 	description := "In the Linux kernel, a use-after-free in the example driver has been resolved."
 	n := newNotedCheckItem(t, "nvd", "Linux kernel "+notedCheckCVE, notedCheckCVE+": "+description, brief,
@@ -136,19 +142,159 @@ func kernelItem(t *testing.T, brief string) *notedCheckItem {
 			{CVEID: notedCheckCVE, Product: "Linux", Kind: "description", Text: description},
 		})
 	n.correction = strings.Replace(brief, " "+notedCheckClaim, "", 1)
-	n.reports = disputedClaim()
+	n.reports = disputedClaim(disputed...)
 	return n
 }
 
-// A correction is prepared differently from a brief that is visited again: the
-// visit puts back a list of kernel releases or a product that the correction
-// left out. The check of the correction was sent, paid for and answered, but at
-// the next visit its input no longer matched. The item was held without a word,
-// at every visit for up to ten days: 89 Linux kernel CVEs on 1 January alone.
+// disputedRelease is a finding about one line of the list that code adds.
+func disputedRelease(field string) groundingIssue {
+	return groundingIssue{Kind: groundingKindUnsupported, Field: field, BriefQuote: notedCheckCVE + ": Linux 6.1.134 through 6.1.* is listed as unaffected.", Reason: "The source does not call the whole 6.1 series unaffected."}
+}
+
+// gatewayItem is a CVE whose product only the extraction names.
+func gatewayItem(t *testing.T, affected, correctedAffected string, disputed ...groundingIssue) *notedCheckItem {
+	t.Helper()
+	description := "A gateway has a use-after-free."
+	brief := strings.NewReplacer("Linux kernel use-after-free in the example driver", "Use-after-free in a gateway", "the example driver of the Linux kernel", "a gateway", "The example driver of the Linux kernel", "A gateway",
+		"affected_vendors: [Linux]\naffected_products: [Linux]\n", affected).Replace(kernelBrief)
+	n := newNotedCheckItem(t, "nvd", notedCheckCVE, notedCheckCVE+": "+description, brief,
+		&ExtractionResult{AffectedVendors: []string{"Example Vendor"}, AffectedProducts: []string{"Example Gateway"}, CVEs: []string{notedCheckCVE}},
+		[]cnaSourceFact{{CVEID: notedCheckCVE, Kind: "description", Text: description}})
+	n.correction = strings.NewReplacer(" "+notedCheckClaim, "", affected, correctedAffected).Replace(brief)
+	n.reports = disputedClaim(disputed...)
+	return n
+}
+
+// Facts that code puts into a brief are easily lost when a model corrects it. A
+// correction gets them back before it is checked, like a brief that was just
+// written, unless the check disputed them: what is checked is what is published.
+// On 1 January a critical ArangoDB flaw was published without its product. It
+// matched no customer and had no page, and nobody had disputed the product.
+func TestCorrectionKeepsWhatCodeStates(t *testing.T) {
+	const affected = "affected_vendors: [Example Vendor]\naffected_products: [Example Gateway]\n"
+	for _, tc := range []struct {
+		name          string
+		item          func(*testing.T) *notedCheckItem
+		kept, removed []string
+	}{
+		{"kernel releases", func(t *testing.T) *notedCheckItem { return kernelItem(t, kernelBrief) }, []string{kernelReleaseList}, nil},
+		{"vendor and product", func(t *testing.T) *notedCheckItem { return gatewayItem(t, affected, "") }, []string{"Example Vendor", "Example Gateway"}, nil},
+		{"only the vendor is disputed", func(t *testing.T) *notedCheckItem {
+			return gatewayItem(t, affected, "", groundingIssue{Kind: groundingKindUnsupported, Field: "affected_vendors", BriefQuote: "Example Vendor", Reason: "The source names no vendor."})
+		}, []string{"Example Gateway"}, []string{"Example Vendor"}},
+		// This finding asks for more, it disputes nothing.
+		{"a fact about the product is missing", func(t *testing.T) *notedCheckItem {
+			return gatewayItem(t, affected, "", groundingIssue{Kind: groundingKindMaterialOmission, Field: "affected_products", Subject: notedCheckCVE, SourceQuote: notedCheckCVE + ": A gateway has a use-after-free.", Reason: "The brief leaves out the kind of flaw."})
+		}, []string{"Example Vendor", "Example Gateway"}, nil},
+		// A finding names the list by its heading or as part of the text.
+		{"a line of the list is disputed", func(t *testing.T) *notedCheckItem {
+			return kernelItem(t, kernelBrief, disputedRelease(kernelReleaseList))
+		}, []string{"Linux"}, []string{kernelReleaseList}},
+		{"a line of the list is disputed as text", func(t *testing.T) *notedCheckItem {
+			return kernelItem(t, kernelBrief, disputedRelease("content"))
+		}, []string{"Linux"}, []string{kernelReleaseList}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.item(t)
+			n.waiting = true
+			n.visit()
+			noted := retainedCandidate(t, n.process(), n.item)
+			n.waiting = false
+			n.visit()
+			drafts := n.drafts()
+			if noted.GroundingDeferredStage != "grounding_recheck" || len(drafts) != 1 || len(n.rechecks) != 2 || n.rechecks[0] != n.rechecks[1] {
+				t.Fatalf("want one checked correction and its draft: stage=%q drafts=%d rechecks=%d\n%s", noted.GroundingDeferredStage, len(drafts), len(n.rechecks), n.logs.String())
+			}
+			for name, brief := range map[string]string{"checked": noted.BriefYAML, "published": drafts[0]} {
+				for _, fact := range tc.kept {
+					if !strings.Contains(brief, fact) {
+						t.Errorf("the %s brief lost %q:\n%s", name, fact, brief)
+					}
+				}
+				for _, claim := range append(tc.removed, notedCheckClaim) {
+					if strings.Contains(brief, claim) {
+						t.Errorf("the %s brief still states %q:\n%s", name, claim, brief)
+					}
+				}
+			}
+		})
+	}
+}
+
+// What a check disputed in one round stays out in the next, where a correction
+// answers another finding. Nor is it put back for that correction.
+func TestDisputedFactStaysOutInTheNextRound(t *testing.T) {
+	t.Run("product", func(t *testing.T) {
+		n := gatewayItem(t, "affected_vendors: [Example Vendor]\naffected_products: [Example Gateway]\n", "affected_vendors: [Example Vendor]\n",
+			groundingIssue{Kind: groundingKindUnsupported, Field: "affected_products", BriefQuote: "Example Gateway", Reason: "The source names no product."})
+		brief := n.nextRound(strings.Replace(n.correction, "affected_vendors: [Example Vendor]\n", "", 1))
+		if !strings.Contains(brief, "Example Vendor") || strings.Contains(brief+n.repairs[1], "Example Gateway") {
+			t.Fatalf("want the vendor and not the disputed product:\n%s", brief)
+		}
+	})
+	t.Run("kernel releases", func(t *testing.T) {
+		n := kernelItem(t, kernelBrief, disputedRelease("content"))
+		brief := n.nextRound(n.correction)
+		if strings.Contains(brief, kernelReleaseList) || strings.Contains(n.repairs[1], kernelReleaseList) {
+			t.Fatalf("the disputed list is back (in the published brief: %t):\n%s", strings.Contains(brief, kernelReleaseList), n.repairs[1])
+		}
+	})
+}
+
+// nextRound has the check of the first correction dispute a new claim, answers
+// that with the second correction and returns the published brief.
+func (n *notedCheckItem) nextRound(second string) string {
+	n.t.Helper()
+	const late = "The vendor fixed it within a day."
+	n.correction = strings.Replace(n.correction, "tracked as "+notedCheckCVE+".", "tracked as "+notedCheckCVE+". "+late, 1)
+	n.reports = append(n.reports, groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: late, Reason: "The source states no date."}}})
+	n.visit()
+	if state := retainedCandidate(n.t, n.process(), n.item); len(state.Issues) != 1 || !strings.Contains(state.BriefYAML, late) {
+		n.t.Fatalf("fixture: want a retained correction with one new finding, got %v\n%s", state.Issues, state.BriefYAML)
+	}
+
+	n.correction = second
+	n.visit()
+	drafts := n.drafts()
+	if len(drafts) != 1 || len(n.repairs) != 2 || strings.Contains(drafts[0], late) {
+		n.t.Fatalf("want one draft after the second correction, got %v\n%s", drafts, n.logs.String())
+	}
+	return drafts[0]
+}
+
+// withoutReleaseList saves the noted check as v0.14.50 and earlier left it: their
+// corrections lost the list of kernel releases.
+func (n *notedCheckItem) withoutReleaseList() {
+	n.t.Helper()
+	p := n.process()
+	state := retainedCandidate(n.t, p, n.item)
+	doc := parseBriefFrontmatter(state.BriefYAML)
+	content, _, found := strings.Cut(stringFromAny(doc["content"]), "\n\n## "+kernelReleaseList)
+	if !found {
+		n.t.Fatalf("fixture: the correction has no list of releases:\n%s", state.BriefYAML)
+	}
+	doc["content"] = content
+	brief, err := yaml.Marshal(doc)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	state.BriefYAML = string(brief)
+	p.recordDoSSeverityWitness(&state, state.DoSSeverityWitness != nil, nil, false)
+	state.GroundingDeferredInputDigest = p.groundingInputDigest(state)
+	state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+	if err := p.saveCandidate(p.processingInputKey(n.item), state, time.Now()); err != nil {
+		n.t.Fatal(err)
+	}
+}
+
+// A visit can prepare a brief differently from the one whose check is noted: it
+// puts back a product that the check disputed, or something that the release
+// which noted the check left out. The check was sent, paid for and answered, but
+// its input no longer matched. The item was held without a word, at every visit
+// for up to ten days: 89 Linux kernel CVEs on 1 January alone.
 //
 // The answer belongs to the brief it was asked about. That brief is used.
 func TestAnswerToCheckOfCorrectionIsUsed(t *testing.T) {
-	gatewayBrief := strings.NewReplacer("Linux kernel use-after-free in the example driver", "Use-after-free in a gateway", "the example driver of the Linux kernel", "a gateway", "The example driver of the Linux kernel", "A gateway", " "+notedCheckClaim, "", "affected_vendors: [Linux]\n", "", "[Linux]", "[Example Gateway]").Replace(kernelBrief)
 	for _, tc := range []struct {
 		name string
 		item func(*testing.T) *notedCheckItem
@@ -161,30 +307,30 @@ func TestAnswerToCheckOfCorrectionIsUsed(t *testing.T) {
 			return kernelItem(t, strings.NewReplacer("severity: medium", "severity: high", "use-after-free", "denial of service").Replace(kernelBrief))
 		}, kernelReleaseList},
 		{"disputed product removed", func(t *testing.T) *notedCheckItem {
-			description := "A gateway has a use-after-free."
-			n := newNotedCheckItem(t, "nvd", notedCheckCVE, notedCheckCVE+": "+description, gatewayBrief,
-				&ExtractionResult{AffectedProducts: []string{"Example Gateway"}, CVEs: []string{notedCheckCVE}},
-				[]cnaSourceFact{{CVEID: notedCheckCVE, Kind: "description", Text: description}})
-			n.correction = strings.Replace(gatewayBrief, "affected_products: [Example Gateway]\n", "", 1)
-			n.reports = []groundingReport{{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "affected_products", BriefQuote: "Example Gateway", Reason: "The source names no product."}}}}
-			return n
+			return gatewayItem(t, "affected_products: [Example Gateway]\n", "",
+				groundingIssue{Kind: groundingKindUnsupported, Field: "affected_vendors", BriefQuote: "Example Vendor", Reason: "The source names no vendor."},
+				groundingIssue{Kind: groundingKindUnsupported, Field: "affected_products", BriefQuote: "Example Gateway", Reason: "The source names no product."})
 		}, "Example Gateway"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := tc.item(t)
 			n.waiting = true
 			n.visit()
+			if tc.restored == kernelReleaseList {
+				n.withoutReleaseList()
+			}
 			noted := retainedCandidate(t, n.process(), n.item)
 			if noted.GroundingDeferredStage != "grounding_recheck" || strings.Contains(noted.BriefYAML, tc.restored) {
 				t.Fatalf("fixture: no check of a correction without %q is noted: %+v\n%s", tc.restored, noted, n.logs.String())
 			}
-
+			n.visit()
 			n.waiting = false
 			n.visit()
-			if want := []string{"grounding", "grounding_repair", "grounding_recheck", "grounding_recheck"}; !slices.Equal(n.stages, want) {
+
+			if want := []string{"grounding", "grounding_repair", "grounding_recheck", "grounding_recheck", "grounding_recheck"}; !slices.Equal(n.stages, want) {
 				t.Fatalf("model calls = %v, want %v\n%s", n.stages, want, n.logs.String())
 			}
-			if n.rechecks[0] != n.rechecks[1] {
+			if n.rechecks[1] != n.rechecks[2] {
 				t.Fatal("the answer was asked for with another brief than the one it is about")
 			}
 			drafts := n.drafts()

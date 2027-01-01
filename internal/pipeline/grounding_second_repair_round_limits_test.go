@@ -70,10 +70,11 @@ func TestSecondRepairRoundBuysNoRuleRepair(t *testing.T) {
 	}
 }
 
-// A repair can remove the only product a CVE brief names. Preparing that brief
-// for another round would restore the rejected product from the extraction, or
-// drop the candidate as a generic CVE brief with no quarantine row. It keeps
-// the earlier outcome instead: quarantine when its retry comes due.
+// A repair removes the only product a CVE brief names when the check disputes
+// it. Preparing that brief for another round would restore the rejected product
+// from the extraction, or drop the candidate as a generic CVE brief with no
+// quarantine row. It keeps the earlier outcome instead: quarantine when its
+// retry comes due.
 func TestRetainedBriefWithoutAffectedProductKeepsEarlierOutcome(t *testing.T) {
 	for name, extraction := range map[string]*ExtractionResult{
 		"the extraction still names the product": {AffectedProducts: []string{"Widget"}},
@@ -83,7 +84,7 @@ func TestRetainedBriefWithoutAffectedProductKeepsEarlierOutcome(t *testing.T) {
 			db := mustOpenTestDB(t)
 			defer db.Close()
 			withCVE := strings.Replace(secondRoundBrief, "title: Windows Path Detection", "title: CVE-2026-1234 Windows Path Detection", 1)
-			script := &secondRoundScript{t: t, brief: withCVE + "affected_products: [Widget]\n", repaired: withCVE, checks: [][]string{{firstCheckFinding}, {recheckFinding}}}
+			script := &secondRoundScript{t: t, brief: withCVE + "affected_products: [Widget]\n", repaired: withCVE, checks: [][]string{{"affected_products: the source names no product"}, {recheckFinding}}}
 			pipe := New(Config{DB: db, LLMClient: script.client(), MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
 			offlineCVELookups(pipe)
 			item := scraper.RawItem{SourceID: "kev:second-round-no-product", Source: "cisa-kev", URL: "https://vendor.example/advisory", Title: "Advisory for CVE-2026-1234", Content: strings.Repeat("Confirmed vendor notice about CVE-2026-1234. ", 30), Enriched: true}

@@ -252,13 +252,16 @@ func backfillAffectedFromSources(item scraper.RawItem, extraction *ExtractionRes
 	return string(out), used
 }
 
-// disputedAffectedFields names the vendor and product fields that were among the
-// repaired issues. Each of them starts with the field it is about, see
-// groundingIssueIdentity.
+// disputedAffectedFields names the vendor and product fields that an unsupported
+// claim among the repaired issues is about. Its identity repeats the field. That
+// of a missing fact, which disputes nothing, does not: see groundingIssueIdentity.
 func disputedAffectedFields(repairedIssues []string) []string {
 	var disputed []string
 	for _, field := range []string{"affected_vendors", "affected_products"} {
-		if slices.ContainsFunc(repairedIssues, func(issue string) bool { return strings.HasPrefix(issue, field) }) {
+		if slices.ContainsFunc(repairedIssues, func(issue string) bool {
+			name, text, _ := strings.Cut(issue, ":")
+			return strings.HasPrefix(name, field) && strings.HasPrefix(text, name)
+		}) {
 			disputed = append(disputed, field)
 		}
 	}

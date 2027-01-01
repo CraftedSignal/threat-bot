@@ -12,8 +12,22 @@ import (
 
 var linuxBranchRelease = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 
+// listedAsUnaffected ends every line of the list, so a finding that quotes one
+// of them can be told.
+const listedAsUnaffected = "is listed as unaffected"
+
+// injectReleaseList adds the list of unaffected kernel releases to a brief,
+// unless a check of this candidate disputed one of its lines. The record of
+// repaired issues keeps the quote of an unsupported claim.
+func (p *Pipeline) injectReleaseList(briefYAML string, state *processingCandidate) string {
+	if slices.ContainsFunc(state.GroundingRepairedIssues, func(issue string) bool { return strings.Contains(issue, listedAsUnaffected) }) {
+		return briefYAML
+	}
+	return injectUnaffectedBranchReleases(briefYAML, p.groundingPrimaryFacts(state.Item, state.Extraction, briefYAML))
+}
+
 // injectUnaffectedBranchReleases carries only explicit Linux CNA branch ranges
-// into the first grounding candidate. Each line stays within its source branch;
+// into a brief before it is checked. Each line stays within its source branch;
 // it does not assert that every later kernel or another distribution is fixed.
 func injectUnaffectedBranchReleases(brief string, primary primaryRecordFacts) string {
 	if primary.Truncated {
@@ -63,7 +77,7 @@ func injectUnaffectedBranchReleases(brief string, primary primaryRecordFacts) st
 			if len(m) != 4 || !strings.EqualFold(v.Status, "unaffected") || !strings.EqualFold(v.VersionType, "semver") || v.LessThan != "" || v.LessThanOrEqual != m[1]+"."+m[2]+".*" || len(v.Changes) != 0 && string(v.Changes) != "null" {
 				continue
 			}
-			line := fmt.Sprintf("- %s: Linux %s through %s is listed as unaffected.", strings.ToUpper(f.CVEID), v.Version, v.LessThanOrEqual)
+			line := fmt.Sprintf("- %s: Linux %s through %s %s.", strings.ToUpper(f.CVEID), v.Version, v.LessThanOrEqual, listedAsUnaffected)
 			if !strings.Contains(content, line) && !slices.Contains(lines, line) {
 				lines = append(lines, line)
 			}

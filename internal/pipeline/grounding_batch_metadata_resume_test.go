@@ -175,11 +175,12 @@ func TestPendingGroundingBatchMetadataRefreshKeepsPaidRequest(t *testing.T) {
 			}
 			defer func() { db.Close() }()
 			newPipeline := func() *Pipeline {
-				b, e := llm.NewVertexBatch("p", "eu", "gemini-test", "bkt", 5*time.Millisecond, 100*time.Millisecond, quietLogger())
+				b, e := llm.NewVertexBatch("p", "eu", "gemini-test", "bkt", 5*time.Millisecond, 30*time.Second, quietLogger())
 				if e != nil {
 					t.Fatal(e)
 				}
-				b.WithJobStore(db)
+				// As in production: a visit looks at a job once and does not wait for it.
+				b.WithJobStore(db).WithDeferredPolling()
 				c := llm.NewPrefetchClient(noopLLM{}, b, 100, quietLogger()).WithCache("gemini-test", db)
 				return New(Config{DB: db, LLMClient: c, Logger: quietLogger(), RetryBackoff: -1, MaxGroundingAttempts: 2})
 			}

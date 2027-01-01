@@ -300,7 +300,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			state.GroundingDeferredLegacy = true
 		}
 		if _, ok := p.groundingScopeDigest(state); !ok {
-			return durableGroundingHoldError{err: fmt.Errorf("deferred grounding checker input changed; candidate retained for review")}
+			// The check was noted for the saved brief. A correction is prepared
+			// differently from a brief that is visited again, and so is a brief
+			// of another release. The answer belongs to the brief it was asked
+			// about: use that one.
+			state.BriefYAML, _ = p.cveVerifier.Verify(ctx, priorDoS.BriefYAML)
+			p.recordDoSSeverityWitness(&state, false, &priorDoS, false)
+			cleanedYAML = state.BriefYAML
+		}
+		if _, ok := p.groundingScopeDigest(state); !ok {
+			return p.repeatNotedGroundingCheck(ctx, key, state)
 		}
 	}
 	if err := p.saveCandidate(key, state, time.Now().Add(p.retryBackoff)); err != nil {

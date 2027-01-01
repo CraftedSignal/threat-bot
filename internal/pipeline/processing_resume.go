@@ -507,6 +507,29 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 	return result, err
 }
 
+// repeatNotedGroundingCheck ends the round of a check whose evidence is no
+// longer what it was noted for: an upgrade words it differently, or the CVE
+// record was corrected. An answer about other evidence cannot accept the brief,
+// and waiting for it would never end. The next visit checks the brief against
+// what the sources say now. It counts as a further attempt, so evidence that
+// keeps changing ends at the attempt limit.
+func (p *Pipeline) repeatNotedGroundingCheck(ctx context.Context, key string, state processingCandidate) error {
+	changed := errors.New("deferred grounding checker input changed; candidate retained for review")
+	if state.owner != nil {
+		return durableGroundingHoldError{err: changed}
+	}
+	// A source that does not answer right now is not changed evidence.
+	if err := p.refreshHeldGroundingEvidence(ctx, state); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return durableGroundingHoldError{err: errors.Join(changed, err)}
+	}
+	p.logger.Info("checking a brief again: its evidence changed after its last check was noted", "source_id", state.Item.SourceID, "stage", state.GroundingDeferredStage, "attempt", state.GroundingAttemptCount)
+	state.clearDeferredGrounding()
+	return p.saveCandidate(key, state, time.Now())
+}
+
 // groundingCheckerFor returns the checker for a candidate's whole-brief check.
 // A check that an earlier release deferred may only consume the answer stored
 // for the request that release sent: it never falls back to a new request,

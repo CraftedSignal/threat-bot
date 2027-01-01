@@ -632,11 +632,13 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	if p.logBatchWait(err, "source_id", item.SourceID, "source", item.Source, "error_class", "batch_pending", "stage", "item") {
 		return
 	}
-	// A malformed omission finding is already durably held and logged by the
-	// grounding path. It is a publication-quality deferral, not an operational
-	// failure; the candidate remains unconsumed for later evidence changes.
+	// The candidate is durably held. That is a publication-quality deferral, not
+	// an operational failure: it remains unconsumed for later evidence changes.
+	// Only some holds are logged where they arise, so each says here why it is
+	// held; without that line items were held for ten days and nobody saw it.
 	var held durableGroundingHoldError
 	if errors.As(err, &held) {
+		p.logger.Info("item held", "source_id", item.SourceID, "source", item.Source, "error_class", "grounding_hold", "reason", held.Error())
 		return
 	}
 	// The item waits for its next merge assessment; nothing was tried.

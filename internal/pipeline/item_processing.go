@@ -72,7 +72,6 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 			outcome = "error"
 		} else if seen, _ := p.db.HasSeenRevision(item.SourceID, item.Revision); seen {
 			outcome = "completed"
-			p.failures.Succeeded(itemPrefix + item.SourceID)
 		}
 		if err := p.db.RecordProcessingEvent(item.SourceID, key, attemptID, "process", outcome); err != nil {
 			p.logger.Warn("recording processing history", "source_id", item.SourceID, "error", err)

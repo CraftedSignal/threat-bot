@@ -122,19 +122,19 @@ func TestRestsGrowAndEndWithNewInputOrBuild(t *testing.T) {
 			t.Fatalf("rest = %s, want %s", got, want)
 		}
 		f.now = f.now.Add(want - time.Second)
-		if !l.Resting("item:a", "rev1") {
+		if !l.Resting("item:a", "rev1", day) {
 			t.Fatalf("tried again before its rest of %s ended", want)
 		}
 		f.now = f.now.Add(time.Second)
-		if l.Resting("item:a", "rev1") {
+		if l.Resting("item:a", "rev1", day) {
 			t.Fatalf("still resting after %s", want)
 		}
 	}
 	l.Failed("item:a", attempt)
-	if l.Resting("item:a", "rev2") || l.Resting("item:b", "rev1") {
+	if l.Resting("item:a", "rev2", day) || l.Resting("item:b", "rev1", day) {
 		t.Fatal("one failure holds back other input")
 	}
-	if f.ledger("v2").Resting("item:a", "rev1") {
+	if f.ledger("v2").Resting("item:a", "rev1", day) {
 		t.Fatal("a new build waits for the failures of the old one")
 	}
 	if got := l.Failed("item:a", Attempt{Input: "rev2"}).Failures; got != 1 {
@@ -152,12 +152,12 @@ func TestSharedFailuresCountOnlyAfterADay(t *testing.T) {
 	shared := Attempt{Shared: true, Rests: []time.Duration{time.Hour}}
 	for range 24 {
 		got := l.Failed("item:a", shared)
-		if got.Failures != 0 || l.Resting("item:a", "") || persistent(got) {
+		if got.Failures != 0 || l.Resting("item:a", "", day) || persistent(got) {
 			t.Fatalf("outage counted against the item: %+v", got)
 		}
 		f.now = f.now.Add(time.Hour)
 	}
-	if got := l.Failed("item:a", shared); !persistent(got) || !l.Resting("item:a", "") {
+	if got := l.Failed("item:a", shared); !persistent(got) || !l.Resting("item:a", "", day) {
 		t.Fatalf("a failure of a full day is neither reported nor slowed down: %+v", got)
 	}
 }

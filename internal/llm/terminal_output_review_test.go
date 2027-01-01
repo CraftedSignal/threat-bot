@@ -320,7 +320,8 @@ func TestMalformedCompletedAnswerCannotHideReviewBehindStoreFailure(t *testing.T
 	var score boundedScore
 	err := client.GenerateJSON(context.Background(), req.Prompt, "", &score)
 	var pending *PendingBatchError
-	if !errors.As(err, &pending) || !errors.Is(err, storeErr) || live.calls != 0 {
+	var unreadable *BatchRecordError
+	if !errors.As(err, &pending) || !errors.Is(err, storeErr) || !errors.As(err, &unreadable) || live.calls != 0 {
 		t.Fatalf("unknown durable hold bought a live call: calls=%d err=%v", live.calls, err)
 	}
 	if !strings.Contains(logs.String(), `"level":"WARN","msg":"batch state lookup failed; inference blocked"`) || strings.Contains(logs.String(), "private-db-error") || strings.Contains(logs.String(), req.Prompt) {

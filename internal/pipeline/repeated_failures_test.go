@@ -26,6 +26,7 @@ type deliveries struct {
 	logs   bytes.Buffer
 	calls  int
 	answer func(out any) error
+	urgent []storage.IngestionIdentity
 }
 
 func newDeliveries(t *testing.T) *deliveries {
@@ -46,7 +47,7 @@ func newDeliveries(t *testing.T) *deliveries {
 func (d *deliveries) run(item scraper.RawItem, times int) {
 	d.t.Helper()
 	for range times {
-		if err := d.p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
+		if err := d.p.ProcessWithPriority(context.Background(), []scraper.RawItem{item}, d.urgent); err != nil {
 			d.t.Fatal(err)
 		}
 		d.now = d.now.Add(50 * time.Minute)
@@ -119,16 +120,101 @@ func TestProviderOutageIsNotHeldAgainstItems(t *testing.T) {
 	}
 }
 
-// Waiting is not failing. Failure case: an item that waits for its next merge
-// assessment is counted as failed at each delivery, rests and is reported.
-func TestWaitingForAMergeAssessmentIsNotAFailure(t *testing.T) {
+// Waiting is not failing. Failure cases: an item that waits for its next merge
+// assessment or for a batch is counted as failed at each delivery, rests
+// and is reported; one that waits for an answer the bot cannot look up waits
+// for good, and nobody hears about it.
+func TestOnlyAWaitThatCannotEndIsAFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		failed bool
+	}{
+		"merge assessment": {fmt.Errorf("retaining source: %w: %w", errMergeRelevanceUnavailable, errMergeRetryDeferred), false},
+		"batch running":    {fmt.Errorf("assembling: %w", &llm.PendingBatchError{}), false},
+		"provider down":    {&llm.PendingBatchError{Cause: &llm.HTTPError{StatusCode: 503}}, false},
+		"shared batch":     {&llm.PendingBatchError{Cause: errors.Join(&llm.BatchReviewError{Reason: "abandoned", Pending: &llm.PendingBatchError{}}, &llm.PendingBatchError{})}, false},
+		"own record":       {&llm.PendingBatchError{Cause: &llm.BatchRecordError{Err: errors.New("database disk image is malformed")}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDeliveries(t)
+			for range 5 {
+				d.p.recordItemProcessingError(failingItem(), tc.err)
+				d.now = d.now.Add(time.Hour)
+			}
+			left, err := d.db.RepeatedFailures()
+			if err != nil || (len(left) == 1) != tc.failed || (d.p.Decisions(time.Hour).Failed > 0) != tc.failed {
+				t.Fatalf("recorded %+v (%v), want a failure: %v", left, err, tc.failed)
+			}
+		})
+	}
+}
+
+// Failure case: an item that a widely reported CVE waits for rests for a day
+// like any other.
+func TestUrgentItemRestsAtMostAFewHours(t *testing.T) {
 	d := newDeliveries(t)
-	for range 5 {
-		d.p.recordItemProcessingError(failingItem(), fmt.Errorf("retaining source: %w: %w", errMergeRelevanceUnavailable, errMergeRetryDeferred))
+	d.answer = func(any) error { return errors.New("no extraction") }
+	item := failingItem()
+	d.urgent = []storage.IngestionIdentity{item.IngestionIdentity()}
+	d.run(item, 4*29)
+	if d.calls < 20 || d.calls > 30 {
+		t.Fatalf("%d attempts in four days, want one every four hours or so", d.calls)
+	}
+}
+
+// Failure case: an item that ends without being processed, here because an
+// operator gave up its paid work, is reported as failing later.
+func TestDroppedItemLeavesNoFailures(t *testing.T) {
+	d := newDeliveries(t)
+	d.answer = func(any) error { return errors.New("no extraction") }
+	d.run(failingItem(), 2)
+	if err := d.p.dropAbandonedBatchItem(failingItem()); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := d.db.RepeatedFailures(); err != nil || len(left) != 0 {
+		t.Fatalf("a dropped item keeps its failures: %+v %v", left, err)
+	}
+}
+
+// Failure case: an item that ends as an open source review, or as a repeat of
+// one, is reported as failing later.
+func TestItemThatEndsAsSourceReviewLeavesNoFailures(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	p := New(Config{DB: db, LLMClient: &claimRetryLLM{}, QualityThreshold: 1, Logger: quietLogger(), Failures: failures.New(failures.Config{Store: db, Logger: quietLogger()})})
+	item := deliverIncompleteReview(t, db, incompleteDiscoveryItem())
+	for _, query := range []string{"", "repeat"} {
+		if query != "" {
+			item = deliverIncompleteReview(t, db, queryDiscoveryItem(item, query))
+		}
+		p.recordItemProcessingError(item, errors.New("no extraction"))
+		if err := p.processItem(context.Background(), item); err != nil {
+			t.Fatal(err)
+		}
+		if seen, err := db.HasSeenRevision(item.SourceID, item.Revision); err != nil || !seen {
+			t.Fatalf("query %q: the item did not end: %v", query, err)
+		}
+		if left, err := db.RepeatedFailures(); err != nil || len(left) != 0 {
+			t.Errorf("query %q: a finished item keeps its failures: %+v %v", query, left, err)
+		}
+	}
+}
+
+// Failure case: a pass that stops early, every time, hides the items that
+// keep failing.
+func TestStoppedPassStillReportsFailingItems(t *testing.T) {
+	d := newDeliveries(t)
+	for range 3 {
+		d.p.recordItemProcessingError(failingItem(), errors.New("no extraction"))
 		d.now = d.now.Add(time.Hour)
 	}
-	if left, err := d.db.RepeatedFailures(); err != nil || len(left) != 0 || d.p.Decisions(time.Hour).Failed != 0 {
-		t.Fatalf("waiting was recorded as a failure: %+v %v", left, err)
+	stopped := errors.New("no model answers")
+	d.p.beforePaidWork = func(context.Context) error { return stopped }
+	if err := d.p.Process(context.Background(), nil); !errors.Is(err, stopped) {
+		t.Fatalf("the pass did not stop: %v", err)
+	}
+	if d.errorLines() != 1 {
+		t.Fatalf("%d errors, want one that names the item:\n%s", d.errorLines(), d.logs.String())
 	}
 }
 

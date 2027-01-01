@@ -265,6 +265,7 @@ func runScraper() {
 	// Track prior observed health per source so we log only on transitions
 	// (healthy <-> unhealthy) rather than every poll cycle.
 	prevHealthy := make(map[string]bool)
+	failingModels := modelFailures{}
 	startedAt := time.Now()
 	lastNewItems := time.Time{}
 	var starvation starvationThrottle
@@ -350,7 +351,7 @@ func runScraper() {
 		}
 
 		if !admission.Closed() {
-			checkLLM(repeated, llmHealth.Status())
+			failingModels.check(repeated, llmHealth.Status())
 		}
 
 		checkBriefStarvation(pipe.Decisions, startedAt, lastNewItems, &starvation, logger)
@@ -509,16 +510,21 @@ const (
 // a model. A single one is the business of the item that made it.
 const failingCalls = 3
 
-// checkLLM records each model whose last calls all failed.
-func checkLLM(repeated *failures.Ledger, status llm.HealthStatus) {
+// modelFailures holds the time of the last failure recorded for each model role.
+type modelFailures map[string]time.Time
+
+// check records each model whose last calls all failed. A model that nothing
+// called since the last check says nothing new.
+func (recorded modelFailures) check(repeated *failures.Ledger, status llm.HealthStatus) {
 	for _, m := range status.Models {
 		operation := "llm " + m.Role
-		if m.ConsecutiveErrors < failingCalls {
+		if m.OK {
 			repeated.Succeeded(operation)
-			continue
+		} else if m.ConsecutiveErrors >= failingCalls && m.LastError.After(recorded[m.Role]) {
+			recorded[m.Role] = m.LastError
+			repeated.Log(operation, "llm dependency unhealthy", errors.New(m.LastErrorMessage), "error_class", m.LastErrorMessage,
+				"role", m.Role, "model", m.Model, "consecutive_errors", m.ConsecutiveErrors)
 		}
-		repeated.Log(operation, "llm dependency unhealthy", errors.New(m.LastErrorMessage), "error_class", m.LastErrorMessage,
-			"role", m.Role, "model", m.Model, "consecutive_errors", m.ConsecutiveErrors)
 	}
 }
 
@@ -526,7 +532,7 @@ func checkLLM(repeated *failures.Ledger, status llm.HealthStatus) {
 // caller to stop when shutdown of the service context interrupted it.
 func handleLoopError(ctx context.Context, logger *slog.Logger, repeated *failures.Ledger, message string, err error) bool {
 	if err == nil {
-		repeated.Succeeded(message)
+		repeated.SucceededOrIdle(message)
 		return false
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {

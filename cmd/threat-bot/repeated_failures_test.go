@@ -15,51 +15,90 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
 
-// Failure cases: one failed call at the end of a cycle, or a model that nothing
-// has needed yet, sends a message; a model that fails every call sends none.
+type loopFixture struct {
+	logs     bytes.Buffer
+	logger   *slog.Logger
+	now      time.Time
+	repeated *failures.Ledger
+}
+
+func newLoopFixture() *loopFixture {
+	f := &loopFixture{now: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}
+	f.logger = slog.New(slog.NewTextHandler(&f.logs, nil))
+	f.repeated = failures.New(failures.Config{Logger: f.logger, Now: func() time.Time { return f.now }})
+	return f
+}
+
+func (f *loopFixture) errorLines() int { return strings.Count(f.logs.String(), "level=ERROR") }
+
+// Failure cases: one failed call at the end of a cycle sends a message, or
+// every cycle does for a model that failed once and that nothing has called
+// since; a model that fails every call sends none; a restart forgets it.
 func TestCheckLLMReportsOnlyAModelThatKeepsFailing(t *testing.T) {
-	var logs bytes.Buffer
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	repeated := failures.New(failures.Config{Logger: slog.New(slog.NewTextHandler(&logs, nil)), Now: func() time.Time { return now }})
-	monitor := llm.NewHealthMonitor()
-	monitor.Register("repair", "unused")
-	hours := func(n int) {
-		for range n {
-			checkLLM(repeated, monitor.Status())
-			now = now.Add(time.Hour)
+	f := newLoopFixture()
+	failed := func(calls int) llm.HealthStatus {
+		return llm.HealthStatus{Models: []llm.ModelStatus{{Role: "primary", Model: "model", LastError: f.now, LastErrorMessage: "timeout", ConsecutiveErrors: calls}}}
+	}
+	recorded := modelFailures{}
+	idle := failed(3)
+	for range 48 {
+		recorded.check(f.repeated, idle)
+		f.now = f.now.Add(time.Hour)
+	}
+	for range 5 {
+		recorded.check(f.repeated, failed(1))
+		f.now = f.now.Add(time.Hour)
+	}
+	if f.errorLines() != 0 {
+		t.Fatalf("reported a model that does not keep failing:\n%s", f.logs.String())
+	}
+	f = newLoopFixture()
+	recorded = modelFailures{}
+	for round := range 4 {
+		if round == 2 { // a restart: nothing is known yet
+			recorded = modelFailures{}
+			recorded.check(f.repeated, llm.HealthStatus{Models: []llm.ModelStatus{{Role: "primary", Model: "model"}}})
 		}
+		recorded.check(f.repeated, failed(3))
+		f.now = f.now.Add(40 * time.Minute)
 	}
-	monitor.RecordOK("primary", "model")
-	monitor.RecordError("primary", "model", errors.New("timeout"))
-	hours(5)
-	if logs.Len() != 0 {
-		t.Fatalf("one failed call was logged: %s", logs.String())
+	if out := f.logs.String(); f.errorLines() != 1 || !strings.Contains(out, `msg="llm dependency unhealthy"`) || !strings.Contains(out, "role=primary") {
+		t.Fatalf("a model that fails for hours was not reported once:\n%s", out)
 	}
-	monitor.RecordError("primary", "model", errors.New("timeout"))
-	monitor.RecordError("primary", "model", errors.New("timeout"))
-	hours(5)
-	if out := logs.String(); strings.Count(out, "level=ERROR") != 1 || !strings.Contains(out, `msg="llm dependency unhealthy"`) || !strings.Contains(out, "role=primary") {
-		t.Fatalf("a model that fails for hours was not reported once: %s", out)
+	recorded.check(f.repeated, llm.HealthStatus{Models: []llm.ModelStatus{{Role: "primary", Model: "model", LastOK: f.now, OK: true}}})
+	f.logs.Reset()
+	f.now = f.now.Add(25 * time.Hour)
+	recorded.check(f.repeated, failed(3))
+	if f.errorLines() != 0 {
+		t.Fatalf("a model that worked again keeps its old failures:\n%s", f.logs.String())
 	}
 }
 
-// Failure case: a loop that fails now and then, and works in between, adds up
-// to a failure that seems to persist.
-func TestLoopSuccessEndsItsFailures(t *testing.T) {
-	var logs bytes.Buffer
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	repeated := failures.New(failures.Config{Logger: logger, Now: func() time.Time { return now }})
-	for range 5 {
-		for _, err := range []error{errors.New("database is locked"), nil} {
-			if handleLoopError(t.Context(), logger, repeated, "poll error", err) {
+// The loop runs every minute, but the queue offers failed work again after
+// about 50. Failure cases: the idle passes in between hide that it fails every
+// time; separate failures, hours apart, are added up.
+func TestLoopReportsWorkThatFailsWheneverItReturns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		every time.Duration
+		want  int
+	}{
+		"same work, every delivery": {50 * time.Minute, 1},
+		"separate failures":         {3 * time.Hour, 0},
+	} {
+		f := newLoopFixture()
+		for passed := time.Duration(0); passed < 20*time.Hour; passed += time.Minute {
+			var err error
+			if passed%tc.every == 0 {
+				err = errors.New("decoding queued candidate")
+			}
+			if handleLoopError(t.Context(), f.logger, f.repeated, "poll error", err) {
 				t.Fatal("stopped the service")
 			}
-			now = now.Add(time.Hour)
+			f.now = f.now.Add(time.Minute)
 		}
-	}
-	if out := logs.String(); strings.Contains(out, "level=ERROR") || strings.Count(out, "level=WARN") != 5 {
-		t.Fatalf("separate failures were added up: %s", out)
+		if f.errorLines() != tc.want {
+			t.Errorf("%s: %d errors in 20 hours, want %d", name, f.errorLines(), tc.want)
+		}
 	}
 }
 

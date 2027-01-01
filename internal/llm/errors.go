@@ -125,3 +125,18 @@ type RequestError struct{ Err error }
 
 func (e *RequestError) Error() string { return "LLM request: " + ErrorStatus(e.Err) }
 func (e *RequestError) Unwrap() error { return e.Err }
+
+// BatchRecordError says that the bot could not read its own record of paid
+// batch work. The work stays pending, but waiting does not end that.
+type BatchRecordError struct{ Err error }
+
+func (e *BatchRecordError) Error() string { return "record of batch work cannot be read" }
+func (e *BatchRecordError) Unwrap() error { return e.Err }
+
+// readBatchJob is GetBatchJob with a typed error.
+func readBatchJob(jobs BatchJobStore, key string) (ref string, exists bool, err error) {
+	if ref, exists, err = jobs.GetBatchJob(key); err != nil {
+		err = &BatchRecordError{Err: err}
+	}
+	return ref, exists, err
+}

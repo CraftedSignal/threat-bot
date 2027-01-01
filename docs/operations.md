@@ -27,13 +27,15 @@ An `ERROR` line is meant for a person, so work that the bot repeats by itself
 does not write one per attempt. A failed attempt at an item, a poll, a flush, a
 digest or an EPSS refresh is a warning. It becomes an error once it persists:
 after three failures in a row that span at least an hour, or when it lasts a
-day. From then on it is reported once a day until the operation succeeds.
+day. From then on it is reported once a day until the operation succeeds. A
+pass of the service loop that had nothing to do does not count as a success.
 Items that keep failing share one `items keep failing` line, at most one a day,
 which names each item once. Such an item also waits longer between attempts: 15
-minutes, then 1, 4, 12 and 24 hours. New content or a new build retries it at
-once, and an outage of the model provider does not count against it during the
-first day. The records survive a restart. `internal/failures/error_lines_test.go`
-lists every place that may write an error line, with the reason why it does not
+minutes, then 1, 4, 12 and 24 hours, or at most 4 when it is about a widely
+reported CVE that has no brief. New content or a new build retries it at once.
+An outage of the model provider does not count against it during the first day.
+The records survive a restart. `internal/failures/error_lines_test.go` lists
+every place that may write an error line, with the reason why it does not
 repeat.
 
 Fresh intake has reserved delivery capacity alongside due retries and held-work

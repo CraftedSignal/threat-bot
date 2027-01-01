@@ -393,6 +393,8 @@ func (p *Pipeline) Process(ctx context.Context, items []scraper.RawItem) error {
 // ProcessWithPriority keeps urgency within this one admission and publication
 // counter. Its prefix is isolated from unrelated speculative prefetch.
 func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawItem, priorities []storage.IngestionIdentity) error {
+	// First, so that a pass that stops early reports them too.
+	p.failures.LogPersistent("items keep failing", itemPrefix)
 	var err error
 	items, err = p.retainAdmissionItems(items)
 	if err != nil {
@@ -453,10 +455,10 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
 		p.failures.Log(heldHuntLeads, "asking again for the hunt leads of held drafts failed", err)
 	} else {
-		p.failures.Succeeded(heldHuntLeads)
+		p.failures.SucceededOrIdle(heldHuntLeads)
 	}
-	items = p.withoutResting(items)
 	urgent, ordinary := scraper.SplitIngestionPriority(items, priorities)
+	urgent, ordinary = p.withoutResting(urgent, urgentRest), p.withoutResting(ordinary, itemRests[len(itemRests)-1])
 	items = append(urgent, ordinary...)
 	priorityEnd := len(urgent)
 	var priorityBlocks map[string]bool
@@ -487,7 +489,6 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 		p.releasePrefetch()
 		start = end
 	}
-	p.failures.LogPersistent("items keep failing", itemPrefix)
 	if p.paidAdmissionClosed() {
 		return p.deferPaidWork(ctx, items)
 	}
@@ -499,7 +500,7 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 			}
 			p.failures.Log(correlation, "correlation failed", err)
 		} else {
-			p.failures.Succeeded(correlation)
+			p.failures.SucceededOrIdle(correlation)
 			if len(updatedYAMLs) > 0 {
 				p.logger.Info("correlation complete", "briefs_updated", len(updatedYAMLs))
 				if p.autoPublish && p.publisher != nil {
@@ -619,6 +620,11 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 		}
 		p.logger.Warn("item dropped: its paid batch work was abandoned by an operator", "source_id", item.SourceID,
 			"source", item.Source, "error_class", "batch_abandoned", "reference", review.Reference)
+		return
+	}
+	var unreadable *llm.BatchRecordError
+	if errors.As(err, &unreadable) {
+		p.recordItemFailure("pipeline error", item, unreadable)
 		return
 	}
 	// Waiting for a paid remote batch prevents duplicate inference. The item

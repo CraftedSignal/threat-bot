@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
@@ -146,10 +147,8 @@ func TestPipelineQuarantinesMalformedBriefBeforeMarkingSeen(t *testing.T) {
 	}
 	defer db.Close()
 
-	pipe := &Pipeline{
-		db:     db,
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pipe := &Pipeline{db: db, logger: logger, failures: failures.New(failures.Config{Logger: logger})}
 	item := scraper.RawItem{SourceID: "broken-1", Source: "feed", Title: "Broken"}
 	invalid := &InvalidBriefYAMLError{Err: errors.New("unknown escape"), Raw: `title: "C:\Windows"`}
 	if err := pipe.quarantineInvalidBrief(item, invalid); err != nil {

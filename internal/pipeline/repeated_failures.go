@@ -22,6 +22,10 @@ const (
 // unfinished item about every hour, so the first failure delays nothing.
 var itemRests = []time.Duration{15 * time.Minute, time.Hour, 4 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
+// urgentRest is the longest wait of an item about a widely reported CVE that
+// has no brief.
+const urgentRest = 4 * time.Hour
+
 // recordItemFailure logs a failed attempt at an item that stays in the queue.
 // A failure of the provider is not held against the item.
 func (p *Pipeline) recordItemFailure(message string, item scraper.RawItem, err error) {
@@ -51,11 +55,11 @@ func (p *Pipeline) finishItem(item scraper.RawItem) {
 }
 
 // withoutResting leaves out the items that failed and rest before their next
-// attempt. They stay in the queue, which offers them again.
-func (p *Pipeline) withoutResting(items []scraper.RawItem) []scraper.RawItem {
+// attempt, at most atMost. They stay in the queue, which offers them again.
+func (p *Pipeline) withoutResting(items []scraper.RawItem, atMost time.Duration) []scraper.RawItem {
 	var due []scraper.RawItem
 	for _, item := range items {
-		if !p.failures.Resting(itemPrefix+item.SourceID, item.ContentRevision()) {
+		if !p.failures.Resting(itemPrefix+item.SourceID, item.ContentRevision(), atMost) {
 			due = append(due, item)
 		}
 	}

@@ -23,6 +23,8 @@ const (
 	// reminder is the least time between two errors about one failure, and
 	// between two summaries of one group.
 	reminder = day
+	// quiet is longer than the queue takes to offer failed work again.
+	quiet = 2 * time.Hour
 	// forgetAfter ends the record of work that nobody repeats any more.
 	forgetAfter = 30 * day
 	// A summary names at most maxNamed failures, each with at most maxDetail
@@ -113,19 +115,28 @@ func (l *Ledger) add(operation string, a Attempt) storage.RepeatedFailure {
 	return f
 }
 
-// Resting says that this build failed this input and should not try it yet.
-func (l *Ledger) Resting(operation, input string) bool {
+// Resting says that this build failed this input and should not try it yet. It
+// rests at most atMost after an attempt.
+func (l *Ledger) Resting(operation, input string, atMost time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f, known := l.records[operation]
-	return known && f.Input == input && f.Build == l.cfg.Build && l.cfg.Now().Before(f.RetryAt)
+	now := l.cfg.Now()
+	return known && f.Input == input && f.Build == l.cfg.Build && now.Before(f.RetryAt) && now.Before(f.LastAt.Add(atMost))
 }
 
 // Succeeded ends the row of failures of operation.
-func (l *Ledger) Succeeded(operation string) {
+func (l *Ledger) Succeeded(operation string) { l.end(operation, 0) }
+
+// SucceededOrIdle is Succeeded for an operation that also succeeds when it had
+// nothing to do. It ends the row only once the failed work has had the time to
+// come back.
+func (l *Ledger) SucceededOrIdle(operation string) { l.end(operation, quiet) }
+
+func (l *Ledger) end(operation string, after time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, known := l.records[operation]; !known {
+	if f, known := l.records[operation]; !known || l.cfg.Now().Sub(f.LastAt) < after {
 		return
 	}
 	delete(l.records, operation)

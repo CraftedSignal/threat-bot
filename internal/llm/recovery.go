@@ -64,7 +64,7 @@ func (b *VertexBatch) runRecoverable(ctx context.Context, reqs []Request, allowC
 	var pending []string
 	var errs []error
 	for _, r := range reqs {
-		name, ok, err := b.store.GetBatchJob(persistentRequestKey(b.model, r))
+		name, ok, err := readBatchJob(b.store, persistentRequestKey(b.model, r))
 		if err != nil {
 			pending = append(pending, requestKey(r.vertexRequest()))
 			errs = append(errs, err)

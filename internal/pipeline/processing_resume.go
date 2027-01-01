@@ -335,7 +335,11 @@ func (p *Pipeline) saveCandidate(key string, state processingCandidate, retry ti
 	return p.db.PutProcessingCheckpoint(cp)
 }
 func (p *Pipeline) markSeen(item scraper.RawItem) error {
-	return p.db.MarkSeenRevision(item.SourceID, item.Source, item.Title, item.ContentRevision(), item.EvidenceRevision())
+	if err := p.db.MarkSeenRevision(item.SourceID, item.Source, item.Title, item.ContentRevision(), item.EvidenceRevision()); err != nil {
+		return err
+	}
+	p.failures.Succeeded(itemPrefix + item.SourceID)
+	return nil
 }
 
 // A held provider-output contract failure is not a negative factual verdict.

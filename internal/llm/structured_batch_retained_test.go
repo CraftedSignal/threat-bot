@@ -130,6 +130,14 @@ func TestRetainedStructuredRecoversWithoutCreatingOrFallingLive(t *testing.T) {
 			} else if err == nil || out.Answer != "" {
 				t.Fatalf("unproven retained result accepted: %+v %v", out, err)
 			}
+			// Only a request without a saved copy and without a job was never
+			// sent. The caller may send that one; it must not do so for a job
+			// that may have been paid for. A changed request was never sent in
+			// this form, and the answer to the earlier form does not fit it.
+			neverSent := map[string]bool{"missing": true, "changed-prompt": true, "changed-schema": true}[kind]
+			if errors.Is(err, ErrRequestNeverSent) != neverSent {
+				t.Fatalf("never sent = %v, want %v: %v", !neverSent, neverSent, err)
+			}
 			session.Flush(ctx, nil)
 			if posts.Load() != 1 || live.calls != 0 {
 				t.Fatalf("recovery created work: posts=%d live=%d", posts.Load(), live.calls)

@@ -486,7 +486,7 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 			return nil, err
 		}
 	}
-	ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
+	callCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
 	checker := p.groundingCheckerFor(state)
 	check := checker.Check
 	if state.GroundingReview == reviewDue {
@@ -494,9 +494,17 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 	} else if suffix == "recheck" {
 		check = checker.Recheck
 	}
-	return check(ctx, state.Item.Title,
+	result, err := check(callCtx, state.Item.Title,
 		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
 		p.groundingViewWithDoSSeverity(state.BriefYAML, *state))
+	if state.GroundingDeferredLegacy && errors.Is(err, llm.ErrRequestNeverSent) {
+		// The earlier release noted this check and stopped before it sent it.
+		// Nothing was bought, so the round sends its check like any other.
+		p.logger.Info("sending a grounding check that an earlier release noted but never sent", "source_id", state.Item.SourceID, "stage", stage)
+		state.clearGroundingRequest()
+		return p.checkGroundingRequest(ctx, state, token, stage, suffix)
+	}
+	return result, err
 }
 
 // groundingCheckerFor returns the checker for a candidate's whole-brief check.

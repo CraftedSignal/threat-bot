@@ -188,6 +188,14 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				// Clear it only after both required stages have succeeded.
 				delete(state.RefreshRetries, key)
 				delete(state.RefreshRetryAttempts, key)
+				if !p.currentCandidateEvidence(state) {
+					// An earlier release changed the stored copy when it saved it.
+					// A check is sent only while that copy matches the evidence, so
+					// the noted one never went out. The item at hand is that
+					// evidence, as its key shows: keep it and note the check anew.
+					state.Item = item
+					state.clearGroundingRequest()
+				}
 				state.Item.Revision = item.Revision
 				state.Item.UpdatedAt = item.UpdatedAt
 				state.PinnedInput = inputEvidence

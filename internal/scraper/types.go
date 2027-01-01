@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Scraper polls a single TI source for new items.
@@ -157,6 +159,30 @@ func (r RawItem) EvidenceRevision() string {
 	r.Enriched = false
 	b, _ := json.Marshal(r)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// MarshalYAML stores the text of an item exactly. The text of a feed entry
+// without a description starts with line breaks, and yaml.v3 drops the first one
+// when it writes such text as a block. Every save then changed the evidence, and
+// saved work no longer matched its item.
+func (r RawItem) MarshalYAML() (any, error) {
+	type stored RawItem
+	if !strings.HasPrefix(r.Content, "\n") {
+		return stored(r), nil
+	}
+	content := r.Content
+	r.Content = ""
+	var node yaml.Node
+	if err := node.Encode(stored(r)); err != nil {
+		return nil, err
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "content" {
+			*node.Content[i+1] = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: content}
+			return &node, nil
+		}
+	}
+	return nil, fmt.Errorf("storing item %s: no content field", r.SourceID)
 }
 
 // ModelContent drops a verified duplicate feed field while preserving all

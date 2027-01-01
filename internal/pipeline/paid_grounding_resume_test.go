@@ -199,11 +199,11 @@ func TestRetainedGroundingEvidenceChildResumesThroughNormalQueue(t *testing.T) {
 			}
 			defer func() { _ = db.Close() }()
 			newPipeline := func() *Pipeline {
-				batch, err := llm.NewVertexBatch("p", "eu", "gemini-test", "bkt", 5*time.Millisecond, 100*time.Millisecond, quietLogger())
+				batch, err := llm.NewVertexBatch("p", "eu", "gemini-test", "bkt", 5*time.Millisecond, 30*time.Second, quietLogger())
 				if err != nil {
 					t.Fatal(err)
 				}
-				batch.WithJobStore(db)
+				batch.WithJobStore(db).WithDeferredPolling()
 				client := llm.NewPrefetchClient(noopLLM{}, batch, 100, quietLogger()).WithCache("gemini-test", db)
 				return New(Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 1, RetryBackoff: -time.Second})
 			}

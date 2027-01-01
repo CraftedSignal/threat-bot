@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/cna"
@@ -190,8 +191,8 @@ func vendorFromCNA(sourceIdentifier string) string {
 // assembler dropped must be restored from every source, in order: the
 // extraction, the NVD CPEs, then the NVD CNA. It returns the brief and the
 // stages that supplied a value (empty when nothing changed). Briefs that are
-// not generic CVE briefs are returned untouched.
-func backfillAffectedFromSources(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) (string, []string) {
+// not generic CVE briefs are returned untouched, and so are the disputed fields.
+func backfillAffectedFromSources(item scraper.RawItem, extraction *ExtractionResult, briefYAML string, disputed ...string) (string, []string) {
 	if item.SigmaRule != nil || !isGenericCVEBrief(briefYAML) {
 		return briefYAML, nil
 	}
@@ -216,6 +217,9 @@ func backfillAffectedFromSources(item scraper.RawItem, extraction *ExtractionRes
 	stages = append(stages, stage{"nvd_cna", cna, nil})
 
 	has := func(key string) bool {
+		if slices.Contains(disputed, key) {
+			return true
+		}
 		list, _ := doc[key].([]any)
 		var ss []string
 		for _, e := range list {
@@ -246,4 +250,17 @@ func backfillAffectedFromSources(item scraper.RawItem, extraction *ExtractionRes
 		return briefYAML, nil
 	}
 	return string(out), used
+}
+
+// disputedAffectedFields names the vendor and product fields that were among the
+// repaired issues. Each of them starts with the field it is about, see
+// groundingIssueIdentity.
+func disputedAffectedFields(repairedIssues []string) []string {
+	var disputed []string
+	for _, field := range []string{"affected_vendors", "affected_products"} {
+		if slices.ContainsFunc(repairedIssues, func(issue string) bool { return strings.HasPrefix(issue, field) }) {
+			disputed = append(disputed, field)
+		}
+	}
+	return disputed
 }

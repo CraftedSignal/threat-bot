@@ -940,9 +940,11 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 }
 
 // prepareCorrection validates a corrected brief and restates in it what code
-// decides, as for an assembled brief.
+// decides, as for an assembled brief. A vendor or product that a check of this
+// candidate disputed stays out.
 func (p *Pipeline) prepareCorrection(ctx context.Context, state *processingCandidate, repaired string) (briefYAML string, capped bool, err error) {
 	item, extraction := state.Item, state.Extraction
+	repaired, _ = backfillAffectedFromSources(item, extraction, repaired, disputedAffectedFields(state.GroundingRepairedIssues)...)
 	repaired = injectSourceField(repaired, item.Source)
 	repaired, err = ensureInitialSourceReference(repaired, item.URL)
 	if err != nil {
@@ -955,6 +957,7 @@ func (p *Pipeline) prepareCorrection(ctx context.Context, state *processingCandi
 	briefYAML, _ = p.iocVerifier.Verify(briefYAML)
 	briefYAML, _ = p.cveVerifier.Verify(ctx, briefYAML)
 	briefYAML = p.injectSourceRanges(briefYAML, item, extraction)
+	briefYAML = injectUnaffectedBranchReleases(briefYAML, p.groundingPrimaryFacts(item, extraction, briefYAML))
 	return p.normalizeSeverity(briefYAML, item, extraction), capped, nil
 }
 

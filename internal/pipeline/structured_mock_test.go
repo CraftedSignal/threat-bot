@@ -225,7 +225,8 @@ func wireJSON(t interface{ Fatal(args ...any) }, text string) string {
 
 // groundingReportFromLegacy lets tests that script the grounding verdict as a
 // GroundingResult answer the structured check: every scripted issue becomes an
-// unsupported claim quoting the brief's first line.
+// unsupported claim quoting the brief's first line. It is about the whole brief
+// unless it starts with the vendor or product field.
 func groundingReportFromLegacy(ctx context.Context, fn func(context.Context, string, string, any) error, prompt, system string, report *groundingReport) error {
 	var legacy GroundingResult
 	if err := fn(ctx, prompt, system, &legacy); err != nil {
@@ -236,7 +237,11 @@ func groundingReportFromLegacy(ctx context.Context, fn func(context.Context, str
 		quote = strings.TrimSpace(strings.SplitN(strings.TrimSpace(brief), "\n", 2)[0])
 	}
 	for _, issue := range legacy.Issues {
-		report.Issues = append(report.Issues, groundingIssue{Kind: groundingKindUnsupported, Field: "brief", Reason: issue, BriefQuote: quote})
+		field := "brief"
+		if name, reason, ok := strings.Cut(issue, ": "); ok && (name == "affected_vendors" || name == "affected_products") {
+			field, issue = name, reason
+		}
+		report.Issues = append(report.Issues, groundingIssue{Kind: groundingKindUnsupported, Field: field, Reason: issue, BriefQuote: quote})
 	}
 	return nil
 }

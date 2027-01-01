@@ -74,6 +74,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		state.GroundingRepairedIssues = nil
 	}
 	state.GroundingFindingPolicy = groundingFindingPolicyVersion
+	if state.GroundingReview == reviewDue && !p.groundingCheckerFor(&state).hasReview() {
+		return p.candidateUngrounded(state, state.BriefYAML, &UngroundedBriefError{Attempts: max(1, state.GroundingAttemptCount), Issues: []string{"the correction left a disputed claim, and no second opinion is configured"}})
+	}
 	resumeGroundingRound := state.GroundingDeferredReservation != ""
 	resumeGroundingRecheck := resumeGroundingRound && state.GroundingDeferredStage == "grounding_recheck"
 	// Retain the old raw YAML before verification refreshes checked_at. Primary
@@ -425,7 +428,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	// A saved pending recheck bypasses the initial check and repair. Its
 	// report is consumed below under the original rejection/budget handling.
 	if !resumeGroundingRecheck && hadPriorIssues {
-		groundingResult = &GroundingResult{Issues: state.Issues, Findings: p.currentGroundingFindings(state)}
+		groundingResult = &GroundingResult{Issues: state.Issues, Findings: p.currentGroundingFindings(state), reviewed: state.GroundingReview == reviewDone}
 	} else if !resumeGroundingRecheck {
 		groundingDispatchStage = "grounding"
 		groundingResult, groundingErr = p.checkGroundingRequest(ctx, &state, reservationToken, groundingDispatchStage, "initial")
@@ -501,33 +504,37 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
-			var invalid *InvalidBriefYAMLError
-			if errors.As(err, &invalid) {
-				return p.candidateInvalid(state, invalid)
-			}
+		}
+		var invalid *InvalidBriefYAMLError
+		unavailable := err != nil && !errors.As(err, &invalid)
+		flaggedYAML := cleanedYAML
+		repairCapped := false
+		if err == nil {
+			cleanedYAML, repairCapped, err = p.prepareCorrection(ctx, &state, repaired)
+		}
+		// A dispute that the correction does not settle ends the round, unless
+		// only the first model has raised it: then the second opinion decides.
+		// A correction that nobody could make is tried again first.
+		undecided := !groundingResult.reviewed && p.groundingCheckerFor(&state).hasReview()
+		review := ""
+		switch {
+		case err == nil:
+		case undecided && (!unavailable || attempts >= p.maxGroundingAttempts):
+			p.logger.Warn("correction failed; asking for a second opinion", "source_id", item.SourceID, "attempt", attempts, "error", err)
+			cleanedYAML, review = flaggedYAML, reviewDue
+		case errors.As(err, &invalid):
+			return p.candidateInvalid(state, invalid)
+		case unavailable:
 			consumeDeferredGrounding()
 			groundingUnavailable = true
 			return fmt.Errorf("grounding repair: %w", err)
+		default:
+			return err
 		}
-		repaired = injectSourceField(repaired, item.Source)
-		repaired, err = ensureInitialSourceReference(repaired, item.URL)
-		if err != nil {
-			return fmt.Errorf("grounding repair source reference: %w", err)
-		}
-		flaggedYAML := cleanedYAML
-		var repairCapped bool
-		cleanedYAML, _, repairCapped, err = p.validator.validateWithDoSCap(repaired)
-		if err != nil {
-			return p.candidateInvalid(state, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair validation: %w", err), Raw: repaired})
-		}
-		cleanedYAML, _ = p.iocVerifier.Verify(cleanedYAML)
-		cleanedYAML, _ = p.cveVerifier.Verify(ctx, cleanedYAML)
-		cleanedYAML = p.injectSourceRanges(cleanedYAML, item, extraction)
-		cleanedYAML = p.normalizeSeverity(cleanedYAML, item, extraction)
 		// A repair that still states a flagged claim verbatim almost never
 		// passes its recheck, so do not pay for one. Restored findings must
 		// match the exact checked candidate, evidence and finding policy.
-		if kept := keptFlaggedClaims(flaggedYAML, cleanedYAML, item.URL, groundingResult.Findings, nil); len(kept) > 0 {
+		if kept := keptFlaggedClaims(flaggedYAML, cleanedYAML, item.URL, groundingResult.Findings, nil); review == "" && len(kept) > 0 {
 			issues := make([]string, len(kept))
 			fields := make([]string, len(kept))
 			findings := make([]GroundingFinding, len(kept))
@@ -537,21 +544,25 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			// A repair that fixed the text and kept only flagged technique
 			// mappings leaves what code does without a model: those entries
 			// are deleted, and the recheck reads the result. Any other kept
-			// claim still ends the round here.
+			// claim is left to the second opinion or ends the round here.
 			trimmed, mappings, removed := removeKeptUnsupportedTTPs(flaggedYAML, cleanedYAML, &GroundingResult{Findings: findings, Issues: issues})
-			if !removed {
+			switch {
+			case removed:
+				cleanedYAML = trimmed
+				noteRemovedMappings("grounding_repair", mappings)
+			case undecided:
+				review = reviewDue
+			default:
 				p.logger.Warn("repair kept flagged claim; skipping recheck", "source_id", item.SourceID, "attempt", attempts, "fields", fields, "issues", issues)
 				return p.quarantineKeptGroundingClaims(key, &state, cleanedYAML, attempts, issues)
 			}
-			cleanedYAML = trimmed
-			noteRemovedMappings("grounding_repair", mappings)
 		}
 		priorRepairDoS := state
-		state.BriefYAML, state.Issues = cleanedYAML, nil
+		state.BriefYAML, state.Issues, state.GroundingReview = cleanedYAML, nil, review
 		state.GroundingFindings, state.GroundingFindingsDigest = nil, ""
 		// An unchanged repair can refer to an earlier cap, but its label is
 		// model-authored unless this validation capped it again.
-		p.recordDoSSeverityWitness(&state, repairCapped, &priorRepairDoS, true)
+		p.recordDoSSeverityWitness(&state, repairCapped, &priorRepairDoS, err == nil)
 		cleanedYAML = state.BriefYAML
 		state.GroundingRecheckFailed = false
 		if err := p.saveCandidate(key, state, time.Now().Add(retryDelay)); err != nil {
@@ -917,6 +928,25 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 	}
 
 	return nil
+}
+
+// prepareCorrection validates a corrected brief and restates in it what code
+// decides, as for an assembled brief.
+func (p *Pipeline) prepareCorrection(ctx context.Context, state *processingCandidate, repaired string) (briefYAML string, capped bool, err error) {
+	item, extraction := state.Item, state.Extraction
+	repaired = injectSourceField(repaired, item.Source)
+	repaired, err = ensureInitialSourceReference(repaired, item.URL)
+	if err != nil {
+		return "", false, fmt.Errorf("grounding repair source reference: %w", err)
+	}
+	briefYAML, _, capped, err = p.validator.validateWithDoSCap(repaired)
+	if err != nil {
+		return "", false, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair validation: %w", err), Raw: repaired}
+	}
+	briefYAML, _ = p.iocVerifier.Verify(briefYAML)
+	briefYAML, _ = p.cveVerifier.Verify(ctx, briefYAML)
+	briefYAML = p.injectSourceRanges(briefYAML, item, extraction)
+	return p.normalizeSeverity(briefYAML, item, extraction), capped, nil
 }
 
 // quarantineKeptGroundingClaims ends a candidate whose repair kept a flagged

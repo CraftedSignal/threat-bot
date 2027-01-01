@@ -62,6 +62,8 @@ func (g *GroundingChecker) WithLogger(logger *slog.Logger) *GroundingChecker {
 type GroundingResult struct {
 	Grounded bool     `json:"grounded"`
 	Issues   []string `json:"issues"`
+	// reviewed says that this is the verdict of the review model.
+	reviewed bool
 	// Findings are the checker's blocking findings as reported, in the order
 	// of their Issues entries. Repair and pre-recheck verification need the
 	// quoted brief text and field, which the flattened Issues strings cannot
@@ -335,21 +337,43 @@ func materialQuoteInScopedFact(issue groundingIssue, source string, doc map[stri
 // returns a GroundingResult indicating whether the brief is grounded. Every
 // unsupported claim and validated material omission counts.
 func (g *GroundingChecker) Check(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {
+	return g.checkWithReview(ctx, sourceTitle, sourceContent, briefYAML, false)
+}
+
+// Recheck is Check for a brief that was corrected after a dispute.
+func (g *GroundingChecker) Recheck(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {
+	return g.checkWithReview(ctx, sourceTitle, sourceContent, briefYAML, true)
+}
+
+// checkWithReview lets the review model decide where the first model leaves the
+// brief undecided. A correction costs a fraction of a review and settles most
+// disputes, so only a dispute that outlives one counts. An answer that breaks
+// the evidence contract always does: it leaves nothing to correct.
+func (g *GroundingChecker) checkWithReview(ctx context.Context, sourceTitle, sourceContent, briefYAML string, corrected bool) (*GroundingResult, error) {
 	result, err := g.check(ctx, sourceTitle, sourceContent, briefYAML, true)
 	var contract *omissionEvidenceContractError
-	completedDispute := err == nil && result != nil && !result.Grounded || errors.As(err, &contract)
-	// Retained requests can consume only their original paid sequence. API,
-	// transport and pending errors do not authorize a competing inference.
-	if g.reviewLLM == nil || g.retained || !completedDispute {
+	undecided := corrected && err == nil && result != nil && !result.Grounded || errors.As(err, &contract)
+	// API, transport and pending errors do not authorize a competing inference.
+	if !g.hasReview() || !undecided {
 		return result, err
 	}
+	return g.Review(ctx, sourceTitle, sourceContent, briefYAML)
+}
+
+// hasReview says whether a review model may be asked. Retained requests can
+// consume only their original paid sequence.
+func (g *GroundingChecker) hasReview() bool { return g.reviewLLM != nil && !g.retained }
+
+// Review is Check by the review model alone.
+func (g *GroundingChecker) Review(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {
 	review := *g
 	review.llm, review.reviewLLM = g.reviewLLM, nil
 	ctx = llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: llm.GroundingReviewStage})
-	checked, reviewErr := review.check(ctx, sourceTitle, sourceContent, briefYAML, true)
-	if reviewErr != nil {
-		return nil, fmt.Errorf("independent grounding review: %w", reviewErr)
+	checked, err := review.check(ctx, sourceTitle, sourceContent, briefYAML, true)
+	if err != nil {
+		return nil, fmt.Errorf("independent grounding review: %w", err)
 	}
+	checked.reviewed = true
 	g.logger.Info("independent grounding review complete", "grounded", checked.Grounded, "finding_count", len(checked.Issues))
 	return checked, nil
 }

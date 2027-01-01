@@ -17,9 +17,19 @@ separate live-experiment workflow.
 
 ## Publication and evidence
 
-An optional `llm.grounding_review_model` gives a completed disputed whole-brief
-grounding check one independent assessment. It receives the identical full
-source, brief, schema and factual/completeness instructions. The configured
+An optional `llm.grounding_review_model` gives a disputed whole-brief grounding
+check one independent assessment. The correction comes first, because it costs a
+fraction of a review and settles most disputes. The review is asked where the
+correction settled nothing: the corrected brief is still disputed, the
+correction kept a disputed claim, or there was no usable correction. In the last
+two cases only the review can accept the brief; the first model is not asked
+again, and the brief is held if no review model is configured any more. A
+correction model that is out of reach is tried again within the attempt budget
+before the review is asked. The review is also asked when the first model's answer breaks the evidence
+contract, which leaves nothing to correct. It names errors that the first model
+did not see, but only in the briefs it is asked about. The review receives the
+identical full source, brief, schema and factual/completeness instructions. The
+configured
 review model's validated result determines the finding; its blockers and invalid
 evidence still hold the candidate. A transport failure or pending primary job
 does not authorize a competing review. Legacy deferred requests keep their

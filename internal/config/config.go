@@ -116,7 +116,7 @@ type LLMConfig struct {
 	Endpoint             string         `yaml:"endpoint"`
 	Model                string         `yaml:"model"`
 	RepairModel          string         `yaml:"repair_model"`           // optional targeted grounding repair model
-	GroundingReviewModel string         `yaml:"grounding_review_model"` // optional independent review after a completed disputed check
+	GroundingReviewModel string         `yaml:"grounding_review_model"` // optional independent review of a brief still disputed after its correction
 	FastModel            string         `yaml:"fast_model"`             // smaller model for quality gate (defaults to Model)
 	Project              string         `yaml:"project"`                // GCP project ID (Vertex AI only)
 	Location             string         `yaml:"location"`               // GCP region (Vertex AI only)

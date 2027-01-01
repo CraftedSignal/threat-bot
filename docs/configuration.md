@@ -19,7 +19,7 @@ Validation is offline: it checks configuration and applicable credential presenc
 | `llm.project`, `llm.location`, `llm.model` | Vertex project, region, and model. |
 | `llm.fast_model` | Optional separate model for cheaper quality screening; otherwise uses the primary model. |
 | `llm.repair_model` | Optional targeted grounding repair model; otherwise uses the primary model. Readiness checks include a distinct repair model. |
-| `llm.grounding_review_model` | Optional distinct model for one independent full check of a completed disputed grounding result. Readiness checks include it. Its successful responses are cached; unresolved primary requests retain their original ownership. |
+| `llm.grounding_review_model` | Optional distinct model for one independent full check of a brief whose correction did not settle the dispute, or whose first check broke the evidence contract. Readiness checks include it. Its successful responses are cached; unresolved primary requests retain their original ownership. |
 | `pipeline.auto_publish` | False in the example. Enabling it permits remote writes for qualifying drafts. |
 | `pipeline.quality_threshold` | Quality score threshold on the 1–5 scoring scale; sample 3.5. Zero is accepted; it is not a percentage. |
 | `pipeline.initial_lookback` | Initial source lookback, sample `24h`. |

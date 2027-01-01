@@ -23,6 +23,15 @@ const processingPolicyVersion = "evidence-quality-2026-11-15-v5"
 // but do not invalidate the separately validated and paid-for assembly.
 const groundingFindingPolicyVersion = "source-evidence-v2"
 
+// Values of processingCandidate.GroundingReview.
+const (
+	// reviewDue: the correction did not settle what the first model disputes,
+	// so only the second opinion may accept the brief.
+	reviewDue = "due"
+	// reviewDone: the second opinion named the saved Issues.
+	reviewDone = "done"
+)
+
 type processingCandidate struct {
 	owner              candidatePersistence
 	Stage              string
@@ -46,6 +55,9 @@ type processingCandidate struct {
 	GroundingValidationNotes []string `yaml:",omitempty"`
 	FinalizationAttempts     int      `yaml:",omitempty"`
 	GroundingIssueHistory    []string
+	// GroundingReview is what the second opinion has to do with this brief:
+	// reviewDue, reviewDone or nothing.
+	GroundingReview string `yaml:",omitempty"`
 	// Identities of the findings a repair was already asked to fix. A finding
 	// that survives its repair is not repaired again; one a re-check raises
 	// for the first time is. Empty in checkpoints written before this record
@@ -103,6 +115,7 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.Issues = nil
 	s.GroundingFindings, s.GroundingFindingsDigest = nil, ""
 	s.GroundingIssueHistory = nil
+	s.GroundingReview = ""
 	s.GroundingRepairedIssues = nil
 	s.GroundingAttemptCount = 0
 	s.GroundingContractRecovery = nil
@@ -474,7 +487,14 @@ func (p *Pipeline) checkGroundingRequest(ctx context.Context, state *processingC
 		}
 	}
 	ctx = llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: stage}), "grounding:"+token+":"+scope+"/"+suffix)
-	return p.groundingCheckerFor(state).Check(ctx, state.Item.Title,
+	checker := p.groundingCheckerFor(state)
+	check := checker.Check
+	if state.GroundingReview == reviewDue {
+		check = checker.Review
+	} else if suffix == "recheck" {
+		check = checker.Recheck
+	}
+	return check(ctx, state.Item.Title,
 		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
 		p.groundingViewWithDoSSeverity(state.BriefYAML, *state))
 }
@@ -508,6 +528,10 @@ func (p *Pipeline) groundingFindingsDigest(state processingCandidate) string {
 }
 
 func (p *Pipeline) retainGroundingFindings(state *processingCandidate, result *GroundingResult) {
+	state.GroundingReview = ""
+	if result.reviewed {
+		state.GroundingReview = reviewDone
+	}
 	state.GroundingFindings = append([]GroundingFinding(nil), result.Findings...)
 	state.GroundingFindingsDigest = ""
 	if len(state.GroundingFindings) > 0 {

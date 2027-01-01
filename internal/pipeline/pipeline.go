@@ -120,7 +120,7 @@ type Config struct {
 	DB                       *storage.DB
 	LLMClient                llm.Client // main model for brief assembly
 	RepairLLMClient          llm.Client // optional dedicated grounding repair model
-	GroundingReviewLLMClient llm.Client // optional independent review of completed disputed checks
+	GroundingReviewLLMClient llm.Client // optional independent review of briefs still disputed after their correction
 	FastLLMClient            llm.Client // fast model for quality gate (nil = use main)
 	SigmaIdx                 *sigma.Index
 	QualityThreshold         float64

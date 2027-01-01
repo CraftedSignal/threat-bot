@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/pipeline"
@@ -52,6 +53,9 @@ func runScraper() {
 		os.Exit(1)
 	}
 	defer func() { _ = db.Close() }()
+	// The build allows one retry of what another one gave up.
+	build := version + " " + revision
+	repeated := failures.New(failures.Config{Store: db, Build: build, Logger: logger})
 	admission := paidadmission.New()
 
 	if err := db.PruneProcessingArtifacts(time.Now().UTC()); err != nil {
@@ -185,13 +189,12 @@ func runScraper() {
 	if len(statusProviders) > 0 {
 		socialProvider = scraper.NewProviderChain(statusProviders)
 	}
-	// The build allows one retry of what another one gave up.
-	build := version + " " + revision
 	pipe := pipeline.New(pipeline.Config{
 		DB:                       db,
 		PaidAdmission:            admission,
 		BeforePaidWork:           smoke.Check,
 		Build:                    build,
+		Failures:                 repeated,
 		LLMClient:                llmClient,
 		FastLLMClient:            fastLLMClient,
 		RepairLLMClient:          repairLLMClient,
@@ -262,7 +265,6 @@ func runScraper() {
 	// Track prior observed health per source so we log only on transitions
 	// (healthy <-> unhealthy) rather than every poll cycle.
 	prevHealthy := make(map[string]bool)
-	prevLLMHealthy := true
 	startedAt := time.Now()
 	lastNewItems := time.Time{}
 	var starvation starvationThrottle
@@ -288,7 +290,7 @@ func runScraper() {
 
 	// Catch up any missed digests before entering the main loop.
 	if pub != nil {
-		catchUpDigests(ctx, db, pub, &lastDailyDigest, &lastWeeklyDigest, logger, admission)
+		catchUpDigests(ctx, db, pub, &lastDailyDigest, &lastWeeklyDigest, logger, repeated, admission)
 	}
 
 	lastArtifactPrune := time.Now()
@@ -302,8 +304,9 @@ func runScraper() {
 					Interval:      cfg.EPSS.RefreshInterval,
 					MinScoreDelta: cfg.EPSS.MinScoreDelta,
 				}, logger); err != nil {
-					logger.Error("EPSS refresh failed", "error", err)
+					repeated.Log(epssRefresh, "EPSS refresh failed", err)
 				} else {
+					repeated.Succeeded(epssRefresh)
 					lastEPSSRefresh = time.Now()
 				}
 			}
@@ -323,11 +326,9 @@ func runScraper() {
 			priorities = nil
 		}
 		items, err := runner.PollAllWithPriority(ctx, priorities)
-		if err != nil {
-			if handleLoopError(ctx, logger, "poll error", err) {
-				logger.Info("shutting down")
-				return
-			}
+		if handleLoopError(ctx, logger, repeated, "poll error", err) {
+			logger.Info("shutting down")
+			return
 		}
 		lastPollOK.Store(err == nil)
 		runner.LogAnomalies(logger)
@@ -340,23 +341,16 @@ func runScraper() {
 		if pub != nil {
 			flush = pub.Flush
 		}
-		if err := processPolledItems(ctx, items, func(ctx context.Context, items []scraper.RawItem) error {
+		err = processPolledItems(ctx, items, func(ctx context.Context, items []scraper.RawItem) error {
 			return pipe.ProcessWithPriority(ctx, items, priorities)
-		}, flush); err != nil {
-			if handleLoopError(ctx, logger, "pipeline error", err) {
-				logger.Info("shutting down")
-				return
-			}
+		}, flush)
+		if handleLoopError(ctx, logger, repeated, "pipeline error", err) {
+			logger.Info("shutting down")
+			return
 		}
 
-		llmStatus := llmHealth.Status()
-		if !admission.Closed() && llmStatus.OK != prevLLMHealthy {
-			if llmStatus.OK {
-				logger.Info("llm dependency recovered")
-			} else {
-				logger.Error("llm dependency unhealthy", "error", llmStatus.Message)
-			}
-			prevLLMHealthy = llmStatus.OK
+		if !admission.Closed() {
+			checkLLM(repeated, llmHealth.Status())
 		}
 
 		checkBriefStarvation(pipe.Decisions, startedAt, lastNewItems, &starvation, logger)
@@ -367,23 +361,25 @@ func runScraper() {
 		if pub != nil {
 			if !admission.Closed() && time.Since(lastDailyDigest) >= 24*time.Hour {
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 24}); err != nil {
-					logger.Error("daily digest publish failed", "error", err)
+					repeated.Log(dailyDigest, "daily digest publish failed", err)
 				} else {
+					repeated.Succeeded(dailyDigest)
 					lastDailyDigest = time.Now()
 					period := time.Now().UTC().Format("2006-01-02")
 					if err := db.SaveDigestState("daily", lastDailyDigest, period); err != nil {
-						logger.Error("failed to persist daily digest state", "error", err)
+						logger.Warn("failed to persist daily digest state", "error", err)
 					}
 				}
 			}
 			if !admission.Closed() && time.Since(lastWeeklyDigest) >= 7*24*time.Hour {
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 7 * 24}); err != nil {
-					logger.Error("weekly digest publish failed", "error", err)
+					repeated.Log(weeklyDigest, "weekly digest publish failed", err)
 				} else {
+					repeated.Succeeded(weeklyDigest)
 					lastWeeklyDigest = time.Now()
 					period := time.Now().UTC().Format("2006-01-02")
 					if err := db.SaveDigestState("weekly", lastWeeklyDigest, period); err != nil {
-						logger.Error("failed to persist weekly digest state", "error", err)
+						logger.Warn("failed to persist weekly digest state", "error", err)
 					}
 				}
 			}
@@ -401,7 +397,7 @@ func runScraper() {
 		// listed, unmark briefs exploited only on an exploit-code listing.
 		if !admission.Closed() && kevReconcile.due(time.Now()) {
 			result, err := pipe.ReconcileExploitation(ctx, pipeline.ExploitationReconcileOptions{Limit: kevReconcileLimit, NotifyWithin: kevReconcileNotifyWithin})
-			if handleLoopError(ctx, logger, "exploitation reconciliation failed", err) {
+			if handleLoopError(ctx, logger, repeated, "exploitation reconciliation failed", err) {
 				logger.Info("shutting down")
 				return
 			}
@@ -411,7 +407,7 @@ func runScraper() {
 				kevReconcile.completed(time.Now(), result, logger)
 				if result.Updated > 0 && pub != nil {
 					if err := pub.Flush(); err != nil {
-						logger.Error("publishing exploitation reconciliation failed", "error", err)
+						repeated.Log(pipeline.PublicationFlush, "publishing exploitation reconciliation failed", err)
 					}
 				}
 			}
@@ -502,10 +498,35 @@ func (s *kevReconcileSchedule) completed(now time.Time, result pipeline.Exploita
 	s.lastHeld = result.Held
 }
 
-// handleLoopError reports operational failures and tells the caller to stop
-// when the operation was interrupted by shutdown of the service context.
-func handleLoopError(ctx context.Context, logger *slog.Logger, message string, err error) bool {
+// Operations of the service loop that run again by themselves.
+const (
+	epssRefresh  = "epss refresh"
+	dailyDigest  = "daily digest"
+	weeklyDigest = "weekly digest"
+)
+
+// failingCalls is the number of failed calls in a row that says something about
+// a model. A single one is the business of the item that made it.
+const failingCalls = 3
+
+// checkLLM records each model whose last calls all failed.
+func checkLLM(repeated *failures.Ledger, status llm.HealthStatus) {
+	for _, m := range status.Models {
+		operation := "llm " + m.Role
+		if m.ConsecutiveErrors < failingCalls {
+			repeated.Succeeded(operation)
+			continue
+		}
+		repeated.Log(operation, "llm dependency unhealthy", errors.New(m.LastErrorMessage), "error_class", m.LastErrorMessage,
+			"role", m.Role, "model", m.Model, "consecutive_errors", m.ConsecutiveErrors)
+	}
+}
+
+// handleLoopError records how a step of the service loop ended and tells the
+// caller to stop when shutdown of the service context interrupted it.
+func handleLoopError(ctx context.Context, logger *slog.Logger, repeated *failures.Ledger, message string, err error) bool {
 	if err == nil {
+		repeated.Succeeded(message)
 		return false
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
@@ -515,7 +536,7 @@ func handleLoopError(ctx context.Context, logger *slog.Logger, message string, e
 		logger.Info("publication backpressure; polling and paid-result collection continue")
 		return false
 	}
-	logger.Error(message, "error", err)
+	repeated.Log(message, message, err)
 	return false
 }
 
@@ -537,7 +558,7 @@ func loadDigestTime(db *storage.DB, digestType string, logger *slog.Logger) time
 // catchUpDigests generates digests for any days/weeks missed while threat-bot was
 // down. Daily digests are generated for each missed day; weekly digests are
 // generated if more than 7 days have elapsed since the last one.
-func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publisher, lastDaily, lastWeekly *time.Time, logger *slog.Logger, gate *paidadmission.Gate) {
+func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publisher, lastDaily, lastWeekly *time.Time, logger *slog.Logger, repeated *failures.Ledger, gate *paidadmission.Gate) {
 	if gate != nil && gate.Closed() {
 		return
 	}
@@ -558,13 +579,14 @@ func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publishe
 				lookback := 24
 				target := now.AddDate(0, 0, -i)
 				if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: lookback, Now: target}); err != nil {
+					// Nothing tries a missed day again.
 					logger.Error("catch-up daily digest failed", "days_ago", i, "error", err)
 					continue
 				}
 				*lastDaily = target
 				period := target.UTC().Format("2006-01-02")
 				if err := db.SaveDigestState("daily", *lastDaily, period); err != nil {
-					logger.Error("failed to persist daily digest state", "error", err)
+					logger.Warn("failed to persist daily digest state", "error", err)
 				}
 				logger.Info("catch-up daily digest published", "days_ago", i)
 			}
@@ -575,12 +597,12 @@ func catchUpDigests(ctx context.Context, db *storage.DB, pub *publisher.Publishe
 	if (gate == nil || !gate.Closed()) && !lastWeekly.IsZero() && now.Sub(*lastWeekly) > 8*24*time.Hour {
 		logger.Warn("catching up missed weekly digest", "last_published", *lastWeekly)
 		if err := pub.PublishDigest(ctx, db, publisher.DigestConfig{LookbackHours: 7 * 24, Now: now}); err != nil {
-			logger.Error("catch-up weekly digest failed", "error", err)
+			repeated.Log(weeklyDigest, "catch-up weekly digest failed", err)
 		} else {
 			*lastWeekly = now
 			period := now.UTC().Format("2006-01-02")
 			if err := db.SaveDigestState("weekly", *lastWeekly, period); err != nil {
-				logger.Error("failed to persist weekly digest state", "error", err)
+				logger.Warn("failed to persist weekly digest state", "error", err)
 			}
 			logger.Info("catch-up weekly digest published")
 		}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/publisher"
@@ -172,7 +173,7 @@ func TestHeldSidePathsMakeNoPaidCall(t *testing.T) {
 	gate := paidadmission.New()
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	if handleLoopError(context.Background(), logger, "pipeline", paidadmission.ErrDeferred) {
+	if handleLoopError(context.Background(), logger, failures.New(failures.Config{Logger: logger}), "pipeline", paidadmission.ErrDeferred) {
 		t.Fatal("hold stopped poll loop")
 	}
 	db, err := storage.Open(filepath.Join(t.TempDir(), "side.db"))
@@ -190,7 +191,7 @@ func TestHeldSidePathsMakeNoPaidCall(t *testing.T) {
 	}
 	daily, weekly := now.Add(-4*24*time.Hour), now.Add(-14*24*time.Hour)
 	beforeDaily, beforeWeekly := daily, weekly
-	catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, gate)
+	catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, failures.New(failures.Config{Logger: logger}), gate)
 	if !daily.Equal(beforeDaily) || !weekly.Equal(beforeWeekly) {
 		t.Fatal("held catch-up advanced success time")
 	}
@@ -207,7 +208,7 @@ func TestHeldSidePathsShutdownPrecedesIntentionalDeferral(t *testing.T) {
 	cancel()
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	if !handleLoopError(ctx, logger, "collect", errors.Join(paidadmission.ErrDeferred, ctx.Err())) {
+	if !handleLoopError(ctx, logger, failures.New(failures.Config{Logger: logger}), "collect", errors.Join(paidadmission.ErrDeferred, ctx.Err())) {
 		t.Fatal("intentional deferral hid service shutdown")
 	}
 	if strings.Contains(logs.String(), `"level":"ERROR"`) {

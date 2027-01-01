@@ -324,7 +324,9 @@ func TestCloudflareOriginFailureLogsWarningWithBoundedError(t *testing.T) {
 	}
 }
 
-func TestUnexpectedScraperErrorStillLogsError(t *testing.T) {
+// The next poll may work, so one failed poll is a warning whatever its cause.
+// The health record leads to one error if the source stays down.
+func TestUnexpectedScraperErrorIsAWarningAndCountsForHealth(t *testing.T) {
 	db, err := storage.Open(t.TempDir() + "/scrapers.db")
 	if err != nil {
 		t.Fatal(err)
@@ -344,11 +346,11 @@ func TestUnexpectedScraperErrorStillLogsError(t *testing.T) {
 	}
 
 	out := logs.String()
-	if !strings.Contains(out, `"level":"ERROR"`) {
-		t.Fatalf("expected error log for unexpected scraper failure, got %s", out)
+	if !strings.Contains(out, `"level":"WARN","msg":"scraper error"`) {
+		t.Fatalf("expected a scraper error warning, got %s", out)
 	}
-	if !strings.Contains(out, `"msg":"scraper error"`) {
-		t.Fatalf("expected scraper error log, got %s", out)
+	if health := r.HealthSummary(); len(health) != 1 || health[0].ConsecutiveErrors != 1 || health[0].LastErrorExpectedUpstream {
+		t.Fatalf("failed poll does not count for the health of its source: %+v", health)
 	}
 }
 
@@ -389,7 +391,7 @@ func TestPollAllTreatsChildCancellationAsScraperFailure(t *testing.T) {
 	if _, err := r.PollAll(context.Background()); err != nil {
 		t.Fatalf("poll all: %v", err)
 	}
-	if out := logs.String(); !strings.Contains(out, `"level":"ERROR"`) || !strings.Contains(out, `"msg":"scraper error"`) {
+	if out := logs.String(); !strings.Contains(out, `"level":"WARN","msg":"scraper error"`) {
 		t.Fatalf("child cancellation was not logged as a scraper failure: %s", out)
 	}
 	health := r.HealthSummary()

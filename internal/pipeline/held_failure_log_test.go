@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 )
 
@@ -29,7 +30,8 @@ func heldLogFixture(t *testing.T, held bool) (*Pipeline, *paidadmission.Gate, *t
 		gate.Release()
 	}
 	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
-	p := &Pipeline{admission: gate, logger: slog.New(slog.NewJSONHandler(&buf, nil)), now: func() time.Time { return now }}
+	logger, clock := slog.New(slog.NewJSONHandler(&buf, nil)), func() time.Time { return now }
+	p := &Pipeline{admission: gate, logger: logger, now: clock, failures: failures.New(failures.Config{Logger: logger, Now: clock})}
 	return p, gate, &now, func() []logLine {
 		var out []logLine
 		for _, raw := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
@@ -61,46 +63,49 @@ func TestHeldFailureLogging(t *testing.T) {
 	quota := &classedTestErr{"repository_size_quota"}
 	p, gate, now, read := heldLogFixture(t, true)
 
-	l := expectOne(t, func() []logLine { p.logPublicationFailure("held bundle flush failed", quota); return read() }(), "ERROR", "held bundle flush failed")
+	l := expectOne(t, func() []logLine {
+		p.logPublicationFailure(PublicationFlush, "held bundle flush failed", quota)
+		return read()
+	}(), "ERROR", "held bundle flush failed")
 	if l["error_class"] != "repository_size_quota" || l["publication_held"] != true || l["cause"] != "github 403 detail" || l["error"] != quota.Error() {
 		t.Fatalf("fields: %v", l)
 	}
 
 	*now = now.Add(time.Hour)
-	p.logPublicationFailure("held bundle flush failed", quota)
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", quota)
 	l = expectOne(t, read(), "INFO", deferredMsg)
 	if l["error_class"] != "repository_size_quota" || l["error"] == nil {
 		t.Fatalf("fields: %v", l)
 	}
 
-	p.logPublicationFailure("held bundle flush failed", &classedTestErr{"github_http_401"})
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", &classedTestErr{"github_http_401"})
 	expectOne(t, read(), "ERROR", "held bundle flush failed")
 
 	*now = now.Add(heldFailureReminder)
-	p.logPublicationFailure("held bundle flush failed", &classedTestErr{"github_http_401"})
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", &classedTestErr{"github_http_401"})
 	expectOne(t, read(), "ERROR", "held bundle flush failed")
 
-	p.logPublicationFailure("x", paidadmission.ErrDeferred)
+	p.logPublicationFailure(PublicationFlush, "x", paidadmission.ErrDeferred)
 	l = expectOne(t, read(), "INFO", deferredMsg)
 	if _, ok := l["error"]; ok {
 		t.Fatalf("pure deferral logged an error: %v", l)
 	}
 
 	// A joined real failure is not a pure deferral (same class, still within interval -> INFO with error).
-	p.logPublicationFailure("x", errors.Join(paidadmission.ErrDeferred, &classedTestErr{"github_http_401"}))
+	p.logPublicationFailure(PublicationFlush, "x", errors.Join(paidadmission.ErrDeferred, &classedTestErr{"github_http_401"}))
 	l = expectOne(t, read(), "INFO", deferredMsg)
 	if l["error"] == nil {
 		t.Fatalf("joined failure lost its error: %v", l)
 	}
 	*now = now.Add(heldFailureReminder)
-	p.logPublicationFailure("x", errors.Join(paidadmission.ErrDeferred, errors.New("boom")))
+	p.logPublicationFailure(PublicationFlush, "x", errors.Join(paidadmission.ErrDeferred, errors.New("boom")))
 	expectOne(t, read(), "ERROR", "x")
 
 	// A new hold reports immediately, even when nothing was logged while the
 	// gate was open (a retry succeeds and the next flush in the same cycle fails).
 	gate.Release()
 	gate.Hold()
-	p.logPublicationFailure("held bundle flush failed", &classedTestErr{"github_http_401"})
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", &classedTestErr{"github_http_401"})
 	expectOne(t, read(), "ERROR", "held bundle flush failed")
 }
 
@@ -110,40 +115,40 @@ func TestHeldFailureLogging(t *testing.T) {
 func TestHeldFailureNewHoldReportsOncePerHour(t *testing.T) {
 	p, gate, now, read := heldLogFixture(t, true)
 	e := &classedTestErr{"a"}
-	p.logPublicationFailure("m", e)
+	p.logPublicationFailure(PublicationFlush, "m", e)
 	expectOne(t, read(), "ERROR", "m")
 
 	gate.Release()
-	p.logPublicationFailure("m", fmt.Errorf("open: %w", e))
-	expectOne(t, read(), "ERROR", "m") // not held: unchanged behavior
+	p.logPublicationFailure(PublicationFlush, "m", fmt.Errorf("open: %w", e))
+	expectOne(t, read(), "WARN", "m") // not held: the failure record decides
 
 	for range 3 {
 		*now = now.Add(10 * time.Minute)
 		gate.Release()
 		gate.Hold()
-		p.logPublicationFailure("m", e)
+		p.logPublicationFailure(PublicationFlush, "m", e)
 		if l := expectOne(t, read(), "INFO", deferredMsg); l["error"] == nil {
 			t.Fatalf("quiet line lost its cause: %v", l)
 		}
 	}
 	// Still the same reopened hold; an hour after the last ERROR it reports.
 	*now = now.Add(heldFailureNewHold - 30*time.Minute)
-	p.logPublicationFailure("m", e)
+	p.logPublicationFailure(PublicationFlush, "m", e)
 	expectOne(t, read(), "ERROR", "m")
 	// Within one hold only the reminder repeats it.
 	*now = now.Add(heldFailureNewHold)
-	p.logPublicationFailure("m", e)
+	p.logPublicationFailure(PublicationFlush, "m", e)
 	expectOne(t, read(), "INFO", deferredMsg)
 }
 
 // Shutdown cancels an attempt; that is not a publication failure.
 func TestHeldFailureIgnoresShutdownCancellation(t *testing.T) {
 	p, _, _, read := heldLogFixture(t, true)
-	p.logPublicationFailure("held bundle flush failed", fmt.Errorf("flush: %w", context.Canceled))
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", fmt.Errorf("flush: %w", context.Canceled))
 	if l := expectOne(t, read(), "INFO", deferredMsg); l["error"] == nil {
 		t.Fatalf("cancellation lost its cause: %v", l)
 	}
-	p.logPublicationFailure("held bundle flush failed", &classedTestErr{"unclassified"})
+	p.logPublicationFailure(PublicationFlush, "held bundle flush failed", &classedTestErr{"unclassified"})
 	expectOne(t, read(), "ERROR", "held bundle flush failed")
 }
 
@@ -202,9 +207,14 @@ func TestProcessReportsHeldRetryFailure(t *testing.T) {
 	}
 }
 
-func TestUnheldFailureStaysError(t *testing.T) {
-	p, _, _, read := heldLogFixture(t, false)
-	p.logPublicationFailure("bundle flush failed", errors.New("boom"))
+func TestUnheldFailureIsAnErrorOnceItPersists(t *testing.T) {
+	p, _, now, read := heldLogFixture(t, false)
+	for range 2 {
+		p.logPublicationFailure(PublicationFlush, "bundle flush failed", errors.New("boom"))
+		expectOne(t, read(), "WARN", "bundle flush failed")
+		*now = now.Add(time.Hour)
+	}
+	p.logPublicationFailure(PublicationFlush, "bundle flush failed", errors.New("boom"))
 	l := expectOne(t, read(), "ERROR", "bundle flush failed")
 	if l["error"] != "boom" || l["error_class"] != "unclassified" {
 		t.Fatalf("fields: %v", l)
@@ -220,13 +230,13 @@ func TestHeldFailureAlternatingClassesStayQuietBetweenReminders(t *testing.T) {
 	p, _, now, read := heldLogFixture(t, true)
 	quota, auth := &classedTestErr{"repository_size_quota"}, &classedTestErr{"github_http_401"}
 	for _, e := range []error{quota, auth} {
-		p.logPublicationFailure("held bundle flush failed", e)
+		p.logPublicationFailure(PublicationFlush, "held bundle flush failed", e)
 		expectOne(t, read(), "ERROR", "held bundle flush failed")
 	}
 	for range 3 {
 		*now = now.Add(15 * time.Minute)
 		for _, e := range []error{quota, auth} {
-			p.logPublicationFailure("held bundle flush failed", e)
+			p.logPublicationFailure(PublicationFlush, "held bundle flush failed", e)
 			if l := expectOne(t, read(), "INFO", deferredMsg); l["error"] == nil || l["error_class"] == nil {
 				t.Fatalf("quiet line lost its cause: %v", l)
 			}
@@ -234,7 +244,7 @@ func TestHeldFailureAlternatingClassesStayQuietBetweenReminders(t *testing.T) {
 	}
 	*now = now.Add(heldFailureReminder)
 	for _, e := range []error{quota, auth} {
-		p.logPublicationFailure("held bundle flush failed", e)
+		p.logPublicationFailure(PublicationFlush, "held bundle flush failed", e)
 		expectOne(t, read(), "ERROR", "held bundle flush failed")
 	}
 }

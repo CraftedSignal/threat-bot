@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -56,6 +57,7 @@ type Pipeline struct {
 	admission              *paidadmission.Gate
 	beforePaidWork         func(context.Context) error
 	build                  string
+	failures               *failures.Ledger
 	db                     *storage.DB
 	dedup                  *Deduplicator
 	quality                *QualityGate
@@ -111,7 +113,10 @@ type Config struct {
 	// Build names the running build. A held draft is asked for its hunt lead
 	// again once per build, so each release that changes how a lead is written
 	// or checked reaches the drafts an earlier one held.
-	Build                    string
+	Build string
+	// Failures is the failure record the service shares between its loops. Nil
+	// keeps one in memory only.
+	Failures                 *failures.Ledger
 	DB                       *storage.DB
 	LLMClient                llm.Client // main model for brief assembly
 	RepairLLMClient          llm.Client // optional dedicated grounding repair model
@@ -330,7 +335,12 @@ func New(cfg Config) *Pipeline {
 		}
 	}
 
+	repeated := cfg.Failures
+	if repeated == nil {
+		repeated = failures.New(failures.Config{Build: cfg.Build, Logger: cfg.Logger})
+	}
 	return &Pipeline{
+		failures:               repeated,
 		admission:              cfg.PaidAdmission,
 		beforePaidWork:         cfg.BeforePaidWork,
 		build:                  cfg.Build,
@@ -398,18 +408,18 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 	})
 	recoveryErr := errors.Join(releaseErr, p.recoverPublicationIntents())
 	if recoveryErr != nil {
-		p.logPublicationFailure("publication recovery failed", recoveryErr)
+		p.logPublicationFailure(publicationRecovery, "publication recovery failed", recoveryErr)
+	} else {
+		p.failures.Succeeded(publicationRecovery)
 	}
 	if p.paidAdmissionClosed() {
 		if retry, ok := p.publisher.(interface{ RetryPaidAdmission(context.Context) error }); ok {
 			if err := retry.RetryPaidAdmission(ctx); err != nil {
-				p.logPublicationFailure("held bundle flush failed", err)
+				p.logPublicationFailure(PublicationFlush, "held bundle flush failed", err)
 			}
 		}
 	} else if (p.hasPrefetcher() || ordinaryIntentPending) && p.autoPublish && p.publisher != nil {
-		if err := p.publisher.Flush(); err != nil {
-			p.logPublicationFailure("recovered bundle flush failed", err)
-		}
+		p.flush("recovered bundle flush failed")
 	}
 	if p.paidAdmissionClosed() {
 		return errors.Join(recoveryErr, p.deferPaidWork(ctx, items))
@@ -441,8 +451,11 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 		}
 	}
 	if err := p.retryHeldHuntLeads(ctx, time.Now()); err != nil {
-		p.logger.Error("asking again for the hunt leads of held drafts failed", "error", err)
+		p.failures.Log(heldHuntLeads, "asking again for the hunt leads of held drafts failed", err)
+	} else {
+		p.failures.Succeeded(heldHuntLeads)
 	}
+	items = p.withoutResting(items)
 	urgent, ordinary := scraper.SplitIngestionPriority(items, priorities)
 	items = append(urgent, ordinary...)
 	priorityEnd := len(urgent)
@@ -474,6 +487,7 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 		p.releasePrefetch()
 		start = end
 	}
+	p.failures.LogPersistent("items keep failing", itemPrefix)
 	if p.paidAdmissionClosed() {
 		return p.deferPaidWork(ctx, items)
 	}
@@ -483,20 +497,21 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 			if errors.Is(err, paidadmission.ErrDeferred) {
 				return p.deferPaidWork(ctx, items)
 			}
-			p.logger.Error("correlation failed", "error", err)
-		} else if len(updatedYAMLs) > 0 {
-			p.logger.Info("correlation complete", "briefs_updated", len(updatedYAMLs))
-			if p.autoPublish && p.publisher != nil {
-				if pubErr := p.recoverPublicationIntents(); pubErr != nil {
-					p.logPublicationFailure("failed to queue durable correlated publications", pubErr)
+			p.failures.Log(correlation, "correlation failed", err)
+		} else {
+			p.failures.Succeeded(correlation)
+			if len(updatedYAMLs) > 0 {
+				p.logger.Info("correlation complete", "briefs_updated", len(updatedYAMLs))
+				if p.autoPublish && p.publisher != nil {
+					if pubErr := p.recoverPublicationIntents(); pubErr != nil {
+						p.logPublicationFailure(publicationRecovery, "failed to queue durable correlated publications", pubErr)
+					}
 				}
 			}
 		}
 	}
 	if p.autoPublish && p.publisher != nil {
-		if err := p.publisher.Flush(); err != nil {
-			p.logPublicationFailure("bundle flush failed", err)
-		}
+		p.flush("bundle flush failed")
 	}
 	if p.paidAdmissionClosed() {
 		return p.deferPaidWork(ctx, items)
@@ -575,9 +590,7 @@ func (p *Pipeline) processBatchChunkWithBlocks(ctx context.Context, chunk []scra
 			return err
 		}
 		if phase == 0 && len(ready) > 0 && len(chunk) > 0 && p.autoPublish && p.publisher != nil {
-			if err := p.publisher.Flush(); err != nil {
-				p.logPublicationFailure("ready bundle flush failed", err)
-			}
+			p.flush("ready bundle flush failed")
 		}
 	}
 	if structured != nil {
@@ -601,9 +614,7 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	// decision once and consume the item.
 	if review, abandoned := llm.AbandonedBatchWork(err); abandoned {
 		if dropErr := p.dropAbandonedBatchItem(item); dropErr != nil {
-			p.decisions.record(outcomeFailed)
-			p.logger.Error("pipeline error", "source_id", item.SourceID,
-				"source", item.Source, "error_class", llm.ErrorStatus(dropErr), "error", dropErr)
+			p.recordItemFailure("pipeline error", item, dropErr)
 			return
 		}
 		p.logger.Warn("item dropped: its paid batch work was abandoned by an operator", "source_id", item.SourceID,
@@ -622,9 +633,11 @@ func (p *Pipeline) recordItemProcessingError(item scraper.RawItem, err error) {
 	if errors.As(err, &held) {
 		return
 	}
-	p.decisions.record(outcomeFailed)
-	p.logger.Error("pipeline error", "source_id", item.SourceID,
-		"source", item.Source, "error_class", llm.ErrorStatus(err), "error", err)
+	// The item waits for its next merge assessment; nothing was tried.
+	if errors.Is(err, errMergeRetryDeferred) {
+		return
+	}
+	p.recordItemFailure("pipeline error", item, err)
 }
 
 func (p *Pipeline) dropAbandonedBatchItem(item scraper.RawItem) error {
@@ -647,9 +660,7 @@ func (p *Pipeline) finishShutdown(err error) error {
 	}
 	p.releasePrefetch()
 	if p.autoPublish && p.publisher != nil {
-		if flushErr := p.publisher.Flush(); flushErr != nil {
-			p.logPublicationFailure("bundle flush failed during shutdown", flushErr)
-		}
+		p.flush("bundle flush failed during shutdown")
 	}
 	return err
 }

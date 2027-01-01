@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -113,6 +114,61 @@ func TestThinDraftRecoveryRebuildsCanonicalNarrative(t *testing.T) {
 			seen, _ := db.HasSeen(item.SourceID)
 			if !seen {
 				t.Fatal("completed rebuild source remained unseen")
+			}
+		})
+	}
+}
+
+// A Sigma rule is published without an extraction, and an ordinary item goes on
+// without one when that call fails. Failure case: such an item finds its thin
+// canonical draft, and the relevance check refuses it for the missing
+// extraction on every later attempt, for good.
+func TestRebuildAsksForAMissingExtraction(t *testing.T) {
+	for _, name := range []string{"sigma rule", "extraction failed before"} {
+		t.Run(name, func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			if err := db.CreateDraft(&storage.Draft{ID: "canonical", Status: storage.StatusApproved, Source: "nvd", SourceIDs: `["vendor:original"]`, BriefYAML: recoveryBase, CreatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.IndexContent(&storage.ContentIndexEntry{DraftID: "canonical", SourceID: "vendor:original", Source: "nvd", TitleHash: NormalizeTitleHash("WidgetServer security advisory"), CreatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			quality, assemblies, checks := 0, 0, 0
+			reject, extractionDown := false, name != "sigma rule"
+			client := recoveryClient(&quality, &assemblies, &checks, &reject)
+			answer := client.generateJSON
+			client.generateJSON = func(ctx context.Context, prompt, system string, out any) error {
+				if extractionDown && system == extractionSystemPrompt {
+					return errors.New("extraction unavailable")
+				}
+				return answer(ctx, prompt, system, out)
+			}
+			item := scraper.RawItem{SourceID: "sigma-hq:1", Source: "sigma-hq", Title: "WidgetServer security advisory", URL: "https://vendor.example/rule", Content: strings.Repeat("Acme confirms WidgetServer attachment deletion through an administrator rename operation. Restrict attachment renaming to trusted administrators until the vendor provides remediation. ", 3), Enriched: true}
+			if name == "sigma rule" {
+				item.SigmaRule = &scraper.SigmaRule{ID: "1", Title: "WidgetServer attachment rename", Level: "high", LogSource: scraper.SigmaLogSource{Product: "widgetserver"}, Detection: map[string]any{"selection": map[string]any{"action": "rename"}, "condition": "selection"}}
+			}
+			p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			err := p.processItem(context.Background(), item)
+			if extractionDown {
+				if err == nil {
+					t.Fatal("the rebuild went on without an extraction")
+				}
+				extractionDown = false
+				err = p.processItem(context.Background(), item)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated, err := db.GetDraft("canonical")
+			if err != nil || !strings.Contains(updated.BriefYAML, "administrator rename operation") {
+				t.Fatalf("canonical narrative not recovered: %v\n%s", err, updated.BriefYAML)
+			}
+			if seen, err := db.HasSeen(item.SourceID); err != nil || !seen {
+				t.Fatalf("item stays in the queue: %v", err)
+			}
+			if assemblies != 1 {
+				t.Fatalf("the brief was written %d times", assemblies)
 			}
 		})
 	}

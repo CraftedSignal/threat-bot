@@ -514,7 +514,7 @@ func (o *heldCandidateOwner) complete(ctx context.Context, body string, notes []
 	o.finished = true
 	*o.published++
 	if err := o.parent.enqueuePublicationIntent(storage.PublicationIntent{DraftID: o.claim.DraftID, BriefYAML: string(revised), CompleteDraft: true}); err != nil {
-		o.parent.logPublicationFailure("corrected held draft publication deferred", err)
+		o.parent.logPublicationFailure(publicationRecovery, "corrected held draft publication deferred", err)
 	}
 	o.parent.logger.Info("held draft corrected from current scoped evidence", "draft_id", o.claim.DraftID, "intent_id", o.claim.ID)
 	return ctx.Err()

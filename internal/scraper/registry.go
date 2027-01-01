@@ -445,11 +445,13 @@ func (r *Runner) PollAllWithPriority(ctx context.Context, priorities []storage.I
 				args = append(args, "operation", pollErr.operation)
 			}
 		}
+		// The source is polled again. The service reports one that stays
+		// unhealthy, once per outage.
+		message := "scraper error"
 		if isExpectedUpstreamScraperError(err) {
-			r.logger.Warn("scraper upstream unavailable", args...)
-			continue
+			message = "scraper upstream unavailable"
 		}
-		r.logger.Error("scraper error", args...)
+		r.logger.Warn(message, args...)
 	}
 
 	return allItems, errors.Join(durableErrs...)
@@ -487,7 +489,7 @@ func isExpectedUpstreamScraperError(err error) bool {
 	}
 
 	if code, ok := upstreamStatus(err); ok {
-		return expectedUpstreamStatuses[code]
+		return expectedUpstreamStatus(code)
 	}
 	if scraperErrorClass(err) == "tls_certificate" {
 		// Verification still fails closed. A source certificate failure is

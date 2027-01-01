@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"gopkg.in/yaml.v3"
@@ -114,6 +115,13 @@ func (p *Pipeline) finishDraftRebuild(ctx context.Context, key string, state pro
 	if p.isSourceRevisionTarget(state.Item, draft.ID) {
 		if reason := sourceRevisionConflict(base, incoming); reason != "" {
 			return p.holdDraftRebuild(key, state, candidate, reason)
+		}
+	}
+	if state.Extraction == nil {
+		// Sigma rules skip extraction, and other items go on without one when
+		// that call fails. The relevance check cannot decide without it.
+		if state.Extraction, err = p.extractor.Extract(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "extraction"}), state.Item); err != nil {
+			return fmt.Errorf("rebuild extraction: %w", err)
 		}
 	}
 	filtered, relevance, err := p.assessDraftMergeRelevance(ctx, base, state.Extraction, state.Item)

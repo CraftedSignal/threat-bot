@@ -184,10 +184,11 @@ func (p *Pipeline) heldFailureDue(class string) bool {
 }
 
 // logPublicationFailure logs a publication failure. Admission deferral or a
-// competing journal owner leaves work for retry. A failed attempt during a hold
+// competing journal owner leaves work for retry. Outside a hold the failure
+// record of operation decides about an ERROR. A failed attempt during a hold
 // raises an ERROR the first time, when its class is new, and as a periodic
 // reminder; in between it is INFO that still carries the cause.
-func (p *Pipeline) logPublicationFailure(message string, err error) {
+func (p *Pipeline) logPublicationFailure(operation, message string, err error) {
 	if paidadmission.OnlyDeferred(err) {
 		p.logger.Info("publication backpressure; paid work deferred")
 		return
@@ -198,7 +199,7 @@ func (p *Pipeline) logPublicationFailure(message string, err error) {
 	}
 	class := paidadmission.FailureClass(err)
 	if !p.paidAdmissionClosed() {
-		p.logger.Error(message, "error", err, "error_class", class)
+		p.failures.Log(operation, message, err, "error_class", class)
 		return
 	}
 	// Shutdown cancels the attempt; the hold and its cause are unchanged.

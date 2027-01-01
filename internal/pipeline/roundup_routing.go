@@ -36,11 +36,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 				p.logger.Warn("failed to append corroborating reference", "draft_id", e.DraftID, "err", err)
 			}
 		}
-		if err := p.markSeen(item); err != nil {
-			// The durable result remains retryable until the source write succeeds.
-			p.decisions.record(outcomeFailed)
-			p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-		}
+		p.finishItem(item)
 		return true
 	case DedupMerge:
 		if len(entries) > 0 && entries[0].DraftID != "" {
@@ -65,11 +61,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 			} else {
 				p.logger.Info("merged into thin draft (post-extraction)", "source_id", item.SourceID, "draft_id", targetID)
 			}
-			if err := p.markSeen(item); err != nil {
-				// The durable result remains retryable until the source write succeeds.
-				p.decisions.record(outcomeFailed)
-				p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-			}
+			p.finishItem(item)
 			return true
 		}
 	case DedupUpdate:
@@ -95,11 +87,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 			}
 			p.logger.Info("post-extraction DedupUpdate: merged into existing draft", "source_id", item.SourceID, "draft_id", targetID)
 			p.indexContent(targetID, item, preCVEs, extraction)
-			if err := p.markSeen(item); err != nil {
-				// The durable result remains retryable until the source write succeeds.
-				p.decisions.record(outcomeFailed)
-				p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-			}
+			p.finishItem(item)
 			return true
 		}
 	}
@@ -605,11 +593,7 @@ func (p *Pipeline) routeToRoundup(ctx context.Context, item scraper.RawItem, ext
 				p.logger.Warn("roundup CVE product annotation failed", "cycle", key, "draft_id", e.DraftID, "error", err)
 			}
 			p.indexRoundupItem(e.DraftID, key, item, roundupExtraction)
-			if err := p.markSeen(item); err != nil {
-				// The durable result remains retryable until the source write succeeds.
-				p.decisions.record(outcomeFailed)
-				p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-			}
+			p.finishItem(item)
 			p.logger.Info("folded CVE into vendor roundup", "cycle", key, "draft_id", e.DraftID)
 			return true
 		}
@@ -665,14 +649,10 @@ func (p *Pipeline) routeToRoundup(ctx context.Context, item scraper.RawItem, ext
 		if err := p.validatePublication(yamlToPublish); err != nil {
 			p.logger.Warn("roundup held for editorial review", "draft_id", draft.ID, "error", err)
 		} else if err := p.enqueuePublicationIntent(storage.PublicationIntent{DraftID: draft.ID, BriefYAML: yamlToPublish, CompleteDraft: true}); err != nil {
-			p.logger.Error("roundup auto-publish failed", "draft_id", draft.ID, "error", err)
+			p.logger.Warn("roundup auto-publish failed", "draft_id", draft.ID, "error", err)
 		}
 	}
-	if err := p.markSeen(item); err != nil {
-		// The durable result remains retryable until the source write succeeds.
-		p.decisions.record(outcomeFailed)
-		p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-	}
+	p.finishItem(item)
 	p.logger.Info("created vendor roundup brief", "cycle", key, "draft_id", draft.ID)
 	return true
 }

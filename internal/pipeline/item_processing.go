@@ -60,7 +60,7 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 			return
 		}
 		if err := p.db.DeleteProcessingCheckpointIfUnchanged(*staleCheckpoint); err != nil {
-			p.logger.Error("deleting completed stale processing checkpoint", "source_id", item.SourceID, "error", err)
+			p.logger.Warn("deleting completed stale processing checkpoint", "source_id", item.SourceID, "error", err)
 		}
 	}()
 	defer func() {
@@ -72,9 +72,10 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 			outcome = "error"
 		} else if seen, _ := p.db.HasSeenRevision(item.SourceID, item.Revision); seen {
 			outcome = "completed"
+			p.failures.Succeeded(itemPrefix + item.SourceID)
 		}
 		if err := p.db.RecordProcessingEvent(item.SourceID, key, attemptID, "process", outcome); err != nil {
-			p.logger.Error("recording processing history", "source_id", item.SourceID, "error", err)
+			p.logger.Warn("recording processing history", "source_id", item.SourceID, "error", err)
 		}
 	}()
 	cp, err := p.db.GetProcessingCheckpoint(item.SourceID)

@@ -154,11 +154,7 @@ func (g *QualityGate) Evaluate(ctx context.Context, item scraper.RawItem) (float
 			return 0, false, fmt.Errorf("quality gate LLM call: %w", err)
 		}
 		if g.logger != nil {
-			level := slog.LevelWarn
-			if llm.IsModelUnavailable(err) {
-				level = slog.LevelError
-			}
-			g.logger.Log(ctx, level, "quality gate fast model failed; retrying primary model", "error", err)
+			g.logger.Warn("quality gate fast model failed; retrying primary model", "error", err)
 		}
 		score = QualityScore{}
 		if fallbackErr := g.fallbackClient.GenerateJSON(ctx, req.Prompt, req.System, &score); fallbackErr != nil {

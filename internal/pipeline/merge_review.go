@@ -22,6 +22,9 @@ const mergeReviewPolicyVersion = "merge-review-2026-11-19-v2"
 var errMergeReviewRequired = errors.New("merge requires editorial review")
 var errMergeTargetMissing = errors.New("merge target is missing")
 
+// errMergeRetryDeferred says that the next assessment of a merge is not due.
+var errMergeRetryDeferred = errors.New("assessment retry deferred")
+
 // mergeTargetPublicationError identifies a problem in the existing target
 // that this kind of merge cannot repair. Preserve the source for review
 // before buying a relevance or grounding assessment for an unusable update.
@@ -168,7 +171,7 @@ func (p *Pipeline) mergeIntoDraft(ctx context.Context, draftID string, extractio
 				return fmt.Errorf("%w: %s", errMergeReviewRequired, strings.Join(saved.Issues, "; "))
 			}
 			if time.Now().Before(cp.RetryAt) {
-				return fmt.Errorf("%w: assessment retry deferred", errMergeRelevanceUnavailable)
+				return fmt.Errorf("%w: %w", errMergeRelevanceUnavailable, errMergeRetryDeferred)
 			}
 		}
 	}

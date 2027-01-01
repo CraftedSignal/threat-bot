@@ -23,6 +23,9 @@ func TestIsExpectedUpstreamScraperErrorUsesStatusCode(t *testing.T) {
 		{name: "rate limit", err: statusErrorf(429, "NVD API HTTP 429: error code: 1015"), want: true},
 		// Logged at ERROR in prod on 2026-10-26, which fired a Slack alert.
 		{name: "wrapped Cloudflare timeout", err: fmt.Errorf("nvd: poll: %w", statusErrorf(524, "NVD API HTTP 524: error code: 524")), want: true},
+		// Logged at ERROR in prod on 2027-01-01, three times for one source.
+		{name: "Cloudflare TLS handshake with the origin", err: gofeed.HTTPError{StatusCode: 525, Status: "525"}, want: true},
+		{name: "Cloudflare origin DNS", err: statusErrorf(530, "HTTP 530"), want: true},
 		{name: "bot block", err: statusErrorf(403, "parsing feed https://hackread.com/feed/: http error: 403 Forbidden: "), want: true},
 		{name: "not found", err: statusErrorf(404, "CISA KEV: HTTP 404"), want: false},
 		{name: "bad request", err: statusErrorf(400, "NVD API HTTP 400: invalid pubStartDate"), want: false},

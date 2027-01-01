@@ -105,7 +105,18 @@ func ErrorStatus(err error) string {
 			return "provider_unavailable"
 		}
 	}
-	return "request_failed"
+	return requestFailed
+}
+
+// requestFailed is the ErrorStatus of an error that names no other cause.
+const requestFailed = "request_failed"
+
+// IsProviderFailure reports an error that says nothing about the work it
+// stopped: the provider was not reached, did not answer in time, or refused
+// the model or the account.
+func IsProviderFailure(err error) bool {
+	var transport *RequestError
+	return err != nil && (ErrorStatus(err) != requestFailed || errors.As(err, &transport))
 }
 
 // RequestError retains transport error identity for retry/cancellation logic

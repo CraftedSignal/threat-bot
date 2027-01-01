@@ -61,7 +61,7 @@ func newGitHubTokenFn(cfg config.GitHubConfig, logger *slog.Logger) (func() stri
 		return func() string {
 			token, err := auth.Token()
 			if err != nil {
-				logger.Error("failed to get GitHub App token", "error", err)
+				logger.Warn("failed to get GitHub App token", "error", err)
 				return ""
 			}
 			return token

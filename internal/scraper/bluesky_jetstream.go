@@ -91,7 +91,7 @@ func transientJetstreamDialFailure(err error) bool {
 	if code, ok := upstreamStatus(err); ok {
 		// A forbidden response may be an expected source block in the runner,
 		// but it is not a transient failure to route around on another host.
-		return expectedUpstreamStatuses[code] && code != http.StatusForbidden
+		return expectedUpstreamStatus(code) && code != http.StatusForbidden
 	}
 	var networkError net.Error
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &networkError)

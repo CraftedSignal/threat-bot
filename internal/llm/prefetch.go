@@ -454,6 +454,7 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 		return err
 	}
 	req := Request{Prompt: prompt, System: system, JSON: true, Schema: jsonResponseSchema(out)}
+	c.collectUnclaimed(ctx, req)
 	unusableCompletedAnswer := false
 	if answer, ok := c.answer(req); ok {
 		err := decodeInto(answer.text, out)
@@ -488,6 +489,35 @@ func (c *PrefetchClient) GenerateJSON(ctx context.Context, prompt, system string
 	}
 	c.persistDecoded(ctx, req, out)
 	return nil
+}
+
+// collectUnclaimed looks at the job of a request that no Prefetch of this round
+// asked for: its answer was bought for a step that the item did not take in the
+// end. A round plans requests for new items only, so the caller would be told to
+// wait for a job that nobody reads. It never buys anything, and a job that an
+// operator has to look at is left to the hold it is under.
+func (c *PrefetchClient) collectUnclaimed(ctx context.Context, req Request) {
+	jobs, ok := c.store.(BatchJobStore)
+	if !ok {
+		return
+	}
+	key := requestKey(req.vertexRequest())
+	c.mu.Lock()
+	_, answered := c.answers[key]
+	_, waiting := c.pending[key]
+	c.mu.Unlock()
+	if answered || waiting {
+		return
+	}
+	ref, exists, err := readBatchJob(jobs, persistentRequestKey(c.model, req))
+	if err != nil || !exists {
+		return
+	}
+	if state := BatchJobReferenceState(ref); state != "remote" && state != "creating" {
+		return
+	}
+	req.Metadata = callMetadata(ctx)
+	c.prefetch(ctx, []Request{req}, true)
 }
 
 // GenerateStructured suspends eligible scoped calls for a collection session;

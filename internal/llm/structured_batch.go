@@ -187,6 +187,13 @@ func (c *PrefetchClient) structuredBatchEligible(req Request) bool {
 	return atomicCache && atomicJobs
 }
 
+// ErrRequestNeverSent is the cause of a PendingBatchError for a retained request
+// that has neither a saved copy nor a job. Sending saves the request and claims
+// its key before it calls the provider, so nothing was bought and no answer can
+// arrive. A saved copy without a job is not reported as such: its outcome is
+// unknown.
+var ErrRequestNeverSent = errors.New("batch request was never sent")
+
 type structuredBatchMode uint8
 
 const (
@@ -321,7 +328,11 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 	}
 	if mode == structuredBatchRetained || (mode == structuredBatchDependent && exists) {
 		if !exists {
-			return true, pendingRequests([]Request{req}, nil)
+			var cause error
+			if artifact.Request == nil {
+				cause = ErrRequestNeverSent
+			}
+			return true, pendingRequests([]Request{req}, cause)
 		}
 		c.runStructuredBatch(ctx, []Request{req}, false)
 	} else if admissionErr := c.structuredAdmission(ctx); admissionErr != nil {

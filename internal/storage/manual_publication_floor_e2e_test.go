@@ -44,8 +44,8 @@ func floorNativeTyped(t *testing.T, d *DB) string {
 		t.Fatal(e)
 	}
 	_ = rows.Close()
-	if len(tables) != 40 {
-		t.Fatalf("actual native table count=%d, expected40 unchanged", len(tables))
+	if len(tables) != 41 {
+		t.Fatalf("actual native table count=%d, expected 41", len(tables))
 	}
 	var schema string
 	if e = d.db.QueryRow(`SELECT json_group_array(json_array(type,name,tbl_name,rootpage,sql)) FROM (SELECT * FROM sqlite_schema ORDER BY type,name,tbl_name)`).Scan(&schema); e != nil {

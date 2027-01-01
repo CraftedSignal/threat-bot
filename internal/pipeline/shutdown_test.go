@@ -185,8 +185,8 @@ func TestPipelineKeepsChildCancellationAsOperationalError(t *testing.T) {
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 		t.Fatalf("process returned per-item error: %v", err)
 	}
-	if out := logs.String(); !strings.Contains(out, `"level":"ERROR"`) || !strings.Contains(out, `"msg":"pipeline error"`) {
-		t.Fatalf("child cancellation was not logged as a pipeline error: %s", out)
+	if out := logs.String(); !strings.Contains(out, `"level":"WARN","msg":"pipeline error"`) || pipe.Decisions(time.Hour).Failed != 1 {
+		t.Fatalf("child cancellation was not recorded as a pipeline error: %s", out)
 	}
 	if out := logs.String(); !strings.Contains(out, `"source":"test-feed"`) || !strings.Contains(out, `"error_class":"canceled"`) {
 		t.Fatalf("operational alert is missing its stable source or failure class: %s", out)

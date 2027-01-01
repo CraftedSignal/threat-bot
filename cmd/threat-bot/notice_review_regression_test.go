@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"github.com/craftedsignal/threat-bot/internal/config"
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 	"io"
 	"log/slog"
@@ -34,7 +35,7 @@ func TestFinalReviewGCSNotificationPublisherMustNotEnableAutomaticDigestWork(t *
 	}
 	daily, weekly := now.Add(-72*time.Hour), now
 	if pub != nil {
-		catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, nil)
+		catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, failures.New(failures.Config{Logger: logger}), nil)
 	}
 	rows, err := db.ListPublishOutbox()
 	if err != nil {
@@ -48,7 +49,7 @@ func TestFinalReviewGCSNotificationPublisherMustNotEnableAutomaticDigestWork(t *
 	if pub == nil || verifier == nil {
 		t.Fatal("automatic GCS publisher unavailable when enabled")
 	}
-	catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, nil)
+	catchUpDigests(context.Background(), db, pub, &daily, &weekly, logger, failures.New(failures.Config{Logger: logger}), nil)
 	rows, err = db.ListPublishOutbox()
 	if err != nil {
 		t.Fatal(err)

@@ -226,7 +226,7 @@ func (p *Publisher) persistOutbox(id, kind, payload string) error {
 	if err != nil {
 		// Keep any earlier seq: the older row is acked by the next successful
 		// flush instead of being orphaned and restored over newer content.
-		p.logger.Error("persisting publish outbox failed", "id", id, "kind", kind, "error", err)
+		p.logger.Warn("persisting publish outbox failed", "id", id, "kind", kind, "error", err)
 		return err
 	}
 	if p.outboxSeq == nil {

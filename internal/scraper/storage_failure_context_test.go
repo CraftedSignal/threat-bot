@@ -133,7 +133,7 @@ func TestDurableCheckpointFailureKeepsContextAndRetries(t *testing.T) {
 		t.Fatalf("durable diagnostic throttling changed: got%d want2", len(failures))
 	}
 	for _, entry := range failures {
-		if entry["level"] != "ERROR" || entry["msg"] != "scraper error" {
+		if entry["level"] != "WARN" || entry["msg"] != "scraper error" {
 			t.Errorf("durable failure severity changed: %v", entry)
 		}
 		if entry["source"] != "anchor-source" {

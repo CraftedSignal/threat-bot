@@ -8,20 +8,10 @@ import (
 	"github.com/mmcdole/gofeed"
 )
 
-// expectedUpstreamStatuses are responses that mean a source is down, blocking
-// or rate limiting us, rather than that its scraper is broken.
-var expectedUpstreamStatuses = map[int]bool{
-	http.StatusForbidden:           true,
-	http.StatusRequestTimeout:      true,
-	http.StatusTooManyRequests:     true,
-	http.StatusInternalServerError: true,
-	http.StatusBadGateway:          true,
-	http.StatusServiceUnavailable:  true,
-	http.StatusGatewayTimeout:      true,
-	521:                            true, // Cloudflare: origin down
-	522:                            true, // Cloudflare: connection timed out
-	523:                            true, // Cloudflare: origin unreachable
-	524:                            true, // Cloudflare: origin timed out
+// expectedUpstreamStatus reports a response that means a source is down,
+// blocking or rate limiting us, rather than that its scraper is broken.
+func expectedUpstreamStatus(code int) bool {
+	return code >= 500 || code == http.StatusForbidden || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
 // upstreamStatus returns the HTTP status code an error carries: ours from

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -63,7 +64,7 @@ WHEN NEW.source = 'incident-checkpoint' BEGIN SELECT RAISE(FAIL, 'PRIVATE_DURABL
 	if err == nil || !strings.Contains(err.Error(), privateError) || len(items) != itemCount {
 		t.Fatalf("incident poll: count=%d, error=%v", len(items), err)
 	}
-	if handleLoopError(context.Background(), logger, "poll error", err) {
+	if handleLoopError(context.Background(), logger, failures.New(failures.Config{Logger: logger}), "poll error", err) {
 		t.Fatal("durable failure incorrectly stopped the service")
 	}
 	state, err := db.GetScraperState(failingSource)
@@ -168,7 +169,7 @@ WHEN NEW.source = 'incident-checkpoint' BEGIN SELECT RAISE(FAIL, 'PRIVATE_DURABL
 	cancel()
 	err = <-done
 	before := logs.Len()
-	if !errors.Is(err, context.Canceled) || !handleLoopError(ctx, logger, "pipeline error", err) || logs.Len() != before {
+	if !errors.Is(err, context.Canceled) || !handleLoopError(ctx, logger, failures.New(failures.Config{Logger: logger}), "pipeline error", err) || logs.Len() != before {
 		t.Fatalf("service cancellation lost graceful semantics: %v", err)
 	}
 	if err := shutdownHealthServer(server.Config); err != nil {

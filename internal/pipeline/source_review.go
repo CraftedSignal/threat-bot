@@ -55,6 +55,7 @@ func (p *Pipeline) completeCandidateSourceReview(key string, state processingCan
 	if err := p.db.CompleteSourceReview(review, expected, state.Item.Title, state.Item.EvidenceRevision()); err != nil {
 		return err
 	}
+	p.failures.Succeeded(itemPrefix + state.Item.SourceID)
 	p.logger.Warn("source assessment completed for review", "source_id", state.Item.SourceID, "source_review_id", id, "disposition", disposition, "kind", kind)
 	return nil
 }
@@ -107,7 +108,11 @@ func (p *Pipeline) completedDiscoveryEvidence(item scraper.RawItem, binding *sto
 	if err != nil || !reusable {
 		return false, err
 	}
-	return true, p.db.CompleteSourceReviewReuse(*binding, canonical.SourceID, canonical.Source, canonical.Title, canonical.ContentRevision(), canonical.EvidenceRevision())
+	if err := p.db.CompleteSourceReviewReuse(*binding, canonical.SourceID, canonical.Source, canonical.Title, canonical.ContentRevision(), canonical.EvidenceRevision()); err != nil {
+		return true, err
+	}
+	p.failures.Succeeded(itemPrefix + canonical.SourceID)
+	return true, nil
 }
 
 // A rotating discovery query is provenance, not a new factual input. Reuse an

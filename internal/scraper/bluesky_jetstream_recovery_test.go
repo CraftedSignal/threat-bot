@@ -74,11 +74,11 @@ func TestBlueskyJetstreamHTTPFailuresReachRunnerHealthAndLogs(t *testing.T) {
 			if attempts.Load() != tc.attempts {
 				t.Errorf("handshake attempts=%d, want %d", attempts.Load(), tc.attempts)
 			}
-			level, message := "ERROR", "scraper error"
+			message := "scraper error"
 			if tc.expected {
-				level, message = "WARN", "scraper upstream unavailable"
+				message = "scraper upstream unavailable"
 			}
-			if !strings.Contains(logs.String(), `"level":"`+level+`"`) || !strings.Contains(logs.String(), `"msg":"`+message+`"`) {
+			if !strings.Contains(logs.String(), `"level":"WARN","msg":"`+message+`"`) {
 				t.Errorf("wrong source failure severity: %s", logs.String())
 			}
 			if strings.Contains(logs.String(), "PRIVATE-") || strings.Contains(logs.String(), "poll complete") {

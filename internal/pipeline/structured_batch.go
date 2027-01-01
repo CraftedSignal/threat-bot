@@ -125,9 +125,7 @@ func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawIt
 		if w.p.autoPublish && w.p.publisher != nil {
 			*w.published++
 			if *w.published%flushBatchSize == 0 {
-				if err := w.p.publisher.Flush(); err != nil {
-					w.p.logPublicationFailure("bundle flush failed", err)
-				}
+				w.p.flush("bundle flush failed")
 			}
 		}
 	}

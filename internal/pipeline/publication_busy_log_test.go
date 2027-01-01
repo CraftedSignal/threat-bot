@@ -38,14 +38,18 @@ func TestPublicationBusyLogging(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("held=%t/%s", held, tc.name), func(t *testing.T) {
 				p, _, _, read := heldLogFixture(t, held)
-				p.logPublicationFailure("bundle flush failed", tc.err)
+				p.logPublicationFailure(PublicationFlush, "bundle flush failed", tc.err)
 				if tc.busy {
 					line := expectOne(t, read(), "INFO", "publication deferred; another writer owns the journal")
 					if line["error_class"] != "publication_busy" || line["error"] != tc.err.Error() {
 						t.Fatalf("lost typed contention or cause: %v", line)
 					}
 				} else {
-					expectOne(t, read(), "ERROR", "bundle flush failed")
+					level := "WARN" // one failure outside a hold
+					if held {
+						level = "ERROR"
+					}
+					expectOne(t, read(), level, "bundle flush failed")
 				}
 			})
 		}
@@ -58,7 +62,7 @@ func TestShutdownPublicationUsesTypedDeferral(t *testing.T) {
 		err                  error
 	}{
 		{"busy", "INFO", "publication deferred; another writer owns the journal", storage.ErrPublicationBusy},
-		{"failure", "ERROR", "bundle flush failed during shutdown", errors.New("disk failed")},
+		{"failure", "WARN", "bundle flush failed during shutdown", errors.New("disk failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, _, _, read := heldLogFixture(t, false)

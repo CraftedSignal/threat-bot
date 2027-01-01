@@ -320,6 +320,9 @@ func migrate(db *sql.DB) error {
 	if err := migrateHuntLeadRetries(db); err != nil {
 		return err
 	}
+	if err := migrateRepeatedFailures(db); err != nil {
+		return err
+	}
 	if err := migrateQuarantinedItems(db); err != nil {
 		return err
 	}

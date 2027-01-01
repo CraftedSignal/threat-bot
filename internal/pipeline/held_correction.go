@@ -514,7 +514,7 @@ func (o *heldCandidateOwner) complete(ctx context.Context, body string, notes []
 	o.finished = true
 	*o.published++
 	if err := o.parent.enqueuePublicationIntent(storage.PublicationIntent{DraftID: o.claim.DraftID, BriefYAML: string(revised), CompleteDraft: true}); err != nil {
-		o.parent.logPublicationFailure("corrected held draft publication deferred", err)
+		o.parent.logPublicationFailure(publicationRecovery, "corrected held draft publication deferred", err)
 	}
 	o.parent.logger.Info("held draft corrected from current scoped evidence", "draft_id", o.claim.DraftID, "intent_id", o.claim.ID)
 	return ctx.Err()
@@ -543,7 +543,7 @@ func (p *Pipeline) heldCandidatePipeline(o *heldCandidateOwner) *Pipeline {
 	grounding.llm = wrap(grounding.llm, "grounding")
 	grounding.repairLLM = wrap(grounding.repairLLM, "repair")
 	grounding.reviewLLM = wrap(grounding.reviewLLM, "review")
-	return &Pipeline{admission: p.admission, build: p.build, db: p.db, dedup: p.dedup, quality: &quality, extractor: NewThreatExtractor(wrap(p.extractor.client, "extraction")), llmClient: wrap(p.llmClient, "main"), assembler: NewBriefAssembler(wrap(p.assembler.client, "assembly")), validator: p.validator, iocVerifier: p.iocVerifier, cveVerifier: verifier, kev: p.kev, cveEnricher: NewCVEEnricher(verifier), grounding: &grounding, maxGroundingAttempts: p.maxGroundingAttempts, processingPolicy: p.processingPolicy, retryBackoff: p.retryBackoff, enricher: p.enricher, watchlist: p.getWatchlist(), publisher: p.publisher, sigmaIdx: p.sigmaIdx, logger: p.logger, sourceConfidence: p.sourceConfidence, sourceSignalThresholds: p.sourceSignalThresholds, autoPublish: p.autoPublish, now: p.now}
+	return &Pipeline{admission: p.admission, build: p.build, failures: p.failures, db: p.db, dedup: p.dedup, quality: &quality, extractor: NewThreatExtractor(wrap(p.extractor.client, "extraction")), llmClient: wrap(p.llmClient, "main"), assembler: NewBriefAssembler(wrap(p.assembler.client, "assembly")), validator: p.validator, iocVerifier: p.iocVerifier, cveVerifier: verifier, kev: p.kev, cveEnricher: NewCVEEnricher(verifier), grounding: &grounding, maxGroundingAttempts: p.maxGroundingAttempts, processingPolicy: p.processingPolicy, retryBackoff: p.retryBackoff, enricher: p.enricher, watchlist: p.getWatchlist(), publisher: p.publisher, sigmaIdx: p.sigmaIdx, logger: p.logger, sourceConfidence: p.sourceConfidence, sourceSignalThresholds: p.sourceSignalThresholds, autoPublish: p.autoPublish, now: p.now}
 }
 
 type heldNoNetwork struct{}

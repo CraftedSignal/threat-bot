@@ -54,6 +54,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 )
@@ -95,7 +96,8 @@ func (f *unbriefedFixture) replayMonitor(build string) *UnbriefedCVEMonitor {
 
 // pipelineOf is the pipeline of a build, as far as giving an item up needs it.
 func (f *unbriefedFixture) pipelineOf(build string) *Pipeline {
-	return &Pipeline{db: f.db, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), build: build}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return &Pipeline{db: f.db, logger: logger, build: build, failures: failures.New(failures.Config{Logger: logger})}
 }
 
 func (f *unbriefedFixture) ingest(id, source, revision, payload string) {

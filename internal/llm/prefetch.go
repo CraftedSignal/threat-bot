@@ -561,9 +561,9 @@ func (c *PrefetchClient) pendingError(req Request, completedAnswer bool) error {
 	c.mu.Unlock()
 	// Cover requests omitted by max_prompts or callers that did not prefetch.
 	if jobs, ok := c.store.(BatchJobStore); ok {
-		ref, exists, err := jobs.GetBatchJob(persistentRequestKey(c.model, req))
+		ref, exists, err := readBatchJob(jobs, persistentRequestKey(c.model, req))
 		if err != nil {
-			c.logger.Error("batch state lookup failed; inference blocked", "error_kind", errorKind(err))
+			c.logger.Warn("batch state lookup failed; inference blocked", "error_kind", errorKind(err))
 			return pendingRequests([]Request{req}, errors.Join(err, pending))
 		}
 		if exists {

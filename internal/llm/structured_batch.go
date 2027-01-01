@@ -297,7 +297,7 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 		return false, nil
 	}
 	jobs := c.store.(BatchJobStore)
-	ref, exists, err := jobs.GetBatchJob(persistentRequestKey(c.model, req))
+	ref, exists, err := readBatchJob(jobs, persistentRequestKey(c.model, req))
 	if err != nil {
 		return true, pendingRequests([]Request{req}, err)
 	}
@@ -351,7 +351,7 @@ func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, sy
 	} else if hit {
 		return true, c.acceptStructuredArtifact(ctx, req, artifact, out)
 	}
-	ref, exists, err = jobs.GetBatchJob(persistentRequestKey(c.model, req))
+	ref, exists, err = readBatchJob(jobs, persistentRequestKey(c.model, req))
 	if err == nil && exists {
 		state := BatchJobReferenceState(ref)
 		if state == "review_required" || state == "abandoned" {
@@ -458,7 +458,7 @@ func (c *PrefetchClient) acceptStructuredArtifact(ctx context.Context, req Reque
 	}
 	key := persistentRequestKey(c.model, req)
 	jobs := c.store.(BatchJobStore)
-	ref, exists, err := jobs.GetBatchJob(key)
+	ref, exists, err := readBatchJob(jobs, key)
 	if err != nil {
 		return pendingRequests([]Request{req}, err)
 	}

@@ -42,7 +42,7 @@ func upstreamOutageTolerance(pollInterval time.Duration) time.Duration {
 // until someone acts, so they keep the immediate consecutive-error rule.
 func transientUpstreamFailure(err error) bool {
 	if code, ok := upstreamStatus(err); ok {
-		return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || (code >= 500 && expectedUpstreamStatuses[code])
+		return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
 	}
 	switch scraperErrorClass(err) {
 	case "network_timeout", "network_eof":

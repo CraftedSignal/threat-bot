@@ -909,7 +909,7 @@ func (p *Pipeline) finishGroundedCandidate(ctx context.Context, key string, stat
 			return nil
 		}
 		if err := p.enqueuePublicationIntent(storage.PublicationIntent{DraftID: draft.ID, BriefYAML: cleanedYAML, ClaimKey: claimKey, CompleteDraft: true}); err != nil {
-			p.logger.Error("auto-publish failed", "draft_id", draft.ID, "error", err)
+			p.logger.Warn("auto-publish failed", "draft_id", draft.ID, "error", err)
 			// Recovery replays the committed intent without rebuilding a draft.
 			return nil
 		}

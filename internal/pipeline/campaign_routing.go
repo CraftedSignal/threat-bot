@@ -107,11 +107,7 @@ func (p *Pipeline) routeToCampaign(ctx context.Context, item scraper.RawItem, ex
 				return false
 			}
 			p.indexRoundupItem(e.DraftID, key, item, extraction)
-			if err := p.markSeen(item); err != nil {
-				// The durable result remains retryable until the source write succeeds.
-				p.decisions.record(outcomeFailed)
-				p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-			}
+			p.finishItem(item)
 			p.logger.Info("folded sighting into campaign brief", "family", family, "draft_id", e.DraftID)
 			return true
 		}
@@ -142,14 +138,10 @@ func (p *Pipeline) routeToCampaign(ctx context.Context, item scraper.RawItem, ex
 		if err := p.validatePublication(yaml); err != nil {
 			p.logger.Warn("campaign held for editorial review", "draft_id", draft.ID, "error", err)
 		} else if err := p.enqueuePublicationIntent(storage.PublicationIntent{DraftID: draft.ID, BriefYAML: yaml, CompleteDraft: true}); err != nil {
-			p.logger.Error("campaign auto-publish failed", "draft_id", draft.ID, "error", err)
+			p.logger.Warn("campaign auto-publish failed", "draft_id", draft.ID, "error", err)
 		}
 	}
-	if err := p.markSeen(item); err != nil {
-		// The durable result remains retryable until the source write succeeds.
-		p.decisions.record(outcomeFailed)
-		p.logger.Error("failed to record seen item; source remains retryable", "source_id", item.SourceID, "error", err)
-	}
+	p.finishItem(item)
 	p.logger.Info("created campaign umbrella brief", "family", family, "draft_id", draft.ID)
 	return true
 }

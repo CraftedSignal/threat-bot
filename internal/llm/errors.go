@@ -105,7 +105,18 @@ func ErrorStatus(err error) string {
 			return "provider_unavailable"
 		}
 	}
-	return "request_failed"
+	return requestFailed
+}
+
+// requestFailed is the ErrorStatus of an error that names no other cause.
+const requestFailed = "request_failed"
+
+// IsProviderFailure reports an error that says nothing about the work it
+// stopped: the provider was not reached, did not answer in time, or refused
+// the model or the account.
+func IsProviderFailure(err error) bool {
+	var transport *RequestError
+	return err != nil && (ErrorStatus(err) != requestFailed || errors.As(err, &transport))
 }
 
 // RequestError retains transport error identity for retry/cancellation logic
@@ -114,3 +125,18 @@ type RequestError struct{ Err error }
 
 func (e *RequestError) Error() string { return "LLM request: " + ErrorStatus(e.Err) }
 func (e *RequestError) Unwrap() error { return e.Err }
+
+// BatchRecordError says that the bot could not read its own record of paid
+// batch work. The work stays pending, but waiting does not end that.
+type BatchRecordError struct{ Err error }
+
+func (e *BatchRecordError) Error() string { return "record of batch work cannot be read" }
+func (e *BatchRecordError) Unwrap() error { return e.Err }
+
+// readBatchJob is GetBatchJob with a typed error.
+func readBatchJob(jobs BatchJobStore, key string) (ref string, exists bool, err error) {
+	if ref, exists, err = jobs.GetBatchJob(key); err != nil {
+		err = &BatchRecordError{Err: err}
+	}
+	return ref, exists, err
+}

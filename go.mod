@@ -3,7 +3,7 @@ module github.com/craftedsignal/threat-bot
 go 1.27.5
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/craftedsignal/sigma-parser v0.11.0
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.21.0

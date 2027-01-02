@@ -16,12 +16,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// handlePostExtractionDedup runs the post-extraction dedup check and folds the
-// new source into an existing draft when it matches — corroborate-and-skip, or
+// handlePostExtractionDedup follows the decision of CheckPostExtraction. It folds
+// the new source into an existing draft when it matches — corroborate-and-skip, or
 // merge in place — instead of assembling a parallel brief. Returns true when the
 // item was consumed and the caller should stop processing it.
-func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, preCVEs []string) bool {
-	decision, entries := p.dedup.CheckPostExtraction(item, extraction)
+func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, preCVEs []string, decision DedupDecision, entries []storage.ContentIndexEntry) bool {
 	switch decision {
 	case DedupSkip:
 		p.logger.Info("skipping cross-source duplicate (post-extraction)",

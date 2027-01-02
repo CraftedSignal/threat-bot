@@ -33,6 +33,8 @@ type correctionScript struct {
 	review func() groundingReport // the second opinion, if there is one
 	// between is what happens before the candidate is visited again.
 	between func(state *processingCandidate)
+	// record is the CVE record as each visit finds it, nil if it does not answer.
+	record func(visit int) *CVEMeta
 }
 
 func runCorrection(t *testing.T, before, after string, report func(check int) groundingReport) correctionRun {
@@ -93,6 +95,12 @@ func runCorrectionScript(t *testing.T, before string, script correctionScript) c
 		Extraction: &ExtractionResult{CVEs: []string{"CVE-2026-160309"}, AffectedVendors: []string{"Easypanel"}, AffectedProducts: []string{"Easypanel"}}}
 	key := p.processingInputKey(item)
 	for visit := 1; ; visit++ {
+		if script.record != nil {
+			delete(p.cveVerifier.cache, "CVE-2026-160309")
+			if record := script.record(visit); record != nil {
+				p.cveVerifier.cache["CVE-2026-160309"] = record
+			}
+		}
 		err := p.processCandidate(context.Background(), key, state)
 		cp, cpErr := db.GetProcessingCheckpoint(item.SourceID)
 		if cpErr != nil {
@@ -361,5 +369,53 @@ func TestBriefIsNotKeptWhenItsEvidenceHasChanged(t *testing.T) {
 	})
 	if run.draft != nil {
 		t.Fatalf("a brief was kept that nobody checked against the new evidence: %+v", run)
+	}
+}
+
+// A CVE record that does not answer right now is not changed evidence. One that
+// answers with something else is.
+func TestAcceptedBriefOutlivesAnOutageOfTheCVERecord(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	first := func() *CVEMeta {
+		return verifiedAssemblyMeta("CVE-2026-160309", "Easypanel", "Upgrade to Easypanel 2.32.2.")
+	}
+	for name, c := range map[string]struct {
+		later     *CVEMeta
+		published int
+	}{
+		"no answer":      {nil, 1},
+		"the same again": {first(), 1},
+		"another record": {verifiedAssemblyMeta("CVE-2026-160309", "Easypanel", "Upgrade to Easypanel 2.33.0."), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := runCorrectionScript(t, brief, correctionScript{
+				check:  answers(unprovenOmission),
+				repair: func(int) (string, error) { return "", errors.New("503 service unavailable") },
+				record: func(visit int) *CVEMeta {
+					if visit == 1 {
+						return first()
+					}
+					return c.later
+				},
+			})
+			if run.publishes != c.published {
+				t.Fatalf("published %d times, want %d: %+v", run.publishes, c.published, run)
+			}
+		})
+	}
+}
+
+// A correction that words a claim differently does not make it a new one. What
+// the check refuses then is what the accepted brief says, too.
+func TestBriefIsNotKeptWhenTheRefusedClaimWasOnlyReworded(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	reworded := strings.ReplaceAll(brief, "Upgrade to Easypanel 2.32.2.", "Update to Easypanel release 2.32.2.")
+	if reworded == brief {
+		t.Fatal("the fixture does not hold the claim")
+	}
+	refused := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Update to Easypanel release 2.32.2.", Reason: "The source names no fixed release."}}}
+	run := runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission, refused), repair: func(int) (string, error) { return reworded, nil }})
+	if run.publishes != 0 || run.draft != nil {
+		t.Fatalf("a claim that the latest check refused was published in its older wording: %+v", run)
 	}
 }

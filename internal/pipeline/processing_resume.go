@@ -439,9 +439,12 @@ func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
 // accepted/finding digests above still bind the entire candidate. In particular,
 // a fresh cve_verification.checked_at is not new model input.
 func (p *Pipeline) groundingInputDigest(state processingCandidate) string {
+	return p.groundingDigestWith(state, p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML))
+}
+
+func (p *Pipeline) groundingDigestWith(state processingCandidate, evidence string) string {
 	data, _ := json.Marshal([]any{p.processingPolicyKey(), groundingFindingPolicyVersion,
-		state.EvidenceKey, state.Item.SourceID, state.Item.Title,
-		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
+		state.EvidenceKey, state.Item.SourceID, state.Item.Title, evidence,
 		p.groundingViewWithDoSSeverity(state.BriefYAML, state)})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }

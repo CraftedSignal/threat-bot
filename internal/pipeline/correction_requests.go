@@ -54,11 +54,17 @@ type acceptedBrief struct {
 	BriefYAML          string
 	DoSSeverityWitness *dosSeverityWitness `yaml:",omitempty"`
 	InputDigest        string              // of everything the check read
+	SourceDigest       string              // of the same without the CVE records
 }
 
 // rememberAccepted keeps the brief of the state as the one its check accepted.
 func (p *Pipeline) rememberAccepted(state *processingCandidate) {
-	state.Accepted = &acceptedBrief{BriefYAML: state.BriefYAML, DoSSeverityWitness: state.DoSSeverityWitness, InputDigest: p.groundingInputDigest(*state)}
+	state.Accepted = &acceptedBrief{BriefYAML: state.BriefYAML, DoSSeverityWitness: state.DoSSeverityWitness,
+		InputDigest: p.groundingInputDigest(*state), SourceDigest: p.sourceDigest(*state)}
+}
+
+func (p *Pipeline) sourceDigest(state processingCandidate) string {
+	return p.groundingDigestWith(state, checkedSource(sploitusGroundingItem(state.Item)))
 }
 
 // withAccepted is the candidate as it was when its check accepted the brief.
@@ -71,18 +77,23 @@ func (s processingCandidate) withAccepted() processingCandidate {
 // correction, and forgets it if not. It may while the evidence is what it was
 // checked against and the check of the correction, if there was one, refused
 // only what the correction had added.
-func (p *Pipeline) acceptedStands(state *processingCandidate, refused *GroundingResult) bool {
+func (p *Pipeline) acceptedStands(ctx context.Context, state *processingCandidate, refused *GroundingResult) bool {
 	if state.Accepted == nil {
 		return false
 	}
-	stands := p.groundingInputDigest(state.withAccepted()) == state.Accepted.InputDigest
+	accepted := state.withAccepted()
+	unchanged := func() bool { return p.groundingInputDigest(accepted) == state.Accepted.InputDigest }
+	// A CVE record that does not answer right now is not changed evidence.
+	stands := p.sourceDigest(accepted) == state.Accepted.SourceDigest &&
+		(unchanged() || p.refreshHeldGroundingEvidence(ctx, accepted) != nil || unchanged())
 	if stands && refused != nil {
-		said := normalizeForQuote(state.Accepted.BriefYAML)
+		stands = keepsEveryClaim(accepted.BriefYAML, state.BriefYAML, state.Item.URL)
+		said := normalizeForQuote(accepted.BriefYAML)
 		for _, issue := range refused.Issues {
 			added := slices.ContainsFunc(refused.Findings, func(f GroundingFinding) bool {
 				quote := normalizeForQuote(f.BriefQuote)
 				return f.Issue == issue && f.Kind == groundingKindUnsupported && len([]rune(quote)) >= minKeptClaimQuote && !strings.Contains(said, quote) &&
-					len(keptFlaggedClaims(state.BriefYAML, state.Accepted.BriefYAML, state.Item.URL, []GroundingFinding{f}, nil)) == 0
+					len(keptFlaggedClaims(state.BriefYAML, accepted.BriefYAML, state.Item.URL, []GroundingFinding{f}, nil)) == 0
 			})
 			stands = stands && added
 		}
@@ -91,6 +102,20 @@ func (p *Pipeline) acceptedStands(state *processingCandidate, refused *Grounding
 		state.Accepted = nil
 	}
 	return stands
+}
+
+// keepsEveryClaim reports whether the corrected brief still says every sentence
+// of the earlier one. If not, a claim that looks new can be an earlier one in
+// other words.
+func keepsEveryClaim(beforeYAML, afterYAML, itemURL string) bool {
+	before, after := parseBriefFrontmatter(groundingView(beforeYAML, itemURL)), parseBriefFrontmatter(groundingView(afterYAML, itemURL))
+	return !slices.ContainsFunc(repairClaimFields, func(field string) bool {
+		return anyText(before[field], func(text string) bool {
+			return slices.ContainsFunc(strings.Split(text, ". "), func(sentence string) bool {
+				return !textValuesContain(after[field], strings.TrimSuffix(sentence, "."))
+			})
+		})
+	})
 }
 
 // keepAcceptedBrief ends a requested correction that came to nothing with the

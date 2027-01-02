@@ -54,10 +54,11 @@ into the correction that follows the first fact check, also when that check foun
 nothing. The request asks for what the source states and forbids inventing a
 fix. There is one such correction, and the corrected brief is checked again. If
 the fact check had accepted the brief before and the correction fails, the
-accepted brief goes on. It also does when the second check refuses only what the
-correction added. It does not when that check refuses something the accepted brief
-says or leaves out, too, or when the evidence has changed since: then the finding
-is corrected like any other.
+accepted brief goes on. It also does when the correction only added text and the
+second check refuses nothing but that text. It does not when the refused claim may
+be one of the accepted brief in other words, when that brief says or leaves out
+the same, or when the evidence has changed since: then the finding is corrected
+like any other. A CVE record that does not answer is not changed evidence.
 
 A new brief these checks still object to is stored as a pending draft with an
 `editorial review: ...` note. Each processing cycle reads the held drafts of the

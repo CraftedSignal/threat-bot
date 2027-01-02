@@ -188,6 +188,36 @@ func TestMergeIntoDraft_RefusesDifferentCVE(t *testing.T) {
 	}
 }
 
+// An NVD record carries the text of its vendor advisory, which names the CVEs
+// fixed together. On 2 January 2027 a model that lists all of them had 48
+// records folded into the briefs of other CVEs, which did not name them.
+func TestMergeIntoDraft_RefusesRecordWhoseAdvisoryNamesTheBriefsCVE(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	both := []string{"CVE-2026-98432", "CVE-2024-0582"}
+	p := New(Config{DB: db, Logger: slog.Default(), LLMClient: mergeRelevanceMockLLM{
+		merge:             true,
+		referenceRelevant: true,
+		cves:              both,
+		vendors:           []string{"Linux"},
+		products:          []string{"Linux Kernel"},
+	}})
+	stubNVD(p)
+	createIOUringDraft(t, p, db)
+
+	item := scraper.RawItem{
+		SourceID: "nvd:CVE-2026-98432",
+		Source:   "nvd",
+		Title:    "CVE-2026-98432 — A use-after-free in the Linux kernel IPv4 TCP stack",
+		URL:      "https://nvd.nist.gov/vuln/detail/CVE-2026-98432",
+		Content:  "A use-after-free in the IPv4 TCP stack. The advisory fixes CVE-2024-0582 and CVE-2026-98432.",
+	}
+	extraction := &ExtractionResult{CVEs: both, AffectedVendors: []string{"Linux"}, AffectedProducts: []string{"Linux Kernel"}}
+	if err := p.mergeIntoDraft(context.Background(), "draft-io-uring", extraction, item); !errors.Is(err, errMergeNotRelevant) {
+		t.Fatalf("merge error = %v, want a refusal callers process as a new item", err)
+	}
+}
+
 // A source about the brief's CVE that also covers an unchained second CVE
 // updates the brief with the brief's CVE only. The brief title names no CVE,
 // so the single-CVE title scope does not apply.

@@ -34,6 +34,7 @@ const (
 	// Hitting this cap is an incomplete poll, so the caller retains its cursor.
 	nvdMaxModifiedPages = 5
 	nvdModifiedPageSize = 2000
+	nvdListPageSize     = 2000 // the most NVD returns at once
 )
 
 // NVD scrapes NIST National Vulnerability Database for high/critical CVEs.
@@ -345,6 +346,28 @@ func (n *NVD) fetchItemsFrom(ctx context.Context, apiURL string, sourceIDs []str
 		items = append(items, page...)
 	}
 	return items, errors.Join(errs...)
+}
+
+// ItemsSince returns every record published since then that passes the score
+// filter, or an error if it could not read all of them.
+func (n *NVD) ItemsSince(ctx context.Context, since time.Time) ([]RawItem, error) {
+	return n.itemsSinceFrom(ctx, nvdAPIURL, since)
+}
+
+func (n *NVD) itemsSinceFrom(ctx context.Context, apiURL string, since time.Time) ([]RawItem, error) {
+	start, end := since.UTC().Format("2006-01-02T15:04:05.000"), time.Now().UTC().Format("2006-01-02T15:04:05.000")
+	var items []RawItem
+	for startIndex := 0; ; startIndex += nvdListPageSize {
+		page, total, err := n.fetchPage(ctx, fmt.Sprintf("%s?pubStartDate=%s&pubEndDate=%s&noRejected&resultsPerPage=%d&startIndex=%d",
+			apiURL, start, end, nvdListPageSize, startIndex))
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, page...)
+		if startIndex+nvdListPageSize >= total {
+			return items, nil
+		}
+	}
 }
 
 func (n *NVD) fetchPage(ctx context.Context, url string) ([]RawItem, int, error) {

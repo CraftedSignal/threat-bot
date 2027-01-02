@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -34,11 +35,13 @@ const (
 	shelvedHeld      = "held"      // the publication checks set its brief aside
 	shelvedGivenUp   = "given_up"  // the fact check refused its brief for good
 	shelvedUnchecked = "unchecked" // the fact check could not be completed
+	shelvedMissing   = "missing"   // there is no record of how it ended (missing_reports.go)
 )
 
 type shelvedReport struct {
 	storage.ShelvedItem
-	why string
+	why  string
+	item *scraper.RawItem // its source item if that was read already
 }
 
 // EnableRestarts makes Run start reports again that were set aside (see
@@ -47,11 +50,11 @@ type shelvedReport struct {
 func (m *UnbriefedCVEMonitor) EnableRestarts() { m.restarts = true }
 
 // restartShelved starts the reports of recent vulnerabilities again that ended
-// without being published, the latest first. Nobody is told about them one by
-// one, and nothing else takes them up again. Their sources have not changed, so
-// only another build can bring another result: each build starts a report once.
-// A later version of its source, if queued, starts the report over by itself
-// (see discardShelvedDrafts).
+// without being published, the latest first: those on record, and those that
+// missingReports finds. Nobody is told about them one by one, and nothing else
+// takes them up again. Their sources have not changed, so only another build can
+// bring another result: each build starts a report once. A later version of its
+// source, if queued, starts the report over by itself (see discardShelvedDrafts).
 func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time) error {
 	if !m.restarts || m.runner == nil || m.build == "" {
 		return nil
@@ -61,9 +64,16 @@ func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time)
 	if err != nil {
 		return fmt.Errorf("listing reports set aside: %w", err)
 	}
-	m.countShelved(reports, now)
 	var errs []error
 	drafts := draftCache{}
+	missing, err := m.missingReports(ctx, now, news, reports, drafts)
+	reports = append(reports, missing...)
+	slices.SortStableFunc(reports, func(a, b shelvedReport) int { return b.Since.Compare(a.Since) })
+	if err != nil {
+		errs = append(errs, err) // the count would be wrong
+	} else {
+		m.countShelved(reports, now)
+	}
 	tried := 0
 	for _, r := range reports {
 		if tried == shelvedRestartsPerCheck || ctx.Err() != nil {
@@ -110,7 +120,7 @@ func (m *UnbriefedCVEMonitor) shelvedReports(since time.Time) ([]shelvedReport, 
 			return nil, err
 		}
 		if id := ownSourceID(draft); id != "" {
-			reports = append(reports, shelvedReport{storage.ShelvedItem{SourceID: id, Source: draft.Source, Since: draft.CreatedAt}, shelvedHeld})
+			reports = append(reports, shelvedReport{ShelvedItem: storage.ShelvedItem{SourceID: id, Source: draft.Source, Since: draft.CreatedAt}, why: shelvedHeld})
 		}
 	}
 	givenUp, err := m.db.GivenUpItemsSince(since)
@@ -118,23 +128,21 @@ func (m *UnbriefedCVEMonitor) shelvedReports(since time.Time) ([]shelvedReport, 
 		return nil, err
 	}
 	for _, item := range givenUp {
-		reports = append(reports, shelvedReport{item, shelvedGivenUp})
+		reports = append(reports, shelvedReport{ShelvedItem: item, why: shelvedGivenUp})
 	}
 	unchecked, err := m.db.UncheckedItemsSince(since)
 	if err != nil {
 		return nil, err
 	}
 	for _, item := range unchecked {
-		reports = append(reports, shelvedReport{item, shelvedUnchecked})
+		reports = append(reports, shelvedReport{ShelvedItem: item, why: shelvedUnchecked})
 	}
-	slices.SortStableFunc(reports, func(a, b shelvedReport) int { return b.Since.Compare(a.Since) })
 	return reports, nil
 }
 
 // restartDue reports whether the running build has still to start the report
-// again and may: an old vulnerability is no news, a version of its source that
-// is queued is on its way already, and a report that a person rejected is not
-// wanted.
+// again and may: an old vulnerability is no news, the pipeline may be working on
+// its source already, and a report that a person rejected is not wanted.
 func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, error) {
 	if r.Build == m.build {
 		return false, nil
@@ -149,8 +157,8 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 	if rejected, err := m.db.WasRejectedExcept(r.SourceID, shelvedReason); err != nil || rejected {
 		return false, err
 	}
-	queued, err := m.db.HasUnfinishedRevision(r.SourceID)
-	return !queued, err
+	inWork, err := m.db.IsInWork(r.SourceID)
+	return !inWork, err
 }
 
 // shelvedSource returns the source item of a report, nil if there is none to
@@ -158,6 +166,9 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 // ID is asked, because it also says whether the item still stands. An item of
 // any other source, and one that was given up, comes from the copy kept of it.
 func (m *UnbriefedCVEMonitor) shelvedSource(ctx context.Context, r shelvedReport, cutoff time.Time) (item *scraper.RawItem, asked bool, err error) {
+	if r.item != nil {
+		return r.item, false, nil
+	}
 	source, enabled := m.runner.Scraper(r.Source)
 	if !enabled {
 		return nil, false, nil
@@ -196,16 +207,22 @@ func (m *UnbriefedCVEMonitor) restart(r shelvedReport, item scraper.RawItem, cut
 	return m.db.QueueRestart(item.Source, item.SourceID, string(itemJSON))
 }
 
-// countShelved logs once a day how many reports were set aside. Each is logged
-// when it happens, among thousands of other lines, and none raises an alert.
+// countShelved logs once a day how many reports were set aside and which are
+// missing. Each is logged when it happens, among thousands of other lines, and
+// none raises an alert.
 func (m *UnbriefedCVEMonitor) countShelved(reports []shelvedReport, now time.Time) {
 	if now.Before(m.nextCount) {
 		return
 	}
 	m.nextCount = now.Add(shelvedCountInterval)
 	count := map[string]int{}
+	var missing []string
 	for _, r := range reports {
 		count[r.why]++
+		if r.why == shelvedMissing && len(missing) < missingMaxIDs {
+			missing = append(missing, r.SourceID)
+		}
 	}
-	m.logger.Info("reports set aside in the last seven days", shelvedHeld, count[shelvedHeld], shelvedGivenUp, count[shelvedGivenUp], shelvedUnchecked, count[shelvedUnchecked])
+	m.logger.Info("reports set aside in the last seven days", shelvedHeld, count[shelvedHeld], shelvedGivenUp, count[shelvedGivenUp], shelvedUnchecked, count[shelvedUnchecked],
+		shelvedMissing, count[shelvedMissing], "missing_ids", strings.Join(missing, ","))
 }

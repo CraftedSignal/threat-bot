@@ -96,6 +96,19 @@ report whose draft an operator rejected is never started again, and with
 `auto_publish` off none is. `report set aside starts again` logs each, and
 `reports set aside in the last seven days` counts them once a day.
 
+These lists hold only the endings that the bot records as such. Every six hours
+it therefore also asks NVD for all records with a high score of the last seven
+days and compares them with the briefs. A vulnerability starts again in the same
+way, whatever ended its first report, if no brief lists it, published or
+waiting, if it was published more than six hours ago
+(`monitoring.unbriefed_cve.min_age`), if the pipeline is not working on it and
+if it is not in the lists above. A source version that is held for an editor does
+not count as work, here and for the reports above. Left out are vulnerabilities
+whose draft an operator rejected and the classes that are skipped on purpose. The
+daily count gives their number as `missing` and names up to twenty of them in
+`missing_ids`. One that is still there a day after its restart points to a way of
+losing reports that nobody knows yet.
+
 A separate bounded correction path can revisit an untouched, never-published
 CVE draft of any age whose sole editorial hold is missing substantive
 operational guidance. It first acquires complete current primary and scoped

@@ -43,6 +43,13 @@ type ItemFetcher interface {
 	FetchItems(ctx context.Context, sourceIDs []string) ([]RawItem, error)
 }
 
+// ItemLister is implemented by scrapers whose source can be asked for all it
+// published since a time, also what a poll has returned before. Comparing that
+// with the published briefs shows what is missing, however it got lost.
+type ItemLister interface {
+	ItemsSince(ctx context.Context, since time.Time) ([]RawItem, error)
+}
+
 // RawItem is a single item from a TI source.
 type RawItem struct {
 	SourceID string

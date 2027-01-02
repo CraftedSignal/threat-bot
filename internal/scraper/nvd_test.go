@@ -148,6 +148,41 @@ func TestNVDFetchItemsQueriesEachCVEByID(t *testing.T) {
 	}
 }
 
+// What is left out of the list of published records would never be missed.
+func TestNVDItemsSinceReturnsEveryPageOrNone(t *testing.T) {
+	since := time.Now().UTC().Add(-7 * 24 * time.Hour).Truncate(time.Millisecond)
+	published := since.Add(time.Hour)
+	failing := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if start, err := time.Parse("2006-01-02T15:04:05.000", q.Get("pubStartDate")); err != nil || !start.Equal(since) || q.Get("pubEndDate") == "" || !q.Has("noRejected") || q.Get("resultsPerPage") != "2000" {
+			t.Errorf("unexpected query %q", r.URL.RawQuery)
+		}
+		if q.Get("startIndex") == failing {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(nvdResponse{TotalResults: 4001, Vulnerabilities: []nvdVulnerability{
+			secondaryScoredCVE("CVE-2026-1"+q.Get("startIndex"), published, 8.1),
+			secondaryScoredCVE("CVE-2026-2"+q.Get("startIndex"), published, 6.9),
+		}})
+	}))
+	defer srv.Close()
+	n := &NVD{client: srv.Client(), pageDelay: time.Millisecond}
+	items, err := n.itemsSinceFrom(context.Background(), srv.URL, since)
+	var ids []string
+	for _, item := range items {
+		ids = append(ids, item.SourceID)
+	}
+	if err != nil || !slices.Equal(ids, []string{"nvd:CVE-2026-10", "nvd:CVE-2026-12000", "nvd:CVE-2026-14000"}) {
+		t.Fatalf("items %v, err %v: want the serious record of each of the three pages", ids, err)
+	}
+	failing = "4000"
+	if items, err := n.itemsSinceFrom(context.Background(), srv.URL, since); err == nil || items != nil {
+		t.Fatalf("items %v, err %v: want no list without its last page", items, err)
+	}
+}
+
 // NVD counts the requests of an address, whoever makes them: on 2 January 2027
 // it refused two of three lookups in a row.
 func TestNVDRequestsKeepTheirDistance(t *testing.T) {

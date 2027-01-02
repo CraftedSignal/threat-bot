@@ -86,9 +86,12 @@ func (p *Pipeline) batchItemReady(ctx context.Context, item scraper.RawItem) (re
 	if err != nil {
 		return false, false, nil
 	}
-	if cp != nil {
-		var state processingCandidate
-		if yaml.Unmarshal([]byte(cp.Payload), &state) != nil || state.Item.SourceID != item.SourceID || state.PolicyKey != p.processingPolicyKey() {
+	state, readable := savedWork(cp, item)
+	if cp != nil && !readable {
+		return false, false, nil
+	}
+	if cp != nil && !p.startsOver(ctx, *cp, state, item) {
+		if state.PolicyKey != p.processingPolicyKey() {
 			return false, false, nil
 		}
 		if state.sourceRefreshDeferred(p.processingInputKey(item)) {
@@ -159,6 +162,50 @@ func (p *Pipeline) batchItemReady(ctx context.Context, item scraper.RawItem) (re
 		return false, false, nil
 	}
 	return true, false, &result
+}
+
+// startsOver reports whether processItem will put the saved work of an item
+// aside and begin again with quality and extraction. Such an item is planned
+// like a new one: outside the batch both steps cost twice as much, and items
+// wait for each other.
+//
+// Only money depends on the answer. An item that is missed here is processed
+// all the same, and one that is planned in vain costs two requests.
+func (p *Pipeline) startsOver(ctx context.Context, cp storage.ProcessingCheckpoint, state processingCandidate, item scraper.RawItem) bool {
+	if ended, err := p.holdEnded(state); ended || err != nil {
+		return ended && err == nil
+	}
+	rumour := state.Stage != "" || state.ClaimAssessment != nil
+	if rumour && state.ReviewHold {
+		return false
+	}
+	if state.PolicyKey != p.processingPolicyKey() {
+		return true
+	}
+	key := p.processingInputKey(item)
+	waits := cp.InputKey == key && time.Now().Before(cp.RetryAt)
+	if state.QualityRetry {
+		return !waits
+	}
+	// A rumour, a merge and a failed fact check look at the evidence while they wait.
+	waits = waits && state.MergeDraftID == "" && state.GroundingFailure == nil
+	if !rumour && (waits || state.sourceRefreshDeferred(key)) {
+		return false
+	}
+	refreshed, err := p.refreshSourceEvidence(ctx, item)
+	if rumour && sameDiscoveryEvidenceExceptSearch(state.Item, refreshed) {
+		refreshed = restoreDiscoverySearch(refreshed, state.Item)
+	}
+	return err == nil && p.processingKey(refreshed) != state.EvidenceKey
+}
+
+// savedWork reads the saved work of an item. It is not readable when it is
+// damaged or belongs to another item; processItem reports that.
+func savedWork(cp *storage.ProcessingCheckpoint, item scraper.RawItem) (state processingCandidate, readable bool) {
+	if cp == nil || yaml.Unmarshal([]byte(cp.Payload), &state) != nil {
+		return processingCandidate{}, false
+	}
+	return state, state.Item.SourceID == item.SourceID
 }
 
 // batchIdentity holds what an item has in common with other items about the same
@@ -322,7 +369,9 @@ func (p *Pipeline) planPrefetch(ctx context.Context, items []scraper.RawItem) ba
 			continue
 		}
 		if checkpoint != nil {
-			continue
+			if state, readable := savedWork(checkpoint, *item); !readable || !p.startsOver(ctx, *checkpoint, state, *item) {
+				continue
+			}
 		}
 		// Revisions of an existing brief's source complete or are held
 		// without model work.

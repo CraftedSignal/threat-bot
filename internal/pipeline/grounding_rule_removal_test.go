@@ -28,7 +28,9 @@ rules:
 
 // A correction rewrites the brief without its rules. Failure cases: a disputed
 // rule stays, so that the brief fails every check until it is given up; a rule
-// nobody disputed goes with it; another finding of the same check is lost.
+// nobody disputed goes with it; another finding of the same check is lost; a
+// sound rule goes because its condition is written in another way than the
+// source has it.
 func TestDisputedRulesAreRemovedInCode(t *testing.T) {
 	summary := GroundingFinding{Kind: groundingKindUnsupported, Field: "summary", Issue: "summary: the source names no attackers"}
 	finding := func(kind, field, quote string) GroundingFinding {
@@ -47,6 +49,8 @@ func TestDisputedRulesAreRemovedInCode(t *testing.T) {
 		"beyond the list": {[]GroundingFinding{finding(groundingKindUnsupported, "rules[7]", "")}, nil, nil, nil},
 		"saved issue":     {nil, []string{"rules[1].title: the source names no role"}, []string{first}, nil},
 		"incomplete rule": {[]GroundingFinding{finding(groundingKindMaterialOmission, "rules[0].description", "")}, nil, []string{first, second}, nil},
+		"condition only":  {[]GroundingFinding{finding(groundingKindUnsupported, "rules", "condition: selection\n")}, nil, []string{first, second}, nil},
+		"condition too":   {[]GroundingFinding{finding(groundingKindUnsupported, "rules[1]", "condition: selection\nselection:\n  cs-uri-stem: /roles")}, nil, []string{first}, nil},
 		"with another":    {[]GroundingFinding{summary, finding(groundingKindUnsupported, "rules[0].title", "")}, nil, []string{second}, []string{summary.Issue}},
 		"another only":    {[]GroundingFinding{summary}, nil, []string{first, second}, []string{summary.Issue}},
 	} {

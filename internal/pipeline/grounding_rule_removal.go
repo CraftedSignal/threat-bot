@@ -14,7 +14,8 @@ import (
 // check says about the rest of the brief, and the titles of the removed rules.
 // A correction rewrites a brief without its rules, so it cannot mend one, and a
 // brief is complete without them. A rule that leaves out something the source
-// says stays as it is.
+// says stays as it is, and so does one of which only the condition is disputed:
+// it combines the selections of the rule and states nothing about the source.
 func (p *Pipeline) settleDisputedRules(state *processingCandidate, result *GroundingResult) (*GroundingResult, []string) {
 	rest := *result
 	rest.Issues, rest.Findings = nil, nil
@@ -32,7 +33,7 @@ func (p *Pipeline) settleDisputedRules(state *processingCandidate, result *Groun
 			if at >= 0 {
 				rest.Findings = append(rest.Findings, finding)
 			}
-		case finding.Kind == groundingKindUnsupported:
+		case finding.Kind == groundingKindUnsupported && !conditionOnly.MatchString(finding.BriefQuote):
 			disputes = append(disputes, finding)
 		}
 	}
@@ -71,6 +72,8 @@ func removeDisputedRules(briefYAML string, result *GroundingResult) (string, []s
 	})
 	return trimmed, titles, ok
 }
+
+var conditionOnly = regexp.MustCompile(`^\s*condition:[^\n]*\s*$`)
 
 var rulePosition = regexp.MustCompile(`^rules\[(\d+)\]`)
 

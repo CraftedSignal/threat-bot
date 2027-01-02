@@ -279,8 +279,10 @@ so a pass shows that a rule does what its writer meant, not that it finds the
 attack.
 
 The fact check reads the title, description, log source and detection of a rule.
-A rule it disputes is removed in code, and the rest of the brief goes on. Three
-failed requests end the step, and the brief goes out without rules.
+A rule it disputes is removed in code, and the rest of the brief goes on. A rule
+stays when only its condition is disputed: a condition combines the selections
+of the rule and states nothing about the source. Three failed requests end the
+step, and the brief goes out without rules.
 
 ## Sigma predicate grouping
 

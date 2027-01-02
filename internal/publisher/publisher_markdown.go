@@ -81,6 +81,18 @@ func isPlaceholderCVEBrief(b BundleBrief) bool {
 	return false
 }
 
+// suppressionReason says why the website leaves a brief out, or returns nil if
+// it shows the brief.
+func suppressionReason(b BundleBrief) error {
+	switch {
+	case isGenericCVEBundleBrief(b):
+		return errors.New("the brief names no affected vendor or product")
+	case isPlaceholderCVEBrief(b):
+		return errors.New("the brief says that the details are unavailable")
+	}
+	return nil
+}
+
 // placeholderStrings are values the pipeline/LLM emits in place of a real
 // vendor/product/etc. when it doesn't know one, rather than leaving the
 // field empty. Treated as "no data" everywhere in this package.
@@ -460,7 +472,7 @@ func (e *publicBriefReviewError) Unwrap() error { return e.err }
 // commit instead of one Contents API commit per brief.
 func RenderPublicBriefMarkdown(b BundleBrief, existing []byte) (path string, content []byte, rendered BundleBrief, publish bool, err error) {
 	path = publicMarkdownPath(b)
-	if isGenericCVEBundleBrief(b) || isPlaceholderCVEBrief(b) {
+	if suppressionReason(b) != nil {
 		return path, nil, b, false, nil
 	}
 	if err := validatePublicSourceReferences(b); err != nil {
@@ -801,7 +813,7 @@ func (p *Publisher) CheckDriftMarkdown() ([]DriftEntry, error) {
 			continue
 		}
 		for _, brief := range seg.Briefs {
-			if isGenericCVEBundleBrief(brief) || isPlaceholderCVEBrief(brief) {
+			if suppressionReason(brief) != nil {
 				continue // intentionally not published; not drift
 			}
 			path := publicMarkdownPath(brief)

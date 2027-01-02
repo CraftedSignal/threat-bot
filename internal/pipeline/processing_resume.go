@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -244,10 +247,20 @@ func (p *Pipeline) groundingRetryDelay(attempt int) time.Duration {
 	return delay
 }
 
-func (p *Pipeline) processingKey(item scraper.RawItem) string {
+// processingContract is the hash of everything in a processing key that is the
+// same for every item: schemas, prompts and policy versions.
+var processingContract = sync.OnceValue(func() hash.Cloner {
 	schemas, _ := json.Marshal([]any{briefResponseSchema, revisedBriefSchema, writtenRulesSchema, detectionResponseSchema, groundingReportSchema, claimGroundingReportSchema, llm.MustSchemaOf[materialOmissionEvidenceReport]()})
 	prompts := qualitySystemPrompt + qualityPrompt + extractionSystemPrompt + extractionPrompt + briefSystemPrompt + compactAdvisorySystemPrompt + briefPrompt + ruleWriterSystemPrompt + ruleWriterPrompt + groundingSystem + groundingClaimsSystem + groundingRepairSystemPrompt + materialOmissionEvidenceSystem + mergeRelevanceSystemPrompt + mergeRelevancePrompt + roundupContentRelevanceSystemPrompt + roundupContentRelevancePrompt + mergeReviewPolicyVersion
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(schemas)+prompts+processingPolicyVersion+"\x00"+llm.CachePolicyVersion+"\x00"+p.processingPolicy+"\x00"+item.EvidenceRevision())))
+	contract := sha256.New().(hash.Cloner)
+	_, _ = io.WriteString(contract, string(schemas)+prompts+processingPolicyVersion+"\x00"+llm.CachePolicyVersion+"\x00")
+	return contract
+})
+
+func (p *Pipeline) processingKey(item scraper.RawItem) string {
+	key, _ := processingContract().Clone()
+	_, _ = io.WriteString(key, p.processingPolicy+"\x00"+item.EvidenceRevision())
+	return fmt.Sprintf("%x", key.Sum(nil))
 }
 func (p *Pipeline) processingPolicyKey() string { return p.processingKey(scraper.RawItem{}) }
 func (p *Pipeline) processingInputKey(item scraper.RawItem) string {

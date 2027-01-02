@@ -269,6 +269,7 @@ func TestPipelineStopsBeforePublishWhenRuleRepairIsCanceledByShutdown(t *testing
 	pub := &shutdownTestPublisher{}
 	pipe := New(Config{
 		DB:               db,
+		RulesLLMClient:   pathRule{matches: []writtenMatch{{Selection: "selection", Field: "CommandLine", Modifier: "strlen", Values: []string{"500"}}}, repair: client},
 		LLMClient:        client,
 		QualityThreshold: 3.5,
 		Logger:           slog.New(slog.NewJSONHandler(&logs, nil)),

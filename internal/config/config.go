@@ -115,6 +115,9 @@ type LLMConfig struct {
 	Provider             string         `yaml:"provider"` // explicitly "ollama" or "vertexai"
 	Endpoint             string         `yaml:"endpoint"`
 	Model                string         `yaml:"model"`
+	ReportModel          string         `yaml:"report_model"`           // optional larger model that writes the briefs of long reports
+	RulesModel           string         `yaml:"rules_model"`            // optional larger model that writes and repairs the detection rules
+	DeepThinking         bool           `yaml:"deep_thinking"`          // the primary model thinks longer about rules and the check of a long report's brief (Gemini 3 and later)
 	RepairModel          string         `yaml:"repair_model"`           // optional targeted grounding repair model
 	GroundingReviewModel string         `yaml:"grounding_review_model"` // optional independent review of a brief still disputed after its correction
 	FastModel            string         `yaml:"fast_model"`             // smaller model for quality gate (defaults to Model)

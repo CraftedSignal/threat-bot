@@ -97,7 +97,7 @@ func TestNewDraftPublicationPreservesPendingAndModeration(t *testing.T) {
 				}
 				return nil
 			}}
-			p := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Publisher: pub, AutoPublish: mode != "manual review", Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Publisher: pub, AutoPublish: mode != "manual review", Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 			item := scraper.RawItem{SourceID: "sigma-state", Source: "sigma-hq", URL: "https://example.com/rule", Title: "Windows Path Detection", Content: strings.Repeat("Observed Windows process creation detection. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Detect Windows Binary"}}
 			if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 				t.Fatal(err)
@@ -156,7 +156,7 @@ func TestRumourDraftQueuesClaimWithoutMarkingPublished(t *testing.T) {
 		return nil
 	}}
 	var logs strings.Builder
-	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Publisher: pub, AutoPublish: true, SourceConfidence: map[string]float64{"public-web-social-search": 1}, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Publisher: pub, AutoPublish: true, SourceConfidence: map[string]float64{"public-web-social-search": 1}, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	item := scraper.RawItem{SourceID: "social-state", Source: "public-web-social-search", URL: url, Title: "Windows loader process observations", Content: strings.Repeat("Researcher observed loader process image and supplied detection evidence. ", 25), Enriched: true, Discovery: &scraper.DiscoveryContext{Platform: "x", OriginalURL: url, ContextComplete: true}}
 	if err := p.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 		t.Fatal(err)

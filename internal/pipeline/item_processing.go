@@ -11,7 +11,6 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
-	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 
 	"github.com/google/uuid"
@@ -113,6 +112,10 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 				state.Item.Revision = item.Revision
 				return p.holdSplunkRevision(key, state, candidate)
 			}
+		}
+		if state.Stage == "" && state.awaitsBrief() {
+			workStarted = true
+			return p.resumeBriefWriting(ctx, key, item, attemptID, *cp, state)
 		}
 		if state.Stage != "" || state.ClaimAssessment != nil {
 			return p.resumeDiscoveryClaim(ctx, key, item, attemptID, *cp, state)
@@ -670,20 +673,6 @@ func (p *Pipeline) ownsDraft(item scraper.RawItem) (bool, error) {
 // resume here; their empty BriefYAML must never enter processCandidate.
 func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state processingCandidate, dedupDecision DedupDecision, dedupEntries []storage.ContentIndexEntry) error {
 	item, extraction := state.Item, state.Extraction
-	// Look up related sigma rules for context.
-	var sigmaRules []sigma.Rule
-	if item.SigmaRule != nil {
-		sigmaRules = append(sigmaRules, sigma.Rule{
-			ID:        item.SigmaRule.ID,
-			Title:     item.SigmaRule.Title,
-			Tags:      item.SigmaRule.Tags,
-			Level:     item.SigmaRule.Level,
-			LogSource: sigma.LogSource(item.SigmaRule.LogSource),
-			Detection: item.SigmaRule.Detection,
-			RawYAML:   item.Content,
-		})
-	}
-
 	if item.Discovery != nil && extraction != nil {
 		proceed, err := p.assessDiscoveryClaim(ctx, key, &state)
 		if err != nil || !proceed {
@@ -723,7 +712,7 @@ func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state pr
 	// (they would otherwise be dropped by isGenericCVEBrief). Infer the fields
 	// from the item before the brief is assembled so the value flows into the
 	// draft, the dedup/routing fingerprints, and every emitted feed.
-	if extraction != nil {
+	if extraction != nil && state.Writing == nil {
 		applyVendorProductFallback(ctx, p.llmClient, p.logger, item, extraction)
 		if err := ctx.Err(); err != nil {
 			return err
@@ -735,8 +724,8 @@ func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state pr
 		return err
 	}
 
-	briefYAML, err := p.assembleWithVerifiedEvidence(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "assembly"}), item, extraction, sigmaRules)
-	if err != nil {
+	state.Item, state.Extraction, state.RebuildDraftID = item, extraction, rebuildDraftID
+	if err := p.writeBrief(ctx, &state); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 			return ctxErr
 		}
@@ -744,10 +733,8 @@ func (p *Pipeline) finishExtractedItem(ctx context.Context, key string, state pr
 		if errors.As(err, &invalid) {
 			return p.quarantineInvalidBrief(item, invalid)
 		}
-		return fmt.Errorf("brief assembly: %w", err)
+		return p.keepUnwritten(ctx, key, state, err)
 	}
-	state.Item, state.Extraction = item, extraction
-	state.BriefYAML, state.RebuildDraftID = briefYAML, rebuildDraftID
 	state.Stage, state.ClaimAssessment = "", nil
 	if p.paidAdmissionClosed() {
 		if err := p.saveCandidate(key, state, time.Time{}); err != nil {

@@ -81,7 +81,7 @@ func (s *SigmaHQ) pollFrom(ctx context.Context, since time.Time, apiURL, rawURL 
 					SourceID:    fmt.Sprintf("sigma-hq:%s:%s", commit.SHA[:8], f.Filename),
 					Source:      "sigma-hq",
 					Title:       rule.Title,
-					URL:         fmt.Sprintf("https://github.com/%s/%s/blob/main/%s", sigmaHQOwner, sigmaHQRepo, f.Filename),
+					URL:         fmt.Sprintf("https://github.com/%s/%s/blob/master/%s", sigmaHQOwner, sigmaHQRepo, f.Filename),
 					Content:     content,
 					PublishedAt: commit.Commit.Author.Date,
 					Metadata: map[string]string{

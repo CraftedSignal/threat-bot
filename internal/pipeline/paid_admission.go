@@ -116,9 +116,16 @@ func (p *Pipeline) collectPaidStructuredResults(ctx context.Context) error {
 	add(p.llmClient)
 	if p.grounding != nil {
 		add(p.grounding.llm)
+		add(p.grounding.reviewLLM)
 	}
 	if p.assembler != nil {
 		add(p.assembler.client)
+	}
+	if p.reportWriter != nil {
+		add(p.reportWriter.client)
+	}
+	if p.rulesWriter != nil {
+		add(p.rulesWriter.client)
 	}
 	for start := 0; start < len(refs); start += llm.MaxBatchRequests {
 		if err := ctx.Err(); err != nil {

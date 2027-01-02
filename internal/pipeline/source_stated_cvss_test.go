@@ -218,7 +218,7 @@ func TestRepairedLabelBelowTheStatedScoreDoesNotHoldTheBrief(t *testing.T) {
 		CVEs: []string{crossRefSubjectCVE}, AffectedVendors: []string{"ExampleCo"}, AffectedProducts: []string{crossRefSubjectScope},
 		Summary: "ExampleCo confirmed exploitation of a mail server zero-day.",
 	}}}
-	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger(), QualityThreshold: 1})
+	p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, Logger: quietLogger(), QualityThreshold: 1})
 	p.cveVerifier = crossRefVerifier(t)
 	p.cveEnricher = NewCVEEnricher(p.cveVerifier)
 	item := crossRefDeclaredItem()

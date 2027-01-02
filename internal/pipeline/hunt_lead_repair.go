@@ -158,7 +158,7 @@ type huntLeadEvidence struct {
 }
 
 func itemHuntLeadEvidence(item scraper.RawItem) huntLeadEvidence {
-	return huntLeadEvidence{subject: slog.String("source_id", item.SourceID), title: item.Title, written: item.Content, checked: groundingSource(item), url: item.URL}
+	return huntLeadEvidence{subject: slog.String("source_id", item.SourceID), title: item.Title, written: modelArticle(item), checked: checkedSource(item), url: item.URL}
 }
 
 // huntLeadOutcome is the result of one attempt to give a brief a hunt lead.

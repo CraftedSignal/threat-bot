@@ -234,3 +234,26 @@ func TestUnmarshalJSON_Invalid(t *testing.T) {
 		t.Fatal("expected error for invalid JSON")
 	}
 }
+
+// Gemini 3.5 Flash-Lite leaves out the last brace now and then, or writes
+// something else in its place. Failure cases: such an answer is lost; an answer
+// that stops in the middle is taken for a complete one.
+func TestUnmarshalJSONCompletesTheLastBrace(t *testing.T) {
+	for text, complete := range map[string]bool{
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}`:    true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]})`:   true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}})`:  true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b`:       false,
+		`{"summary": "s", "handoff": {"facts": ["a"], "gaps":`: false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"}}`:    false,
+	} {
+		var got struct {
+			Summary string
+			Handoff struct{ Facts []string }
+		}
+		err := unmarshalJSON(text, &got)
+		if (err == nil) != complete || complete && (got.Summary != "s" || len(got.Handoff.Facts) != 2) {
+			t.Errorf("%s: got %+v, err = %v; want it read: %t", text, got, err, complete)
+		}
+	}
+}

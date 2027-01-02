@@ -18,6 +18,9 @@ Validation is offline: it checks configuration and applicable credential presenc
 | `llm.endpoint`, `llm.model` | Ollama endpoint and installed model; sample `http://localhost:11434`, `qwen3:8b`. |
 | `llm.project`, `llm.location`, `llm.model` | Vertex project, region, and model. |
 | `llm.fast_model` | Optional separate model for cheaper quality screening; otherwise uses the primary model. |
+| `llm.report_model` | Optional larger model that writes the brief of a source of 6,000 characters or more, of which a small model leaves out more. Checks and corrections stay with the primary model. Otherwise uses the primary model. Readiness checks include it. |
+| `llm.rules_model` | Optional larger model that writes and repairs the detection rules. Otherwise uses the primary model. Readiness checks include it. |
+| `llm.deep_thinking` | `true` lets the primary model think longer (`thinkingLevel: HIGH`) where it overlooks things otherwise: when it checks the brief of a source of 6,000 characters or more, and when it writes rules because no `llm.rules_model` is set. Vertex AI only, for models with thinking levels (Gemini 3 and later). Default `false`. |
 | `llm.repair_model` | Optional targeted grounding repair model; otherwise uses the primary model. Readiness checks include a distinct repair model. |
 | `llm.grounding_review_model` | Optional distinct model for one independent full check of a brief whose correction did not settle the dispute, or whose first check broke the evidence contract. Readiness checks include it. Its successful responses are cached; unresolved primary requests retain their original ownership. |
 | `pipeline.auto_publish` | False in the example. Enabling it permits remote writes for qualifying drafts. |

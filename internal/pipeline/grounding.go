@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
@@ -27,6 +28,10 @@ type GroundingChecker struct {
 	// deferred. The stored answer is found by the request that release sent,
 	// so the request takes nothing that was added since.
 	retained bool
+	// thinkLonger is for a model that overlooks errors in a long brief
+	// otherwise. It is for the check itself: a review model needs it less and
+	// costs several times as much.
+	thinkLonger bool
 }
 
 // WithRepairClient selects an optional repair-only client. Fact checks keep
@@ -124,8 +129,6 @@ var claimGroundingReportSchema = llm.MustSchemaOf[struct {
 	Issues []claimGroundingIssue `json:"issues"`
 }]()
 
-const maxSourceLen = 24000
-
 var groundingURLPattern = regexp.MustCompile(`(?i)https?://[^\s<>"')\]]+`)
 
 // Routing ratings are generated decisions, not factual quotations. Only
@@ -155,7 +158,7 @@ const groundingFactSystem = `You are a fact-checking assistant for threat intell
 
 Report only statements that are present in the brief and that the source does not support or clearly derive. For each, set kind to "unsupported_claim", name the brief field, quote the statement VERBATIM from the brief in brief_quote, and explain in reason why the source does not support it.
 
-Check substantive claims in title, summary, content, CVEs, IOCs, affected assets, techniques, and action evidence.
+Check substantive claims in title, summary, content, CVEs, IOCs, affected assets, techniques, and action evidence. Go through the brief sentence by sentence and entry by entry, and report every claim that fails, not only the first or the worst: one that you leave out is found a round later, or published.
 
 The severity field is an operational urgency label, not a quoted claim: do not flag it for being absent from the source, but do flag it when it clearly overstates the impact the source describes. Publication IDs, slugs, timestamps, source URLs, QA status, and source/priority assessments are generated metadata, not claims from the article. A recommendation can be a clear operational response to a sourced fact even when the source does not use the same imperative wording. Do not excuse invented attack paths, affected versions, fixed versions, exploitation, or observed impact.
 
@@ -367,7 +370,7 @@ func (g *GroundingChecker) hasReview() bool { return g.reviewLLM != nil && !g.re
 // Review is Check by the review model alone.
 func (g *GroundingChecker) Review(ctx context.Context, sourceTitle, sourceContent, briefYAML string) (*GroundingResult, error) {
 	review := *g
-	review.llm, review.reviewLLM = g.reviewLLM, nil
+	review.llm, review.reviewLLM, review.thinkLonger = g.reviewLLM, nil, false
 	ctx = llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: llm.GroundingReviewStage})
 	checked, err := review.check(ctx, sourceTitle, sourceContent, briefYAML, true)
 	if err != nil {
@@ -428,8 +431,12 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 		system = systemOverride
 	}
 
+	checkCtx := ctx
+	if g.thinkLonger {
+		checkCtx = llm.WithDeepThinking(ctx)
+	}
 	var report groundingReport
-	if err := g.llm.GenerateStructured(ctx, prompt, system, schema, &report); err != nil {
+	if err := g.llm.GenerateStructured(checkCtx, prompt, system, schema, &report); err != nil {
 		return nil, fmt.Errorf("grounding check LLM call: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -520,9 +527,8 @@ func (g *GroundingChecker) unsatisfiableVersionOmission(issue groundingIssue, so
 	return false
 }
 
-// groundingRepairSystemPrompt is the repair call's system prompt. Rules in the
-// revised brief use the same structured Sigma form as the original answer.
-const groundingRepairSystemPrompt = "Revise the threat brief to contain only claims supported by the supplied source and restore missing source-supported facts that change applicability or remediation. Do not invent unspecified versions, roles, dependencies, impact, exploitation or detectors; preserve canonical identity and explicit uncertainty.\n\n" + releaseBoundRemediationRule + "\n\n" + sigmaStructureGuidance
+// groundingRepairSystemPrompt is the repair call's system prompt.
+const groundingRepairSystemPrompt = "Revise the threat brief to contain only claims supported by the supplied source and restore missing source-supported facts that change applicability or remediation. Do not invent unspecified versions, roles, dependencies, impact, exploitation or detectors; preserve canonical identity and explicit uncertainty.\n\n" + releaseBoundRemediationRule
 
 // Repair asks the model to remove unsupported claims once, using the same
 // source material the checker saw. The caller must validate and re-check the
@@ -567,6 +573,22 @@ func repairGuidance(item scraper.RawItem, evidence ...string) string {
 }
 
 func (g *GroundingChecker) repair(ctx context.Context, sourceTitle, sourceContent, briefYAML string, issues []string, guidance string) (string, error) {
+	var original map[string]any
+	if err := yaml.Unmarshal([]byte(briefYAML), &original); err != nil {
+		return "", fmt.Errorf("grounding repair original YAML: %w", err)
+	}
+	rejected := briefYAML
+	if original["cve_verification"] != nil {
+		// It says when the CVEs were last looked up, which differs from visit to
+		// visit and would buy a waiting correction again each time.
+		shown := maps.Clone(original)
+		delete(shown, "cve_verification")
+		encoded, err := yaml.Marshal(shown)
+		if err != nil {
+			return "", fmt.Errorf("grounding repair encoding YAML: %w", err)
+		}
+		rejected = string(encoded)
+	}
 	source := sourceTitle + "\n\n" + sourceContent
 	if len(source) > maxSourceLen {
 		source = truncateUTF8(source, maxSourceLen)
@@ -580,18 +602,23 @@ Rejected YAML:
 Factual blockers (unsupported claims and missing source-supported facts):
 %s
 
-Return the complete revised brief. Restore material facts from their quoted source
-passages, with the correct product/CVE scope, even when the revision removes other
-claims. Include supported affected ranges, fixed releases/remediation, privileges,
-dependencies, interaction and impact limits; explicitly retain unknowns when the
-source does not specify them. Remove unsupported claims, invented attack stages,
-affected versions, fixed versions, CVEs, IOCs, and mitigations. Preserve the
-identity fields and source reference. A short verified notice is better than a
-detailed speculative brief. If exploitation_evidence is present, its status
+Correct what these blockers name, also where the brief repeats it, and nothing
+else. Keep every other sentence, list entry, indicator, technique mapping, action
+and hunt lead word for word. Return the complete brief: whatever you leave out is
+deleted from it.
+
+Remove an unsupported claim, or reword it to what the source states. If the claim
+is one part of a sentence or an entry, correct that part and keep the rest. Add a
+missing fact from its quoted source passage, with the correct product/CVE scope:
+supported affected ranges, fixed releases/remediation, privileges, dependencies,
+interaction and impact limits. Retain unknowns explicitly when the source does not
+specify them. Do not add attack stages, versions, CVEs, IOCs or mitigations that
+the source does not state. Preserve the identity fields and source reference.
+If exploitation_evidence is present, its status
 must be exactly confirmed_active, not_observed, or unknown. Use confirmed_active
 only when the source shows exploitation or exploitation attempts in the wild.
 
-%s`, source, briefYAML, strings.Join(issues, "\n"), exploitationStatesDefinition)
+%s`, source, rejected, strings.Join(issues, "\n"), exploitationStatesDefinition)
 	prompt += guidance
 	var revised revisedBrief
 	client := g.repairLLM
@@ -600,10 +627,6 @@ only when the source shows exploitation or exploitation attempts in the wild.
 	}
 	if err := generateStructured(ctx, client, prompt, groundingRepairSystemPrompt, revisedBriefSchema, &revised, "grounding repair LLM call"); err != nil {
 		return "", err
-	}
-	var original map[string]any
-	if err := yaml.Unmarshal([]byte(briefYAML), &original); err != nil {
-		return "", fmt.Errorf("grounding repair original YAML: %w", err)
 	}
 	merged, err := mergeGroundingRepair(original, revised)
 	if err != nil {
@@ -629,7 +652,8 @@ var repairOwnedKeys = func() map[string]bool {
 
 // mergeGroundingRepair applies the model's revision to the already-validated
 // original. The model owns every field of the schema (references included), so
-// a field it left out is a claim it deleted and is dropped. Fields the
+// a field it left out is a claim it deleted and is dropped; the caller puts back
+// what was not disputed (see restoreUndisputedSections). Fields the
 // pipeline wrote (source, revision history, has_poc, ...) are carried over
 // from the original untouched, as are the identity fields: losing published_at
 // or the id can poison the publisher's entire pending batch at Flush. Two
@@ -875,10 +899,14 @@ func groundingView(briefYAML, itemURL string) string {
 	}
 	delete(doc, "cve_verification")
 	delete(doc, "grounding_rejected_scope")
+	// Of a rule the checker reads what it claims. The level is a rating, and the
+	// sample events and the notes for its users are not from the source.
 	if rules, ok := doc["rules"].([]any); ok {
 		for _, raw := range rules {
 			if rule, ok := asStringMap(raw); ok {
-				delete(rule, "level")
+				maps.DeleteFunc(rule, func(key string, _ any) bool {
+					return !slices.Contains([]string{"title", "description", "logsource", "detection"}, key)
+				})
 			}
 		}
 	}
@@ -892,6 +920,12 @@ func groundingView(briefYAML, itemURL string) string {
 		return briefYAML
 	}
 	return string(out)
+}
+
+// checkedSource is groundingSource as far as the models have read the article.
+func checkedSource(item scraper.RawItem) string {
+	item.Content, item.RSSDuplicateBytes = modelArticle(item), 0
+	return groundingSource(item)
 }
 
 // groundingSource is the material the checker and repair step treat as the

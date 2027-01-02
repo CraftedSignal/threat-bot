@@ -207,8 +207,8 @@ func TestGroundingRepairDropsClaimsTheModelDeleted(t *testing.T) {
 	if _, ok := doc["threat_actor"]; ok {
 		t.Fatalf("deleted threat_actor came back: %s", got)
 	}
-	if _, ok := doc["rules"]; ok {
-		t.Fatalf("deleted rules came back: %s", got)
+	if rules, _ := doc["rules"].([]any); len(rules) != 1 {
+		t.Fatalf("a correction cannot state rules, yet they are gone: %s", got)
 	}
 	if doc["has_poc"] != true {
 		t.Fatalf("pipeline-owned has_poc was not preserved: %s", got)
@@ -223,16 +223,6 @@ func TestGroundingRepairClassifiesTruncation(t *testing.T) {
 	var invalid *InvalidBriefYAMLError
 	if !errors.As(err, &finish) || !finish.Truncated() || !errors.As(err, &invalid) || invalid.Raw != `{"id":"x","summ` {
 		t.Fatalf("err = %#v, want InvalidBriefYAMLError wrapping a truncated FinishReasonError", err)
-	}
-}
-
-func TestGroundingRepairSystemPromptCarriesSigmaGuidance(t *testing.T) {
-	client := &briefScriptedLLM{replies: []briefLLMReply{{text: `{"id":"x","slug":"x","title":"T","summary":"S","severity":"medium","content":"c"}`}}}
-	if _, err := NewGroundingChecker(client).Repair(context.Background(), "t", "c", validWindowsPathBriefYAML, []string{"x"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(client.systems[0], sigmaStructureGuidance) || !strings.Contains(briefSystemPrompt, sigmaStructureGuidance) {
-		t.Errorf("repair and assembly prompts must share the SIGMA STRUCTURE guidance: %q", client.systems[0])
 	}
 }
 

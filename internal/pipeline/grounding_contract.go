@@ -312,18 +312,24 @@ func claimQuoteKept(field, quote string, before, after map[string]any) bool {
 // textValuesContain reports whether any string value within v contains the
 // normalized quote.
 func textValuesContain(v any, quote string) bool {
+	return anyText(v, func(text string) bool { return strings.Contains(text, quote) })
+}
+
+// anyText reports whether the condition holds for the normalized form of any
+// string value within v.
+func anyText(v any, holds func(text string) bool) bool {
 	switch value := v.(type) {
 	case string:
-		return strings.Contains(normalizeForQuote(value), quote)
+		return holds(normalizeForQuote(value))
 	case []any:
 		for _, item := range value {
-			if textValuesContain(item, quote) {
+			if anyText(item, holds) {
 				return true
 			}
 		}
 	case map[string]any:
 		for _, item := range value {
-			if textValuesContain(item, quote) {
+			if anyText(item, holds) {
 				return true
 			}
 		}

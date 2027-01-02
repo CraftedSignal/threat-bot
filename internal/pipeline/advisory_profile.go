@@ -8,9 +8,8 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
 
-// Keep all substantive guidance. Only the schema-shaped field examples and
-// four lengthy sample Sigma rules are removed. The field guide's unique body
-// instructions remain verbatim, along with Sigma syntax and structure. This
+// Keep all substantive guidance. Only the schema-shaped field examples are
+// removed. The field guide's unique body instructions remain verbatim. This
 // does not assume that an advisory lacks detector-grade behavior.
 var compactAdvisorySystemPrompt = func() string {
 	prefix, fieldGuide, found := strings.Cut(briefSystemPrompt, "FIELD GUIDE (")
@@ -29,15 +28,7 @@ var compactAdvisorySystemPrompt = func() string {
 	if !found {
 		panic("brief content guide end missing")
 	}
-	before, examples, found := strings.Cut(requirements, "EXAMPLE SIGMA RULES (")
-	if !found {
-		panic("brief Sigma examples boundary missing")
-	}
-	_, after, found := strings.Cut(examples, "\nIOCs:\n")
-	if !found {
-		panic("brief Sigma examples end missing")
-	}
-	return prefix + "FIELD GUIDE: Use the attached response schema for all fields, types, allowed values, structured detections and test events. Supply its required identity, title, summary, severity and content fields; omit optional fields without evidence.\n\nContent body guide:\n" + body + "\n\nQUALITY REQUIREMENTS:" + before + "IOCs:\n" + after
+	return prefix + "FIELD GUIDE: Use the attached response schema for all fields, types and allowed values. Supply its required identity, title, summary, severity and content fields; omit optional fields without evidence.\n\nContent body guide:\n" + body + "\n\nQUALITY REQUIREMENTS:" + requirements
 }()
 
 func assemblySystemPrompt(item scraper.RawItem) string {

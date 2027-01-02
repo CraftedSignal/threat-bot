@@ -431,7 +431,7 @@ content: Existing detection context.
 					return nil
 				},
 			}
-			pipe := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
 			if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 				t.Fatal(err)

@@ -30,11 +30,33 @@ type Request struct {
 	Structured bool
 	// Scope is a durable pipeline stage/attempt identity, separate from prompt text.
 	Scope string
+	// Thinking is the thinking level of a structured request; empty leaves the
+	// model its default.
+	Thinking string `json:",omitempty"`
+}
+
+type deepThinkingContextKey struct{}
+
+// WithDeepThinking lets the model think longer about the structured requests of
+// ctx than it does by default. Gemini models take it from version 3 on.
+func WithDeepThinking(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deepThinkingContextKey{}, "HIGH")
+}
+
+// structuredRequest is a schema-constrained request with what ctx says about it.
+func structuredRequest(ctx context.Context, prompt, system string, schema *Schema) Request {
+	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
+	thinking, _ := ctx.Value(deepThinkingContextKey{}).(string)
+	return Request{Prompt: prompt, System: system, JSON: true, Structured: true, Schema: schema, Scope: scope, Thinking: thinking, Metadata: callMetadata(ctx)}
 }
 
 func (r Request) vertexRequest() vertexRequest {
 	if r.Structured {
-		return newStructuredVertexRequest(r.Prompt, r.System, r.Schema)
+		req := newStructuredVertexRequest(r.Prompt, r.System, r.Schema)
+		if r.Thinking != "" {
+			req.GenerationConfig.ThinkingConfig = &vertexThinkingConfig{ThinkingLevel: r.Thinking}
+		}
+		return req
 	}
 	mime := ""
 	if r.JSON {
@@ -62,6 +84,9 @@ func requestKey(req vertexRequest) string {
 	// and JSON requests are what they have always been.
 	if req.GenerationConfig != nil && req.GenerationConfig.ResponseSchema != nil {
 		field(schemaKey(req.GenerationConfig.ResponseSchema))
+	}
+	if req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
+		field("thinking " + req.GenerationConfig.ThinkingConfig.ThinkingLevel)
 	}
 	field(joinText(req.SystemInstruction))
 	for _, c := range req.Contents {
@@ -417,8 +442,7 @@ func (c *PrefetchClient) LookupCachedJSON(ctx context.Context, prompt, system st
 
 // CachedStructured reads a scoped batch artifact or delegates an assembly lookup.
 func (c *PrefetchClient) CachedStructured(ctx context.Context, prompt, system string, schema *Schema, out any) (bool, error) {
-	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
-	req := Request{Prompt: prompt, System: system, JSON: true, Structured: true, Scope: scope, Schema: schema, Metadata: callMetadata(ctx)}
+	req := structuredRequest(ctx, prompt, system, schema)
 	if c.structuredBatchCapable(req) {
 		return c.cachedStructuredRequest(ctx, req, out)
 	}

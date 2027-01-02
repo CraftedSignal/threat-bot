@@ -69,7 +69,7 @@ func TestPlainTextVendorAdvisoryRejectsAmbiguousCVEIdentity(t *testing.T) {
 
 func TestPlainTextVendorAdvisoryMustFitGroundingWindow(t *testing.T) {
 	const target = "CVE-2026-119069"
-	body := target + "\n" + strings.Repeat("Vendor evidence. ", 1500)
+	body := target + "\n" + strings.Repeat("Vendor evidence. ", maxArticleLen/16)
 	e := NewContentEnricher()
 	e.client.Transport = enrichRoundTrip(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -83,16 +83,19 @@ func TestPlainTextVendorAdvisoryMustFitGroundingWindow(t *testing.T) {
 
 func TestPlainTextBudgetIncludesOtherAdvisoryContent(t *testing.T) {
 	const target = "CVE-2026-119069"
+	// Both advisories fit the article window; the record data that the fact
+	// check receives with them does not fit beside them.
+	html := strings.Repeat("b", maxArticleLen-5000)
 	e := NewContentEnricher()
 	e.client.Transport = enrichRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/plain") {
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader(target + "\n" + strings.Repeat("a", 4000)))}, nil
 		}
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader("<p>" + strings.Repeat("b", 7000) + "</p>"))}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader("<p>" + html + "</p>"))}, nil
 	})
-	item := scraper.RawItem{Source: "nvd", SourceID: "nvd:" + target, Title: target, Content: "original", Metadata: map[string]string{"cve": target, "affected_ranges": strings.Repeat("range ", 200), "vendor_advisory_urls": `["https://example.com/plain","https://example.com/html"]`}}
+	item := scraper.RawItem{Source: "nvd", SourceID: "nvd:" + target, Title: target, Content: "original", Metadata: map[string]string{"cve": target, "affected_ranges": strings.Repeat("range ", 1000), "vendor_advisory_urls": `["https://example.com/plain","https://example.com/html"]`}}
 	errs := e.Enrich(context.Background(), &item)
-	if len(errs) == 0 || !strings.Contains(errs[0].Error(), "does not fit") || strings.Contains(item.Content, strings.Repeat("a", 4000)) || !strings.Contains(item.Content, strings.Repeat("b", 7000)) {
+	if len(errs) == 0 || !strings.Contains(errs[0].Error(), "does not fit") || strings.Contains(item.Content, strings.Repeat("a", 4000)) || !strings.Contains(item.Content, html) {
 		t.Fatalf("expected plaintext deferred and prior HTML retained: errors=%v", errs)
 	}
 }

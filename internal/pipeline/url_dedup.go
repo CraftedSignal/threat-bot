@@ -21,6 +21,10 @@ var (
 	}
 
 	urlCandidateRe = regexp.MustCompile(`(?i)https?://[^\s<>"')]+`)
+
+	// Earlier releases linked the rules of these projects to a main branch,
+	// which they do not have. Both links identify the same rule.
+	ruleBranchRe = regexp.MustCompile(`^(github\.com/(?:SigmaHQ/sigma|splunk/security_content)/blob)/(?:master|develop)/`)
 )
 
 func NormalizeSourceURL(raw string) string {
@@ -56,11 +60,11 @@ func NormalizeSourceURL(raw string) string {
 		p = ""
 	}
 
-	query := canonicalQuery(u.Query())
-	if query != "" {
-		return host + p + "?" + query
+	link := ruleBranchRe.ReplaceAllString(host+p, "$1/main/")
+	if query := canonicalQuery(u.Query()); query != "" {
+		return link + "?" + query
 	}
-	return host + p
+	return link
 }
 
 // URL identity needs syntax, not outbound-fetch policy or DNS resolution.

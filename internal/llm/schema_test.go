@@ -90,6 +90,12 @@ func TestSchemaOfRejectsShapesVertexCannotExpress(t *testing.T) {
 	if _, err := SchemaOf[badEnum](); err == nil {
 		t.Error("enum on a non-string must be rejected")
 	}
+	type digitEnum struct {
+		N string `json:"n" enum:"A,1"`
+	}
+	if _, err := SchemaOf[digitEnum](); err == nil || !strings.Contains(err.Error(), "batch") {
+		t.Errorf("digits as enum values: err = %v; batch prediction turns them into numbers and then refuses every request", err)
+	}
 	type empty struct{}
 	if _, err := SchemaOf[empty](); err == nil {
 		t.Error("an object without properties must be rejected; Vertex 400s on it")

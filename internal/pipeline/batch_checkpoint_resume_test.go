@@ -201,6 +201,7 @@ func TestPendingRuleRepairKeepsDurableIdentityBeforeGroundingRound(t *testing.T)
 		t.Fatal(err)
 	}
 	for range 2 {
+		time.Sleep(2 * time.Millisecond) // a waiting item is due again after one
 		ctx, _ := llm.WithStructuredBatch(context.Background())
 		var wait *llm.PendingBatchError
 		if err := New(cfg).processItem(ctx, item); !errors.As(err, &wait) {

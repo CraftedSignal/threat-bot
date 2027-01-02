@@ -2,10 +2,13 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/craftedsignal/threat-bot/internal/llm"
+	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"gopkg.in/yaml.v3"
 )
@@ -177,39 +180,6 @@ func TestRepairRulesKeepsValidRulesTheLLMCannotImprove(t *testing.T) {
 	}
 }
 
-// The example rules the brief prompt teaches from must be valid Sigma.
-func TestBriefPromptExampleRulesAreValidSigma(t *testing.T) {
-	section := briefSystemPrompt[strings.Index(briefSystemPrompt, "EXAMPLE SIGMA RULES"):]
-	examples := 0
-	for _, block := range strings.Split(section, "\nExample ")[1:] {
-		var lines []string
-		for _, line := range strings.Split(block, "\n")[1:] {
-			if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "  ") {
-				break
-			}
-			lines = append(lines, strings.TrimPrefix(line, "  "))
-		}
-		var rule struct {
-			Title     string          `yaml:"title"`
-			LogSource sigma.LogSource `yaml:"logsource"`
-			Detection map[string]any  `yaml:"detection"`
-		}
-		if err := yaml.Unmarshal([]byte(strings.Join(lines, "\n")), &rule); err != nil {
-			t.Fatalf("example %d is not YAML: %v", examples+1, err)
-		}
-		if problems := sigma.Problems(rule.Title, rule.LogSource, rule.Detection); problems != nil {
-			t.Errorf("example %q is not valid Sigma: %q", rule.Title, problems)
-		}
-		if _, warnings := sigma.CheckDetection(rule.Detection); warnings != nil {
-			t.Errorf("example %q draws warnings: %q", rule.Title, warnings)
-		}
-		examples++
-	}
-	if examples == 0 {
-		t.Fatal("no example rules found in the brief prompt")
-	}
-}
-
 // A modifier alias the LLM wrote (Field|regex) is rewritten to its Sigma
 // form before validation, without spending a repair call.
 func TestRepairRulesNormalizesModifierAliases(t *testing.T) {
@@ -239,5 +209,113 @@ rules:
 	}
 	if !strings.Contains(out, "CommandLine|re:") || strings.Contains(out, "|regex") {
 		t.Fatalf("alias not normalized:\n%s", out)
+	}
+}
+
+const testedBrief = `title: Tested
+rules:
+  - title: Passes
+    logsource: {category: process_creation, product: windows}
+    detection:
+      selection: {Image|endswith: '\rundll32.exe', CommandLine|contains: '\ProgramData\'}
+      condition: selection
+    tests: &tests
+      positive:
+        - {name: loader, data: [{Image: 'C:\Windows\System32\rundll32.exe', CommandLine: 'rundll32.exe C:\ProgramData\update.dll,Start'}]}
+      negative:
+        - {name: control panel, data: [{Image: 'C:\Windows\System32\rundll32.exe', CommandLine: 'rundll32.exe shell32.dll,Control_RunDLL'}]}
+  - title: Misses
+    logsource: {category: process_creation, product: windows}
+    detection:
+      selection: {Image|endswith: '\rundl32.exe', CommandLine|contains: '\ProgramData\'}
+      condition: selection
+    tests: *tests
+`
+
+// A rule comes with an event it must match and one it must not. Failure cases:
+// a rule that fails them is published; the model is not told which test fails;
+// a rule that passes them costs a request.
+func TestRulesHaveToPassTheirOwnTests(t *testing.T) {
+	const (
+		misses  = "selection: {Image|endswith: '\\rundll.exe'}\ncondition: selection\n"
+		noisy   = "selection: {Image|endswith: '\\rundll32.exe'}\ncondition: selection\n"
+		correct = "selection: {Image|endswith: '\\rundll32.exe', CommandLine|contains: '\\ProgramData\\'}\ncondition: selection\n"
+	)
+	for name, tc := range map[string]struct {
+		replies []string
+		kept    bool
+	}{
+		"corrected":   {[]string{noisy, correct}, true},
+		"not correct": {[]string{misses, noisy}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &scriptedLLM{replies: tc.replies}
+			repaired, notes, err := NewBriefAssembler(client).RepairRules(context.Background(), testedBrief)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(client.prompts) != 2 || !strings.Contains(client.prompts[0], `positive test "loader" does not match`) || !strings.Contains(client.prompts[1], "control panel") && tc.kept {
+				t.Fatalf("%d requests; they have to name the failed test:\n%s", len(client.prompts), strings.Join(client.prompts, "\n---\n"))
+			}
+			detections := ruleDetections(t, repaired)
+			if _, kept := detections["Misses"]; kept != tc.kept || detections["Passes"] == nil {
+				t.Errorf("rules left: %v, notes %q", detections, notes)
+			}
+			if len(notes) != 1 || strings.Contains(notes[0], "dropped") == tc.kept {
+				t.Errorf("notes = %q", notes)
+			}
+		})
+	}
+}
+
+// Failure cases: a rule is dropped because one request failed; stopped paid work
+// counts as such a failure.
+func TestFailedRepairRequestIsNotTheEndOfARule(t *testing.T) {
+	const correct = "selection: {Image|endswith: '\\rundll32.exe', CommandLine|contains: '\\ProgramData\\'}\ncondition: selection\n"
+	for name, tc := range map[string]struct {
+		failure error
+		calls   int
+		kept    bool
+	}{
+		"service failed once": {errors.New("internal error"), 2, true},
+		"paid work stopped":   {paidadmission.ErrDeferred, 1, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			client := referenceTestLLM{respond: func(_ context.Context, _, _ string, _ *llm.Schema, out any) error {
+				if calls++; calls == 1 {
+					return tc.failure
+				}
+				return structuredFromText(correct, out)
+			}}
+			repaired, notes, err := NewBriefAssembler(client).RepairRules(context.Background(), testedBrief)
+			if errors.Is(tc.failure, paidadmission.ErrDeferred) != errors.Is(err, paidadmission.ErrDeferred) {
+				t.Errorf("error = %v", err)
+			}
+			if _, kept := ruleDetections(t, repaired)["Misses"]; kept != tc.kept || calls != tc.calls {
+				t.Errorf("kept %t after %d requests, notes %q", kept, calls, notes)
+			}
+		})
+	}
+}
+
+// The parser also says when its older output form cannot express a grouping.
+// That is no fault of the rule. Failure case: each such rule costs two requests.
+func TestGroupedConditionsAreNotRepaired(t *testing.T) {
+	const grouped = `title: Grouped
+rules:
+  - title: Grouped
+    logsource: {category: process_creation, product: windows}
+    detection:
+      a: {Image|endswith: '\a.exe'}
+      b: {Image|endswith: '\b.exe'}
+      c: {CommandLine|contains: '-c'}
+      d: {CommandLine|contains: '-d'}
+      condition: (a and c) or (b and not (c and d))
+`
+	client := &scriptedLLM{}
+	repaired, notes, err := NewBriefAssembler(client).RepairRules(context.Background(), grouped)
+	if err != nil || len(client.prompts) != 0 || len(notes) != 0 || repaired != grouped {
+		t.Errorf("%d requests, notes %q, err %v", len(client.prompts), notes, err)
 	}
 }

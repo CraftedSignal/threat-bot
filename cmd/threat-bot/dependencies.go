@@ -31,6 +31,12 @@ func runCheckLLM() {
 	if clients.Fast != nil {
 		checks = append(checks, llmCheck{Role: "fast", Model: clients.FastModel, Client: clients.Fast})
 	}
+	if clients.Report != nil {
+		checks = append(checks, llmCheck{Role: "report", Model: clients.ReportModel, Client: clients.Report})
+	}
+	if clients.Rules != nil {
+		checks = append(checks, llmCheck{Role: "rules", Model: clients.RulesModel, Client: clients.Rules})
+	}
 	if clients.Repair != nil {
 		checks = append(checks, llmCheck{Role: "repair", Model: clients.RepairModel, Client: clients.Repair})
 	}
@@ -78,6 +84,10 @@ type llmClientSet struct {
 	PrimaryModel         string
 	Fast                 llm.Client
 	FastModel            string
+	Report               llm.Client
+	ReportModel          string
+	Rules                llm.Client
+	RulesModel           string
 	Repair               llm.Client
 	RepairModel          string
 	GroundingReview      llm.Client
@@ -115,6 +125,26 @@ func buildLLMClients(cfg config.LLMConfig, logger *slog.Logger) (llmClientSet, e
 		if logger != nil {
 			logger.Info("using fast model for quality gate", "model", cfg.FastModel)
 		}
+	}
+	// writer returns a client for a model of its own, and none for the primary.
+	writer := func(role, model string) (llm.Client, string, error) {
+		if model == "" || model == cfg.Model {
+			return nil, "", nil
+		}
+		client, err := newLLMClient(cfg, model)
+		if err != nil {
+			return nil, "", fmt.Errorf("creating %s LLM client: %w", role, err)
+		}
+		if vertex, ok := client.(*llm.VertexAIClient); ok {
+			vertex.WithLogger(logger)
+		}
+		return client, model, nil
+	}
+	if clients.Report, clients.ReportModel, err = writer("report", cfg.ReportModel); err != nil {
+		return llmClientSet{}, err
+	}
+	if clients.Rules, clients.RulesModel, err = writer("rules", cfg.RulesModel); err != nil {
+		return llmClientSet{}, err
 	}
 	if cfg.RepairModel != "" && cfg.RepairModel != cfg.Model {
 		repair, err := newLLMClient(cfg, cfg.RepairModel)

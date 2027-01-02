@@ -12,7 +12,7 @@ const extractionSystemPrompt = `You are a threat intelligence analyst. Extract s
 
 Extract:
 - tactics: MITRE ATT&CK tactic names (lowercase, hyphenated: initial-access, execution, persistence, etc.)
-- techniques: MITRE ATT&CK technique IDs (T1059.003 format)
+- techniques: MITRE ATT&CK technique IDs (TXXXX or TXXXX.XXX). Name a sub-technique only when the content states what sets it apart from its siblings, such as the operating system or the interpreter; otherwise name the technique alone. A flaw in a server or an exposed service is T1190; T1203 is only for a flaw in a program that a user opens content with, such as a browser or a document reader
 - iocs: Indicators of compromise with type (ip, domain, url, hash_sha256, hash_md5, email), value, and context. Include only malicious infrastructure, payload hashes, accounts, or addresses that are part of the described threat. Do not include article URLs, advisory URLs, package mirrors, download APIs, GitHub/API endpoints, cloud storage/CDN hosts, or vendor infrastructure unless the source explicitly identifies that exact value as malicious infrastructure for this threat.
 - cves: CVE IDs (CVE-YYYY-NNNNN format) for the vulnerabilities that are the subject of this item. Exclude older CVEs mentioned only for comparison, background, or as links to other incidents. An announced vulnerability can have no public CVE yet; leave this list empty rather than borrowing a historical ID.
 - chained_cves: Groups of CVE IDs from cves that the source says are exploited together as one attack chain, one group per chain (e.g. [["CVE-2026-1001", "CVE-2026-1002"]]). Leave empty when the source does not document a chain; CVEs merely fixed together or disclosed together are not a chain.
@@ -100,9 +100,5 @@ func (e *ThreatExtractor) Extract(ctx context.Context, item scraper.RawItem) (*E
 }
 
 func extractionRequest(item scraper.RawItem) llm.Request {
-	content := item.ModelContent()
-	if len(content) > 12000 {
-		content = truncateUTF8(content, 12000)
-	}
-	return llm.Request{Prompt: fmt.Sprintf(extractionPrompt, item.Title, item.Source, content), System: extractionSystemPrompt, JSON: true}
+	return llm.Request{Prompt: fmt.Sprintf(extractionPrompt, item.Title, item.Source, modelArticle(item)), System: extractionSystemPrompt, JSON: true}
 }

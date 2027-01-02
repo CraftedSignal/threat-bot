@@ -5,11 +5,21 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
+
+// A model copies an example of a sub-technique into its answers: T1059.003, the
+// Windows shell, stood here as the format, and every second report about command
+// execution got it, whatever the system.
+func TestExtractionPromptNamesNoSubTechnique(t *testing.T) {
+	if example := regexp.MustCompile(`T\d{4}\.\d{3}`).FindString(extractionSystemPrompt); example != "" {
+		t.Errorf("the prompt names %s", example)
+	}
+}
 
 func TestThreatExtraction(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

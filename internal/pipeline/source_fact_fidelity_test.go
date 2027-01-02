@@ -73,7 +73,7 @@ func TestExactSourceCPEsDoNotBuyFutileGroundingRepairs(t *testing.T) {
 	}}
 	db := mustOpenTestDB(t)
 	defer db.Close()
-	cfg := Config{DB: db, LLMClient: client, MaxGroundingAttempts: 3, RetryBackoff: -1, Logger: quietLogger()}
+	cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, MaxGroundingAttempts: 3, RetryBackoff: -1, Logger: quietLogger()}
 	item := scraper.RawItem{SourceID: "cpe:release-candidates", Source: "cisa-kev", Title: "Vendor security advisory", Content: strings.Repeat("Vendor confirms affected Linux release candidates. ", 10) + rc1 + " " + rc2, SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
 	for range 4 {
 		if err := New(cfg).processItem(context.Background(), item); err != nil {
@@ -243,7 +243,7 @@ func TestAssemblyIncludesNVDProductRangesWithPrimaryEvidenceOrGap(t *testing.T) 
 			verifier.cache["CVE-2099-4001"] = meta
 			p, prompts := evidenceAssemblyPipeline(t, verifier)
 			item := scraper.RawItem{Source: "nvd", Title: "Linux kernel CVE-2099-4001", Content: "Linux kernel has a use-after-free condition.", Metadata: map[string]string{"affected_ranges": ranges}}
-			if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, nil, nil); err != nil {
+			if err := p.writeBrief(context.Background(), &processingCandidate{Item: item}); err != nil {
 				t.Fatal(err)
 			}
 			if len(*prompts) != 1 || strings.Count((*prompts)[0], ranges) != 1 {

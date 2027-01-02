@@ -20,7 +20,7 @@ func TestNVDAssemblyHighlightsContradictoryVersionScope(t *testing.T) {
 	const valid = `{"id":"example","slug":"example","title":"IdentityIQ advisory","summary":"Review IdentityIQ applicability.","severity":"medium","content":"Review the vendor advisory."}`
 	client := &briefScriptedLLM{replies: []briefLLMReply{{text: valid}}}
 	item := scraper.RawItem{Source: "nvd", SourceID: "nvd:CVE-2026-85253", Title: "CVE-2026-85253", Content: identityIQSource85253}
-	_, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, nil, identityIQAffected85253)
+	_, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, briefWriting{Evidence: identityIQAffected85253})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestNVDAssemblyUsesPreviousPromptCacheWithoutProviderCall(t *testing.T) {
 	live := &briefScriptedLLM{replies: []briefLLMReply{{text: valid}, {text: valid}}}
 	item := scraper.RawItem{Source: "nvd", SourceID: "nvd:CVE-2026-85253", Title: "CVE-2026-85253", Content: identityIQSource85253}
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
-	if _, err := NewBriefAssembler(live).assemble(ctx, item, nil, nil, identityIQAffected85253); err != nil {
+	if _, err := NewBriefAssembler(live).assemble(ctx, item, nil, briefWriting{Evidence: identityIQAffected85253}); err != nil {
 		t.Fatal(err)
 	}
 	cached := llm.NewCachedClient(live, "scope-cache", db, quietLogger())
@@ -50,7 +50,7 @@ func TestNVDAssemblyUsesPreviousPromptCacheWithoutProviderCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(live.prompts)
-	brief, err := NewBriefAssembler(cached).assemble(ctx, item, nil, nil, identityIQAffected85253)
+	brief, err := NewBriefAssembler(cached).assemble(ctx, item, nil, briefWriting{Evidence: identityIQAffected85253})
 	if err != nil {
 		t.Fatal(err)
 	}

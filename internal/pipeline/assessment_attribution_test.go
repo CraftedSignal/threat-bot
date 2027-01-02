@@ -23,7 +23,7 @@ func TestAssessmentAttributionReachesEveryWritingBoundary(t *testing.T) {
 				written = append(written, prompt+"\n"+system)
 				return stop
 			}}
-			_, _ = NewBriefAssembler(client).Assemble(context.Background(), item, nil, nil)
+			_, _ = NewBriefAssembler(client).Assemble(context.Background(), item, nil)
 			_, _ = NewGroundingChecker(client).repair(context.Background(), item.Title, groundingSource(item), "content: Unauthenticated attackers can trigger the vulnerability.\n", []string{"The vector requires low privileges."}, repairGuidance(item))
 			if len(written) != 2 {
 				t.Fatalf("expected generation and repair requests, got %d", len(written))

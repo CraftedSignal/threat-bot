@@ -15,7 +15,7 @@ import (
 func TestFirstPassAssemblySeparatesRuleDetectionFromObservedAttacks(t *testing.T) {
 	item := scraper.RawItem{Source: "sigma-hq", Title: "Potential DLL side loading", Content: "Detects a DLL loaded from a writable directory. False positives: legitimate applications.", SigmaRule: &scraper.SigmaRule{Title: "Potential DLL side loading", Tags: []string{"attack.defense-evasion", "attack.t1574.002"}}}
 	client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-	_, err := NewBriefAssembler(client).Assemble(context.Background(), item, nil, nil)
+	_, err := NewBriefAssembler(client).Assemble(context.Background(), item, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestFirstPassAssemblyTreatsExtractedMappingsAsUnverifiedCandidates(t *testi
 	item := scraper.RawItem{Source: "vendor", Title: "Authenticated template inclusion", Content: "An authenticated administrator can include a local template using existing permissions. No increase in privilege is described."}
 	extraction := &ExtractionResult{Tactics: []string{"Privilege Escalation", "Persistence"}, Techniques: []string{"T1068"}, Summary: "Authenticated template inclusion."}
 	client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-	if _, err := NewBriefAssembler(client).Assemble(context.Background(), item, extraction, nil); err != nil {
+	if _, err := NewBriefAssembler(client).Assemble(context.Background(), item, extraction); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"EXTRACTED ATT&CK CANDIDATES", "not independent evidence", "verify each mapping against the original source or verified primary evidence", "Keep mappings supported by the described behavior"} {
@@ -62,7 +62,7 @@ func TestFirstPassAssemblyPreservesBranchSpecificRemedies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			item := scraper.RawItem{Source: "vendor", Title: "Vendor security update", Content: tc.content}
 			client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-			if _, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, nil, tc.primary); err != nil {
+			if _, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, briefWriting{Evidence: tc.primary}); err != nil {
 				t.Fatal(err)
 			}
 			for _, want := range []string{"RELEASE-SPECIFIC REMEDIATION", "every supplied affected branch and its own fixed release", "SP/CU/SU qualifiers", "do not invent a fixed version", "keep any supplied workaround"} {
@@ -92,7 +92,7 @@ func TestFirstPassAssemblyLeavesUnrelatedRequestsUnchanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			item := scraper.RawItem{Source: "vendor", Title: "Vendor notice", Content: tc.content}
 			client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-			if _, err := NewBriefAssembler(client).Assemble(context.Background(), item, tc.extraction, tc.rules); err != nil {
+			if _, err := NewBriefAssembler(client).Assemble(context.Background(), item, tc.extraction); err != nil {
 				t.Fatal(err)
 			}
 			if client.systems[0] != briefSystemPrompt {
@@ -116,7 +116,7 @@ func TestFirstPassAssemblyDoesNotTreatCVSSMetricsAsReleaseBranches(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			item := scraper.RawItem{Source: "nvd", Title: "Example Harbor CVE-2099-4001", Content: tc.content}
 			client := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-			if _, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, nil, tc.primary); err != nil {
+			if _, err := NewBriefAssembler(client).assemble(context.Background(), item, nil, briefWriting{Evidence: tc.primary}); err != nil {
 				t.Fatal(err)
 			}
 			if client.systems[0] != compactAdvisorySystemPrompt+nvdAssemblyPrivilegeGuidance+nvdAssemblyVersionConflictGuidance+nvdPackageScopeGuidance {
@@ -149,7 +149,7 @@ func TestFirstPassAssemblyReusesExactPreviousTargetedRequest(t *testing.T) {
 			defer db.Close()
 			ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
 			probe := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-			if _, err := NewBriefAssembler(probe).Assemble(ctx, tc.item, tc.extraction, nil); err != nil {
+			if _, err := NewBriefAssembler(probe).Assemble(ctx, tc.item, tc.extraction); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.HasPrefix(probe.systems[0], tc.previousSystem) {
@@ -161,7 +161,7 @@ func TestFirstPassAssemblyReusesExactPreviousTargetedRequest(t *testing.T) {
 			if err := cached.GenerateStructured(ctx, probe.prompts[0], tc.previousSystem, briefResponseSchema, &seed); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := NewBriefAssembler(cached).Assemble(ctx, tc.item, tc.extraction, nil); err != nil {
+			if _, err := NewBriefAssembler(cached).Assemble(ctx, tc.item, tc.extraction); err != nil {
 				t.Fatal(err)
 			}
 			if len(live.prompts) != 1 {
@@ -177,7 +177,7 @@ func TestFirstPassAssemblyCurrentCachePrecedesPreviousRequest(t *testing.T) {
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
 	item := scraper.RawItem{Source: "sigma-hq", Content: "Detects a service binary in an unusual path.", SigmaRule: &scraper.SigmaRule{Title: "Service binary"}}
 	probe := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}}}
-	if _, err := NewBriefAssembler(probe).Assemble(ctx, item, nil, nil); err != nil {
+	if _, err := NewBriefAssembler(probe).Assemble(ctx, item, nil); err != nil {
 		t.Fatal(err)
 	}
 	live := &briefScriptedLLM{replies: []briefLLMReply{{text: scopeGuidanceTestBrief}, {text: strings.Replace(scopeGuidanceTestBrief, "Vendor notice", "Current generation", 1)}}}
@@ -188,7 +188,7 @@ func TestFirstPassAssemblyCurrentCachePrecedesPreviousRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	brief, err := NewBriefAssembler(cached).Assemble(ctx, item, nil, nil)
+	brief, err := NewBriefAssembler(cached).Assemble(ctx, item, nil)
 	if err != nil || len(live.prompts) != 2 || !strings.Contains(brief, "Current generation") {
 		t.Fatalf("current request did not win: provider calls=%d err=%v brief=%s", len(live.prompts), err, brief)
 	}
@@ -207,7 +207,7 @@ func TestFirstPassAssemblyCacheReadErrorNeverBuysInference(t *testing.T) {
 			live := &briefScriptedLLM{}
 			cached := llm.NewCachedClient(live, "test-model", store, quietLogger())
 			ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
-			_, err := NewBriefAssembler(cached).Assemble(ctx, tc.item, nil, nil)
+			_, err := NewBriefAssembler(cached).Assemble(ctx, tc.item, nil)
 			if err == nil || !strings.Contains(err.Error(), "test cache outage") || len(live.prompts) != 0 || store.reads != failAt {
 				t.Fatalf("%s cache read %d bought inference: calls=%d reads=%d err=%v", tc.item.Source, failAt, len(live.prompts), store.reads, err)
 			}

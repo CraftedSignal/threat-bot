@@ -136,7 +136,7 @@ func TestCrossReferencedCVERecordIsNotCheckerEvidence(t *testing.T) {
 func TestCrossReferencedCVERecordIsNotAssemblyEvidence(t *testing.T) {
 	p, prompts := evidenceAssemblyPipeline(t, crossRefVerifier(t))
 	extraction := &ExtractionResult{CVEs: []string{crossRefSubjectCVE, crossRefReferencedCVE}}
-	if _, err := p.assembleWithVerifiedEvidence(context.Background(), crossRefDeclaredItem(), extraction, nil); err != nil {
+	if err := p.writeBrief(context.Background(), &processingCandidate{Item: crossRefDeclaredItem(), Extraction: extraction}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains((*prompts)[0], "15.01.2507.069") {
@@ -297,7 +297,7 @@ func processCrossRefReport(t *testing.T, db *storage.DB, extractedCVEs ...string
 		CVEs: extractedCVEs, AffectedVendors: []string{"ExampleCo"}, AffectedProducts: []string{crossRefSubjectScope},
 		Summary: "ExampleCo confirmed exploitation of a mail server zero-day.",
 	}}
-	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger(), QualityThreshold: 1})
+	p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, Logger: quietLogger(), QualityThreshold: 1})
 	p.cveVerifier = crossRefVerifier(t)
 	p.cveEnricher = NewCVEEnricher(p.cveVerifier)
 	item := crossRefDeclaredItem()

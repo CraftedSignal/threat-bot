@@ -22,7 +22,7 @@ func TestNVDAssemblyLegacyCacheStillGetsGrounding(t *testing.T) {
 	current := strings.Replace(legacy, "Authenticated file inclusion", "Current generation", 1)
 	live := &briefScriptedLLM{replies: []briefLLMReply{{text: legacy}, {text: legacy}, {text: current}}}
 	// Capture the precise user prompt, then seed the cache as an older binary did.
-	if _, err := NewBriefAssembler(live).Assemble(ctx, item, nil, nil); err != nil {
+	if _, err := NewBriefAssembler(live).Assemble(ctx, item, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(live.systems[0], "existing permissions alone") {
@@ -34,7 +34,7 @@ func TestNVDAssemblyLegacyCacheStillGetsGrounding(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapped := llm.NewPrefetchClient(cached, &llm.VertexBatch{}, 32, quietLogger())
-	brief, err := NewBriefAssembler(wrapped).Assemble(ctx, item, nil, nil)
+	brief, err := NewBriefAssembler(wrapped).Assemble(ctx, item, nil)
 	if err != nil || len(live.prompts) != 2 || !strings.Contains(brief, "TA0004") {
 		t.Fatalf("old cache was not reused: provider calls=%d err=%v brief=%s", len(live.prompts), err, brief)
 	}
@@ -82,7 +82,7 @@ func TestNVDAssemblyLegacyCacheStillGetsGrounding(t *testing.T) {
 	if err := cached.GenerateStructured(ctx, live.prompts[0], live.systems[0], briefResponseSchema, &seedCurrent); err != nil {
 		t.Fatal(err)
 	}
-	brief, err = NewBriefAssembler(wrapped).Assemble(ctx, item, nil, nil)
+	brief, err = NewBriefAssembler(wrapped).Assemble(ctx, item, nil)
 	if err != nil || len(live.prompts) != 3 || !strings.Contains(brief, "Current generation") {
 		t.Fatalf("current cache must take precedence: provider calls=%d err=%v brief=%s", len(live.prompts), err, brief)
 	}
@@ -93,7 +93,7 @@ func TestNVDGuidanceLeavesOtherSourcesUnchanged(t *testing.T) {
 	for _, source := range []string{"nvd", "ghsa", "bsi"} {
 		live := &briefScriptedLLM{replies: []briefLLMReply{{text: valid}}}
 		item := scraper.RawItem{Source: source, Content: "Example notice."}
-		if _, err := NewBriefAssembler(live).Assemble(context.Background(), item, nil, nil); err != nil {
+		if _, err := NewBriefAssembler(live).Assemble(context.Background(), item, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := strings.Contains(live.systems[0], nvdAssemblyPrivilegeGuidance); got != (source == "nvd") {
@@ -126,7 +126,7 @@ func TestNVDAssemblyDoesNotPayOnAnyCacheReadError(t *testing.T) {
 		cached := llm.NewCachedClient(live, "test-model", store, quietLogger())
 		wrapped := llm.NewPrefetchClient(cached, &llm.VertexBatch{}, 32, quietLogger())
 		ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
-		_, err := NewBriefAssembler(wrapped).Assemble(ctx, scraper.RawItem{Source: "nvd", Content: "Example notice."}, nil, nil)
+		_, err := NewBriefAssembler(wrapped).Assemble(ctx, scraper.RawItem{Source: "nvd", Content: "Example notice."}, nil)
 		if err == nil || !strings.Contains(err.Error(), "test cache outage") || len(live.prompts) != 0 || store.reads != failAt {
 			t.Fatalf("read %d: unexpected result: reads=%d calls=%d err=%v", failAt, store.reads, len(live.prompts), err)
 		}
@@ -143,7 +143,7 @@ func TestNVDAssemblyWorksWhenNoCacheIsConfigured(t *testing.T) {
 		}
 		client = llm.NewPrefetchClient(client, &llm.VertexBatch{}, 32, quietLogger())
 		ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
-		if _, err := NewBriefAssembler(client).Assemble(ctx, scraper.RawItem{Source: "nvd", Content: "Example notice."}, nil, nil); err != nil {
+		if _, err := NewBriefAssembler(client).Assemble(ctx, scraper.RawItem{Source: "nvd", Content: "Example notice."}, nil); err != nil {
 			t.Fatalf("cached=%v: %v", cached, err)
 		}
 		if len(live.prompts) != 1 || !strings.Contains(live.systems[0], nvdAssemblyPrivilegeGuidance) {
@@ -153,7 +153,6 @@ func TestNVDAssemblyWorksWhenNoCacheIsConfigured(t *testing.T) {
 }
 
 func TestExistingNVDAssemblyCheckpointResumesGrounding(t *testing.T) {
-	const legacyPolicy = "c05ecfd7846d565f717a408964254640d915bda165e3c575854198b1845e11b3"
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	checks := 0
@@ -165,11 +164,11 @@ func TestExistingNVDAssemblyCheckpointResumesGrounding(t *testing.T) {
 		return errors.New("test grounding outage")
 	}}
 	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
-	if p.processingPolicyKey() != legacyPolicy {
+	if p.processingPolicyKey() != pinnedPolicyKey {
 		t.Fatal("existing policy identity changed")
 	}
 	item := scraper.RawItem{SourceID: "nvd:CVE-2026-137274", Source: "nvd", Title: "CVE-2026-137274", Content: strings.Repeat("Authenticated Windows process access. ", 40), Enriched: true}
-	state := processingCandidate{Item: item, BriefYAML: validWindowsPathBriefYAML, Score: 5, Confidence: 1, PolicyKey: legacyPolicy, EvidenceKey: p.processingKey(item)}
+	state := processingCandidate{Item: item, BriefYAML: validWindowsPathBriefYAML, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyKey, EvidenceKey: p.processingKey(item)}
 	payload, err := yaml.Marshal(state)
 	if err != nil {
 		t.Fatal(err)

@@ -51,7 +51,7 @@ func (g *GroundingChecker) CheckMergeDelta(ctx context.Context, item scraper.Raw
 	if item.Source == "nvd" && llm.CallMetadataFromContext(ctx).Stage == "merge_delta_grounding" {
 		system = nvdMergeGroundingClaimsSystem
 	}
-	result, err := g.checkWithSystem(ctx, item.Title, groundingSource(item), string(rendered), false, system)
+	result, err := g.checkWithSystem(ctx, item.Title, checkedSource(item), string(rendered), false, system)
 	if err != nil || !result.Grounded {
 		return result, err
 	}

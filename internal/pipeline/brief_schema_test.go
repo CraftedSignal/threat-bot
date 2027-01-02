@@ -233,7 +233,7 @@ func TestGoldenAssembledBriefPassesExistingValidators(t *testing.T) {
 	client := &briefScriptedLLM{replies: []briefLLMReply{{text: goldenBriefJSON}}}
 	got, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 		SourceID: "nvd:CVE-2026-9999", Source: "nvd", Title: "Contoso Gateway", Content: "Advisory text.", URL: "https://example.com/advisory",
-	}, &ExtractionResult{CVEs: []string{"CVE-2026-9999"}}, nil)
+	}, &ExtractionResult{CVEs: []string{"CVE-2026-9999"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,15 +270,8 @@ func TestGoldenAssembledBriefPassesExistingValidators(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(cleaned), &brief); err != nil {
 		t.Fatalf("typed decode: %v", err)
 	}
-	if len(brief.Rules) != 1 {
-		t.Fatalf("rule was dropped; notes: %v", notes)
-	}
-	rule := brief.Rules[0]
-	if problems := sigma.Problems(rule.Title, sigma.LogSource(rule.LogSource), rule.Detection); len(problems) != 0 {
-		t.Errorf("sigma.Problems: %v", problems)
-	}
-	if len(rule.Tests.Positive) != 1 || rule.Tests.Positive[0].Data[0]["cs-method"] != "POST" {
-		t.Errorf("test data not rebuilt: %#v", rule.Tests)
+	if len(brief.Rules) != 0 {
+		t.Errorf("the brief step wrote rules: %v", brief.Rules)
 	}
 	if brief.IOCs[0].Confidence != 1.0 || brief.Severity != "critical" {
 		t.Errorf("iocs/severity: %#v %q", brief.IOCs, brief.Severity)
@@ -475,7 +468,7 @@ func TestQuarantinedFailureShapesNowHandledByStructuredOutput(t *testing.T) {
 			client := &briefScriptedLLM{replies: []briefLLMReply{{text: tc.reply}}}
 			got, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 				Title: "T", Content: "Enough source content for assembly.", Source: "rss",
-			}, nil, nil)
+			}, nil)
 			if len(client.prompts) != 1 {
 				t.Fatalf("LLM calls = %d; there is no repair round trip any more", len(client.prompts))
 			}
@@ -549,7 +542,7 @@ func TestAssembleClassifiesTruncationAndSafetyBlocks(t *testing.T) {
 	for _, reason := range []string{"MAX_TOKENS", "SAFETY"} {
 		cut := briefLLMReply{err: &llm.FinishReasonError{Reason: reason, Text: `{"id":"brief-2026-11-x","title":"cut`}}
 		client := &briefScriptedLLM{replies: []briefLLMReply{cut, cut}}
-		_, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil, nil)
+		_, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil)
 		var finish *llm.FinishReasonError
 		var invalid *InvalidBriefYAMLError
 		if !errors.As(err, &invalid) || !errors.As(err, &finish) || finish.Reason != reason {
@@ -572,7 +565,7 @@ func TestAssembleClassifiesTruncationAndSafetyBlocks(t *testing.T) {
 func TestAssembleDoesNotQuarantineTransportErrors(t *testing.T) {
 	boom := errors.New("connection reset")
 	client := &briefScriptedLLM{replies: []briefLLMReply{{err: boom}}}
-	_, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil, nil)
+	_, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil)
 	var invalid *InvalidBriefYAMLError
 	if errors.As(err, &invalid) || !errors.Is(err, boom) {
 		t.Fatalf("err = %v; a transport failure is retried, not quarantined", err)
@@ -585,8 +578,8 @@ func TestAssemblePromptNoLongerAsksForYAML(t *testing.T) {
 			t.Errorf("system prompt still carries %q", stale)
 		}
 	}
-	if !strings.Contains(briefSystemPrompt, "response schema") || !strings.Contains(briefSystemPrompt, "{field, modifier, values}") {
-		t.Error("system prompt must describe the structured answer and the detection form")
+	if !strings.Contains(briefSystemPrompt, "response schema") {
+		t.Error("system prompt must describe the structured answer")
 	}
 }
 
@@ -626,7 +619,7 @@ func (s schemaRecordingLLM) GenerateStructured(_ context.Context, _, _ string, s
 func TestAssembleRetriesTruncatedAnswerOnce(t *testing.T) {
 	cut := briefLLMReply{err: &llm.FinishReasonError{Reason: "MAX_TOKENS", Text: `{"id":"x`}}
 	client := &briefScriptedLLM{replies: []briefLLMReply{cut, {text: briefJSON("")}}}
-	out, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil, nil)
+	out, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{Title: "T", Content: "Enough source content.", Source: "rss"}, nil)
 	if err != nil || out == "" {
 		t.Fatalf("a truncated first answer followed by a good one must succeed: %v", err)
 	}
@@ -672,7 +665,7 @@ func TestSigmaIntegersStayIntegers(t *testing.T) {
 }
 
 func TestSigmaTestEventsRoundTripIntegers(t *testing.T) {
-	b := generatedBrief{Rules: []generatedRule{{
+	rules, err := rulesDocument([]generatedRule{{
 		Title: "R",
 		Detection: generatedDetection{Selections: []generatedSelection{{Name: "selection", Fields: []generatedMatch{
 			{Field: "EventID", Values: []string{"4688"}},
@@ -681,8 +674,7 @@ func TestSigmaTestEventsRoundTripIntegers(t *testing.T) {
 		Tests: generatedRuleTests{Positive: []generatedTestCase{{Name: "p", Data: []generatedTestEvent{{Fields: []generatedTestField{
 			{Field: "EventID", Value: "4688"}, {Field: "Hash", Value: "1234567"}, {Field: "Other", Value: "007"},
 		}}}}}},
-	}}}
-	rules, err := b.rulesDocument()
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,12 +692,11 @@ func TestRulesDocumentKeepsEveryRuleWithItsOwnDetection(t *testing.T) {
 	detection := func(field string) generatedDetection {
 		return generatedDetection{Selections: []generatedSelection{{Name: "selection", Fields: []generatedMatch{{Field: field, Values: []string{"x"}}}}}, Condition: "selection"}
 	}
-	b := generatedBrief{Rules: []generatedRule{
+	rules, err := rulesDocument([]generatedRule{
 		{Title: "first", Detection: detection("A")},
 		{}, // an empty rule in the middle prunes down to nothing
 		{Title: "third", Detection: detection("C")},
-	}}
-	rules, err := b.rulesDocument()
+	})
 	if err != nil || len(rules) != 3 {
 		t.Fatalf("rules = %d, %v", len(rules), err)
 	}
@@ -716,11 +707,18 @@ func TestRulesDocumentKeepsEveryRuleWithItsOwnDetection(t *testing.T) {
 	if _, ok := third["detection"].(map[string]any)["selection"].(map[string]any)["C"]; !ok {
 		t.Errorf("third rule carries another rule's detection: %#v", third["detection"])
 	}
-	doc, err := b.document()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := doc["rules"].([]any); len(got) != 3 {
-		t.Errorf("document rules = %d, want 3", len(got))
+}
+
+// The schema cannot list the digits of the credibility scale, because batch
+// prediction refuses such a list. So the code keeps the scale.
+func TestBriefKeepsOnlyCredibilityGradesOfTheScale(t *testing.T) {
+	for given, want := range map[string]any{"2": "2", " 6 ": "6", "7": nil, "0": nil, "high": nil, "B2": nil} {
+		doc, err := generatedBrief{Title: "t", SourceAssessment: &generatedSourceAssessment{Reliability: "B", Credibility: given}}.document()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := doc["source_assessment"].(map[string]any)["credibility"]; got != want {
+			t.Errorf("credibility %q became %v, want %v", given, got, want)
+		}
 	}
 }

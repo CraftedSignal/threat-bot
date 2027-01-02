@@ -265,7 +265,7 @@ func newReadinessPipeline(t *testing.T) (*Pipeline, *readinessClient, *int) {
 			return errors.New("unexpected live factual call")
 		},
 	}
-	p := New(Config{DB: db, LLMClient: f, QualityThreshold: 1, Logger: quietLogger()})
+	p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: f, QualityThreshold: 1, Logger: quietLogger()})
 	return p, f, checks
 }
 
@@ -455,7 +455,7 @@ func TestUnknownPendingIdentityMergesIntoReadyCanonicalAfterRecovery(t *testing.
 	retained := decodeRetainedItem(t, queued[0].Payload)
 	// New Pipeline, no upstream item: consume only durable intake and the eventual result.
 	f.release = nil
-	restarted := New(Config{DB: p.db, LLMClient: f, QualityThreshold: 1, Logger: quietLogger()})
+	restarted := New(Config{DB: p.db, RulesLLMClient: pathRule{}, LLMClient: f, QualityThreshold: 1, Logger: quietLogger()})
 	restarted.cveVerifier, restarted.cveEnricher = p.cveVerifier, p.cveEnricher
 	if err := restarted.Process(context.Background(), []scraper.RawItem{retained}); err != nil {
 		t.Fatal(err)

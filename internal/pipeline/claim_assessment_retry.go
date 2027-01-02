@@ -82,7 +82,7 @@ func (p *Pipeline) discoveryClaimRequestDigest(item scraper.RawItem, extraction 
 	if err != nil {
 		return "", err
 	}
-	content := groundingSource(item)
+	content := checkedSource(item)
 	source := item.Title + "\n\n" + content
 	if len(source) > maxSourceLen {
 		source = truncateUTF8(source, maxSourceLen)
@@ -193,7 +193,7 @@ func (p *Pipeline) resumeDiscoveryClaim(ctx context.Context, key string, item sc
 			}
 			return p.completeUnsupportedSource(key, state)
 		}
-		if state.ClaimAssessment.Outcome != "accepted" && time.Now().Before(checkpoint.RetryAt) {
+		if (state.ClaimAssessment.Outcome != "accepted" || state.awaitsBrief()) && time.Now().Before(checkpoint.RetryAt) {
 			if err := p.saveCandidate(key, state, checkpoint.RetryAt); err != nil {
 				return err
 			}

@@ -20,6 +20,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// easypanelHunt is how the corrected brief says what to look for. Without a
+// rule or a hunt lead a brief that names techniques stays held.
+var easypanelHunt = map[string]any{"hunt_leads": []any{map[string]any{
+	"lead": "Requests to /ws/serviceLogs with shell syntax in composeInternalService", "data_needed": []string{"web server access log"},
+	"evidence": "Performing a manipulation of the argument composeInternalService results in os command injection.",
+}}}
+
 // Pre-code incident ledger: exact retained stale YAML must receive a fully
 // refreshed, attributed replacement through normal Process, including when
 // older than the old seven-day release window. A readiness template, a foreign
@@ -131,6 +138,7 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 			if err := yaml.Unmarshal(bs, &doc); err != nil {
 				t.Fatal(err)
 			}
+			doc["action_plan"] = easypanelHunt
 			doc["content"] = "CERT-FR includes CVE-2026-160309 in CERTFR-2026-AVI-1756 and identifies Easypanel versions before 2.32.2 as affected. The CNA description states versions up to 2.32.0; these scope statements are attributed to their respective sources.\n\n## Recommendation\nUpgrade to Easypanel2.32.2 following the corrective bulletin linked by CERT-FR. The Easypanel July8 release describes security hardening but does not name CVE-2026-160309."
 			if mode == "confirmation-only" {
 				doc["content"] = publicationString(parseBriefFrontmatter(before)["content"]) + "\n\n## Recommendation\nConfirm the vendor's current remediation guidance before responding."
@@ -191,7 +199,7 @@ func TestHeldCorrectionNormalSQLiteProcess(t *testing.T) {
 			}}}
 			evidenceCalls := 0
 			setup := func() *Pipeline {
-				p := New(Config{DB: db, LLMClient: llm.NewCachedClient(client, "held-native-script", db), Publisher: pub, AutoPublish: true, Build: "native-held-correction", QualityThreshold: 1, Logger: quietLogger(), RetryBackoff: -time.Second})
+				p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: llm.NewCachedClient(client, "held-native-script", db), Publisher: pub, AutoPublish: true, Build: "native-held-correction", QualityThreshold: 1, Logger: quietLogger(), RetryBackoff: -time.Second})
 				offlineCVELookups(p)
 				if mode == "priority-backlog" {
 					disabled := false

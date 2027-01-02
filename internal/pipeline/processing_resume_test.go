@@ -38,7 +38,7 @@ func TestGroundingRetryQuarantinesPersistedRepeatedFindingAcrossPipelineRestart(
 		},
 	}
 	item := scraper.RawItem{SourceID: "resume:1", Source: "cisa-kev", Title: "Vendor security advisory", Content: strings.Repeat("Confirmed vendor notice. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
-	cfg := Config{DB: db, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RetryBackoff: -time.Second}
+	cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RetryBackoff: -time.Second}
 	if err := New(cfg).processItem(context.Background(), item); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestRepeatedGroundingFindingAcrossEvidenceRevisionQuarantines(t *testing.T)
 		Enriched:  true,
 		SigmaRule: &scraper.SigmaRule{Title: "Rule"},
 	}
-	cfg := Config{DB: db, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 5, Logger: quietLogger(), RetryBackoff: -time.Second}
+	cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 5, Logger: quietLogger(), RetryBackoff: -time.Second}
 	if err := New(cfg).processItem(context.Background(), item); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestProviderErrorsConsumeDurableGroundingBudget(t *testing.T) {
 		return validWindowsPathBriefYAML, nil
 	}, generateJSON: func(context.Context, string, string, any) error { checks++; return fmt.Errorf("provider unavailable") }}
 	item := scraper.RawItem{SourceID: "budget:provider", Source: "cisa-kev", Title: "Vendor notice", Content: strings.Repeat("Confirmed vendor notice. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
-	cfg := Config{DB: db, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()}
+	cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()}
 	for range 5 {
 		_ = New(cfg).processItem(context.Background(), item)
 	}
@@ -396,7 +396,7 @@ func TestArticleRefreshOutagePreservesCandidateAndBudget(t *testing.T) {
 		r.Issues = []string{"unsupported claim"}
 		return nil
 	}}
-	p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, MaxGroundingAttempts: 3, RetryBackoff: -time.Second, Logger: quietLogger()})
+	p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 1, MaxGroundingAttempts: 3, RetryBackoff: -time.Second, Logger: quietLogger()})
 	p.enricher.client = &http.Client{Transport: enrichRoundTrip(func(*http.Request) (*http.Response, error) {
 		if failFetch {
 			return nil, fmt.Errorf("temporary article fetch outage")

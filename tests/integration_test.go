@@ -29,6 +29,20 @@ func (m *mockScraper) Poll(ctx context.Context, since time.Time) ([]scraper.RawI
 	return m.items, nil
 }
 
+// The rule step has a request of its own, which these tests answer with one rule.
+const (
+	ruleWriterSystem = "You are a senior detection engineer."
+	writtenTestRule  = `{"behaviors": [], "rules": [{
+		"title": "Test Rule", "description": "Detects malware.exe", "source_quote": "", "category": "process_creation", "product": "windows",
+		"matches": [{"selection": "selection", "field": "Image", "modifier": "endswith", "values": ["\\malware.exe"]}], "condition": "selection",
+		"tests": [
+			{"name": "malware", "should_match": true, "event": [{"field": "Image", "value": "C:\\Temp\\malware.exe"}]},
+			{"name": "editor", "should_match": false, "event": [{"field": "Image", "value": "C:\\Windows\\notepad.exe"}]}
+		],
+		"level": "high", "tags": ["attack.initial_access", "attack.t1566.001"], "falsepositives": [], "confidence": "high", "required_telemetry": []
+	}]}`
+)
+
 func TestIntegrationEndToEnd(t *testing.T) {
 	// Mock LLM server that handles quality, extraction, and brief assembly.
 	// The llm.Client POSTs to {endpoint}/api/generate with:
@@ -56,24 +70,16 @@ func TestIntegrationEndToEnd(t *testing.T) {
 				response = `{"credibility": 4.5, "actionability": 4.0, "novelty": 4.5, "summary": "High-quality advisory with concrete IOCs"}`
 			} else {
 				// Extraction or other JSON calls
-				response = `{"tactics": ["Initial Access"], "techniques": ["T1566"], "iocs": [], "cves": ["CVE-2026-1234"], "platforms": ["windows"], "summary": "Test extraction"}`
+				response = `{"tactics": ["Initial Access"], "techniques": ["T1566"], "iocs": [], "cves": ["CVE-2026-1234"], "active_exploitation": true, "platforms": ["windows"], "summary": "Test extraction"}`
 			}
+		} else if strings.HasPrefix(reqBody.System, ruleWriterSystem) {
+			response = writtenTestRule
 		} else {
 			// Non-JSON response = brief assembly (must be valid YAML)
 			response = structuredBriefJSON(map[string]any{
 				"id": "brief-test-integration", "slug": "test-integration-brief", "title": "Integration Test Threat Brief",
 				"summary": "A test threat brief for integration testing", "content": "## Overview\nThis is a test brief.\n", "severity": "high",
 				"tags": []any{"test"},
-				"rules": []any{map[string]any{
-					"title": "Test Rule", "description": "Detects malware.exe",
-					"logsource": map[string]any{"category": "process_creation", "product": "windows"},
-					"detection": map[string]any{
-						"selections": []any{map[string]any{"name": "selection", "fields": []any{map[string]any{"field": "Image", "modifier": "endswith", "values": []any{"\\malware.exe"}}}}},
-						"condition":  "selection",
-					},
-					"level": "high",
-					"tags":  []any{"attack.initial_access", "attack.t1566.001"},
-				}},
 				"ttps": []any{map[string]any{"tactic_id": "TA0001", "tactic_name": "Initial Access", "technique_id": "T1566", "technique_name": "Phishing"}, map[string]any{"tactic_id": "TA0099", "tactic_name": "Fake", "technique_id": "T9999", "technique_name": "Nonexistent"}},
 			})
 		}
@@ -237,24 +243,17 @@ func TestIntegrationCrossSourceDedup(t *testing.T) {
 			} else {
 				response = `{"tactics": ["Initial Access"], "techniques": ["T1566"], "iocs": [], "cves": ["CVE-2026-5555"], "platforms": ["linux"], "summary": "Test extraction"}`
 			}
+		} else if strings.HasPrefix(reqBody.System, ruleWriterSystem) {
+			response = writtenTestRule
 		} else {
 			response = structuredBriefJSON(map[string]any{
 				"id": "brief-dedup-test", "slug": "dedup-test-brief", "title": "Dedup Test Brief",
 				"summary": "A remote code execution vulnerability affects Example Server.", "content": "## Overview\nCVE-2026-5555 permits remote code execution in Example Server.\n\n## Recommendation\nInventory exposed Example Server instances and follow the cited vendor remediation guidance. Review process creation telemetry for the reported executable.\n", "severity": "high",
 				"affected_vendors": []any{"Example"}, "affected_products": []any{"Example Server"},
-				"tags": []any{"test"},
-				"rules": []any{map[string]any{
-					"title": "Test Rule", "description": "Detects malware.exe",
-					"logsource": map[string]any{"category": "process_creation", "product": "windows"},
-					"detection": map[string]any{
-						"selections": []any{map[string]any{"name": "selection", "fields": []any{map[string]any{"field": "Image", "modifier": "endswith", "values": []any{"\\malware.exe"}}}}},
-						"condition":  "selection",
-					},
-					"level": "high",
-					"tags":  []any{"attack.initial_access", "attack.t1566.001"},
-				}},
-				"ttps": []any{map[string]any{"tactic_id": "TA0001", "tactic_name": "Initial Access", "technique_id": "T1566", "technique_name": "Phishing"}},
-				"iocs": []any{map[string]any{"type": "domain", "value": "malware-c2.badactor.xyz", "context": "C2 server"}},
+				"tags":        []any{"test"},
+				"ttps":        []any{map[string]any{"tactic_id": "TA0001", "tactic_name": "Initial Access", "technique_id": "T1566", "technique_name": "Phishing"}},
+				"iocs":        []any{map[string]any{"type": "domain", "value": "malware-c2.badactor.xyz", "context": "C2 server"}},
+				"action_plan": map[string]any{"hunt_leads": []any{map[string]any{"lead": "Name resolution of the C2 domain", "data_needed": []any{"DNS logs"}, "evidence": "Observed C2 domain malware-c2.badactor.xyz."}}},
 			})
 		}
 
@@ -401,21 +400,13 @@ func TestIntegrationDecisionCountsForRejectedItems(t *testing.T) {
 				switch {
 				case strings.Contains(reqBody.System, "fact-checking"):
 					response = `{"issues": [{"kind": "unsupported_claim", "field": "title", "brief_quote": "Ungrounded Test Brief", "reason": "claim the source never made"}]}`
+				case strings.Contains(reqBody.System, ruleWriterSystem):
+					response = writtenTestRule
 				case !isJSONFormat(reqBody.Format):
 					response = structuredBriefJSON(map[string]any{
 						"id": "brief-ungrounded", "slug": "ungrounded-brief", "title": "Ungrounded Test Brief",
 						"summary": "A brief the grounding check rejects", "content": "## Overview\nClaims the source never made.\n", "severity": "high",
 						"tags": []any{"test"},
-						"rules": []any{map[string]any{
-							"title": "Test Rule", "description": "Detects malware.exe",
-							"logsource": map[string]any{"category": "process_creation", "product": "windows"},
-							"detection": map[string]any{
-								"selections": []any{map[string]any{"name": "selection", "fields": []any{map[string]any{"field": "Image", "modifier": "endswith", "values": []any{"\\malware.exe"}}}}},
-								"condition":  "selection",
-							},
-							"level": "high",
-							"tags":  []any{"attack.initial_access", "attack.t1566.001"},
-						}},
 					})
 				case strings.Contains(reqBody.System, "threat intelligence analyst evaluating"):
 					response = tt.quality

@@ -36,7 +36,7 @@ func TestGroundingRetriesBackOffDurablyAcrossRestarts(t *testing.T) {
 					return nil
 				},
 			}
-			cfg := Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: quietLogger()}
+			cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Logger: quietLogger()}
 			item := scraper.RawItem{SourceID: "backoff:" + failure, Source: "cisa-kev", Title: "Vendor notice", Content: strings.Repeat("Confirmed vendor notice. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
 			if failure == "rejected" {
 				start := time.Now()

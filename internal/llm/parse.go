@@ -4,16 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // unmarshalJSON decodes LLM output into out. It tolerates common Gemini quirks:
 // markdown code fences, single objects wrapped in one-element arrays,
-// unsupported JSON escapes inside strings, and trailing commas. If the raw
-// text cannot be coerced into out, the original text is included in the error
+// unsupported JSON escapes inside strings, trailing commas and a missing last
+// brace. If the raw text cannot be coerced into out, the original text is included in the error
 // for diagnostics.
 func unmarshalJSON(text string, out any) error {
-	cleaned := removeTrailingCommas(escapeUnsupportedJSONEscapes(stripFences(text)))
+	cleaned := completeBrackets(removeTrailingCommas(escapeUnsupportedJSONEscapes(stripFences(text))))
 
 	err := json.Unmarshal([]byte(cleaned), out)
 	if err == nil {
@@ -35,6 +36,37 @@ func unmarshalJSON(text string, out any) error {
 		return fmt.Errorf("parsing LLM JSON response: %w (raw: %s)", uerr, text)
 	}
 	return nil
+}
+
+// completeBrackets closes what is still open after the last bracket of an
+// answer, in place of any punctuation that stands there. An answer that stops
+// inside a value is left as it is, and so stays invalid.
+func completeBrackets(text string) string {
+	var open []byte
+	end, inString := 0, false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case inString && c == '\\':
+			i++
+		case c == '"':
+			inString = !inString
+		case inString:
+		case c == '{':
+			open = append(open, '}')
+		case c == '[':
+			open = append(open, ']')
+		case c == '}' || c == ']':
+			if len(open) == 0 || open[len(open)-1] != c {
+				break
+			}
+			open, end = open[:len(open)-1], i+1
+		}
+	}
+	if end == 0 || strings.Trim(text[end:], " \t\r\n)]}") != "" {
+		return text
+	}
+	slices.Reverse(open)
+	return text[:end] + string(open)
 }
 
 // escapeUnsupportedJSONEscapes turns backslashes that do not introduce a

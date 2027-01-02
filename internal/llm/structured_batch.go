@@ -122,7 +122,7 @@ func (s *StructuredBatch) Flush(ctx context.Context, eligible func(Request) bool
 
 func structuredBatchStage(stage string) bool {
 	switch stage {
-	case "grounding", "grounding_recheck", "claim_evidence_grounding", "merge_delta_grounding", "grounding_evidence_repair", "rule_repair":
+	case "assembly", "rules", "rule_repair", "grounding", "grounding_recheck", "claim_evidence_grounding", "merge_delta_grounding", "grounding_repair", "grounding_evidence_repair", GroundingReviewStage:
 		return true
 	}
 	return false
@@ -203,8 +203,8 @@ const (
 )
 
 // GroundingSequenceParentStage relates a request to its grounding checkpoint.
-// Evidence correction retains the parent's exact scope while its literal
-// metadata stage identifies the child. Source and full scope ownership are
+// Evidence correction, brief correction and the second opinion retain the
+// parent's exact scope while their literal metadata stage identifies the child. Source and full scope ownership are
 // still checked by the caller; this function never changes request metadata.
 func GroundingSequenceParentStage(req Request) (string, bool) {
 	switch req.Metadata.Stage {
@@ -216,7 +216,7 @@ func GroundingSequenceParentStage(req Request) (string, bool) {
 		if strings.HasSuffix(req.Scope, "/recheck") {
 			return "grounding_recheck", true
 		}
-	case "grounding_evidence_repair":
+	case "grounding_repair", "grounding_evidence_repair", GroundingReviewStage:
 		if strings.HasSuffix(req.Scope, "/initial") {
 			return "grounding", true
 		}
@@ -257,8 +257,8 @@ func (c *retainedGroundingClient) GenerateStructured(ctx context.Context, prompt
 		return &PendingBatchError{}
 	}
 	metadata := callMetadata(ctx)
-	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
-	req := Request{Prompt: prompt, System: system, JSON: true, Schema: schema, Structured: true, Scope: scope, Metadata: metadata}
+	req := structuredRequest(ctx, prompt, system, schema)
+	scope := req.Scope
 	key := persistentRequestKey(client.model, req)
 	if metadata.SourceID == "" || scope == "" {
 		return pendingRequests([]Request{req}, nil)
@@ -295,8 +295,7 @@ func (c *retainedGroundingClient) GenerateStructured(ctx context.Context, prompt
 }
 
 func (c *PrefetchClient) generateStructuredBatch(ctx context.Context, prompt, system string, schema *Schema, out any, mode structuredBatchMode) (bool, error) {
-	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
-	req := Request{Prompt: prompt, System: system, JSON: true, Schema: schema, Structured: true, Scope: scope, Metadata: callMetadata(ctx)}
+	req := structuredRequest(ctx, prompt, system, schema)
 	if !c.structuredBatchCapable(req) {
 		if mode != structuredBatchNormal {
 			return true, pendingRequests([]Request{req}, nil)

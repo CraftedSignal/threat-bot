@@ -16,6 +16,9 @@ package pipeline
 //	 7. nothing starts an unchanged source again, or it starts without end
 //	 8. the restarts crowd out the day's work or ask NVD too often
 //	 9. one source that cannot be read stops the others
+//	10. a source that cannot be asked for one item, as all but NVD, never gets
+//	    its second chance, or gets only one; or the copy kept for it brings back
+//	    a record that NVD has withdrawn, or a report that is public
 
 import (
 	"bytes"
@@ -36,6 +39,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/google/uuid"
 )
 
 const shelvedSourceID = "nvd:CVE-2026-4242"
@@ -425,6 +429,7 @@ func (f *shelvedFixture) check(build string, nvd *shelvedNVD, at time.Time) (que
 	f.sqlite(`DELETE FROM replay_items`)
 	runner := scraper.NewRunner(nil, quietLogger(), replayLookback)
 	runner.RegisterWithInterval(nvd, time.Hour)
+	runner.RegisterWithInterval(replayTestSource{"unit42"}, time.Hour)
 	m := NewUnbriefedCVEMonitor(f.db, config.UnbriefedCVEConfig{}, slog.New(slog.NewJSONHandler(&f.log, nil)))
 	m.EnableReplay(runner, build, replayPickup)
 	if f.p.autoPublish {
@@ -675,7 +680,7 @@ func (f *shelvedFixture) giveUp(item scraper.RawItem, build string) {
 func (f *shelvedFixture) openReview() {
 	f.t.Helper()
 	key := f.p.processingInputKey(f.source)
-	state := processingCandidate{Item: f.source, AttemptID: "attempt", BriefYAML: recoveryBase, Extraction: &ExtractionResult{},
+	state := processingCandidate{Item: f.source, AttemptID: uuid.NewString(), BriefYAML: recoveryBase, Extraction: &ExtractionResult{},
 		GroundingFailure: &processingGroundingFailure{Kind: "omission_evidence_contract", Detail: "the evidence is not in the source"}}
 	if err := f.p.saveCandidate(key, state, time.Time{}); err != nil {
 		f.t.Fatal(err)
@@ -701,6 +706,58 @@ func TestUncheckedReportStartsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.wantCheck("build-2", nvd, time.Now())
+}
+
+// A feed cannot be asked for one of its entries. In the seven days before 2
+// January 2027, 52 reports of such sources were set aside, and no build started
+// one of them again.
+func TestReportOfAFeedStartsAgainFromTheCopyOfItsItem(t *testing.T) {
+	writes := func(m *heldLeadModel) func(f *shelvedFixture, item scraper.RawItem) {
+		return func(f *shelvedFixture, item scraper.RawItem) {
+			f.p = New(Config{DB: f.db, LLMClient: m.client(), Publisher: f.pub, AutoPublish: true, QualityThreshold: 3, Logger: quietLogger()})
+			f.round(item)
+		}
+	}
+	for name, tc := range map[string]struct {
+		end  func(f *shelvedFixture, item scraper.RawItem)
+		want bool
+	}{
+		"its brief was set aside":          {writes(&heldLeadModel{}), true},
+		"its check could not be completed": {func(f *shelvedFixture, item scraper.RawItem) { f.source = item; f.openReview() }, true},
+		"its brief was published":          {writes(&heldLeadModel{grounded: true}), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newShelvedFixture(t)
+			f.discarded()
+			item := heldLeadItem()
+			item.PublishedAt = time.Now().Add(-48 * time.Hour)
+			var want []string
+			if tc.want {
+				want = []string{item.SourceID}
+			}
+			now := time.Now()
+			for i, build := range []string{"build-1", "build-2"} {
+				f.arrives(item)
+				tc.end(f, item)
+				if _, kept, err := f.db.KeptQuarantinedItem(item.SourceID); err != nil || kept != tc.want {
+					t.Fatalf("a copy is kept: %v (%v), want %v", kept, err, tc.want)
+				}
+				f.wantCheck(build, f.nvd(), now.Add(time.Duration(i)*time.Hour), want...)
+				f.wantCheck(build, f.nvd(), now.Add(time.Duration(i)*time.Hour+6*time.Minute))
+			}
+		})
+	}
+}
+
+// NVD says whether a record still stands. Its copy does not.
+func TestWithdrawnRecordDoesNotStartAgainFromItsCopy(t *testing.T) {
+	f := newShelvedFixture(t)
+	f.discarded()
+	f.arrives(f.source)
+	f.openReview()
+	nvd := f.nvd()
+	delete(nvd.items, shelvedSourceID)
+	f.wantCheck("build-1", nvd, time.Now())
 }
 
 // Nobody was told that reports were set aside. The bot says so once a day.

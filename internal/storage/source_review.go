@@ -181,6 +181,11 @@ func (d *DB) CompleteSourceReview(r SourceReview, cp ProcessingCheckpoint, title
 	if err := completeSeenRevision(tx, r.SourceID, r.Source, title, r.Revision, evidenceKey); err != nil {
 		return err
 	}
+	if r.Disposition == SourceReviewOpen {
+		if err := keepQuarantinedItem(tx, r.SourceID); err != nil {
+			return err
+		}
+	}
 	if err := setSourceReviewSeenAt(tx, r.SourceID, r.ObservedAt.UTC()); err != nil {
 		return err
 	}

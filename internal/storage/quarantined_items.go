@@ -18,12 +18,14 @@ func migrateQuarantinedItems(db *sql.DB) error {
 	return err
 }
 
-// keepQuarantinedItem keeps the item a quarantine record is written for, in
-// the caller's transaction, and removes the copies that have outlived their
-// retention. The copy is the payload of the item's most recently queued
-// revision, which is the item as its source delivered it: the pipeline's own
-// copy already carries the fetched article and social context, and a replay
-// would add them again. An item with no queued revision gets no copy.
+// keepQuarantinedItem keeps an item that ends without a published brief: it is
+// quarantined, its brief is not published by itself, or its fact check ends as
+// an open case. It runs in the caller's transaction and removes the copies that
+// have outlived their retention. The copy is the payload of the item's most
+// recently queued revision, which is the item as its source delivered it: the
+// pipeline's own copy already carries the fetched article and social context,
+// and a replay would add them again. An item with no queued revision gets no
+// copy.
 func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 	now := time.Now().UTC()
 	if _, err := tx.Exec(`DELETE FROM quarantined_items WHERE stored_at < ?`, now.Add(-quarantinedItemRetention)); err != nil {
@@ -41,9 +43,9 @@ func keepQuarantinedItem(tx *sql.Tx, sourceID string) error {
 	return nil
 }
 
-// KeptQuarantinedItem returns the kept copy of a quarantined item, unless it
-// has outlived its retention and only awaits removal. The copy of an item that
-// was processed since without a quarantine is gone: see completeSeenRevision.
+// KeptQuarantinedItem returns the copy keepQuarantinedItem kept of an item,
+// unless it has outlived its retention and only awaits removal. Processing the
+// item again ends the copy, too: see completeSeenRevision.
 func (d *DB) KeptQuarantinedItem(sourceID string) (string, bool, error) {
 	return keptQuarantinedItem(d.db, sourceID)
 }

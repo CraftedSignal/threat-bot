@@ -86,9 +86,11 @@ Each build also starts recent reports again by itself that ended without being
 published: held drafts as above, items whose fact check gave up, and items whose
 fact check could not be completed. Their sources have not changed, so a build
 does this once per source item, the latest first and at most five every five
-minutes. Items come from the copy kept with their quarantine or from a source
-that answers by ID, and again only if the vulnerability was published within
-seven days. An older one is noted as such and never looked up again. The limit
+minutes. NVD answers by ID and is asked for the record, because it also says
+whether the record still stands. Items of other sources, and those whose fact
+check gave up, come from the copy the bot keeps of them for seven days. Either
+starts again only if the vulnerability was published within seven days. An older
+one is noted as such and never looked up again. The limit
 of five counts the reports that take a request to their source or start again. A
 report whose draft an operator rejected is never started again, and with
 `auto_publish` off none is. `report set aside starts again` logs each, and
@@ -192,8 +194,10 @@ records, unidentified packages and contradictory endpoints remain held for revie
 A deduplication match consumes a report only when its target accepts every declared
 subject CVE, including at the URL, title and post-extraction matching boundaries.
 Partial coverage follows normal new-item processing so uncovered vulnerabilities
-are not lost in a single-CVE merge. Source revisions continue to belong to their
-canonical draft's editorial review.
+are not lost in a single-CVE merge. An item declares the CVEs in its title or feed
+metadata. Any other CVE in its text, such as another flaw of the same vendor
+advisory, is a cross-reference and matches no brief. Source revisions continue to
+belong to their canonical draft's editorial review.
 
 NVD intake and replay read CVSS 3.0, 3.1 and 4.0 assessments from every metric
 source. Any valid score of at least 7.0 qualifies; lower or rejected records

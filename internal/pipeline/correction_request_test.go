@@ -443,4 +443,16 @@ func TestCorrectionKeepsEveryClaimOnlyIfItAddsText(t *testing.T) {
 			t.Errorf("keepsEveryClaim = %t, want %t for:\n%s", got, want, after)
 		}
 	}
+	// The same words in another place say something else.
+	for name, c := range map[string][2]string{
+		"two releases swapped":    {"content: |\n  ## Affected\n  Release 1.0.\n  ## Fixed\n  Release 2.0.\n", "content: |\n  ## Affected\n  Release 2.0.\n  ## Fixed\n  Release 1.0.\n"},
+		"one of two dropped":      {"content: |\n  ## Linux\n  Upgrade now.\n  ## Windows\n  Upgrade now.\n", "content: |\n  ## Linux\n  Upgrade now.\n  ## Windows\n"},
+		"two techniques swapped":  {"ttps:\n  - {technique: T1190, evidence: A request.}\n  - {technique: T1059, evidence: A shell.}\n", "ttps:\n  - {technique: T1059, evidence: A request.}\n  - {technique: T1190, evidence: A shell.}\n"},
+		"a number changed":        {"action_plan: {within_days: 1}\n", "action_plan: {within_days: 30}\n"},
+		"two instructions traded": {"action_plan: {do: Patch, avoid: Restart}\n", "action_plan: {do: Restart, avoid: Patch}\n"},
+	} {
+		if keepsEveryClaim("title: Easypanel flaw\n"+c[0], "title: Easypanel flaw\n"+c[1], "") {
+			t.Errorf("%s: counted as unchanged", name)
+		}
+	}
 }

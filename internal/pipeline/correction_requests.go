@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -104,21 +105,30 @@ func (p *Pipeline) acceptedStands(ctx context.Context, state *processingCandidat
 	return stands
 }
 
-// keepsEveryClaim reports whether the corrected brief still has every sentence
-// and list entry of the earlier one, word for word. If not, a claim that looks
-// new can be an earlier one in other words.
+// keepsEveryClaim reports whether the corrected brief still says all that the
+// earlier one says, word for word and in the same order. If not, a claim that
+// looks new can be an earlier one in other words.
 func keepsEveryClaim(beforeYAML, afterYAML, itemURL string) bool {
 	before, after := parseBriefFrontmatter(groundingView(beforeYAML, itemURL)), parseBriefFrontmatter(groundingView(afterYAML, itemURL))
-	return !slices.ContainsFunc(repairClaimFields, func(field string) bool {
-		kept := sentences(after[field])
-		return slices.ContainsFunc(sentences(before[field]), func(sentence string) bool { return !slices.Contains(kept, sentence) })
-	})
+	for _, field := range repairClaimFields {
+		rest := statements(after[field])
+		for _, statement := range statements(before[field]) {
+			i := slices.Index(rest, statement)
+			if i < 0 {
+				return false
+			}
+			rest = rest[i+1:]
+		}
+	}
+	return true
 }
 
-// sentences returns the normalized sentences of all text within v.
-func sentences(v any) []string {
+// statements lists what v says: the normalized sentences of its text, and its
+// keys and other values.
+func statements(v any) []string {
 	var all []string
 	switch value := v.(type) {
+	case nil:
 	case string:
 		for line := range strings.Lines(value) {
 			for sentence := range strings.SplitSeq(normalizeForQuote(line), ". ") {
@@ -129,12 +139,14 @@ func sentences(v any) []string {
 		}
 	case []any:
 		for _, item := range value {
-			all = append(all, sentences(item)...)
+			all = append(all, statements(item)...)
 		}
 	case map[string]any:
-		for _, item := range value {
-			all = append(all, sentences(item)...)
+		for _, key := range slices.Sorted(maps.Keys(value)) {
+			all = append(append(all, key+":"), statements(value[key])...)
 		}
+	default:
+		all = append(all, fmt.Sprint(value))
 	}
 	return all
 }

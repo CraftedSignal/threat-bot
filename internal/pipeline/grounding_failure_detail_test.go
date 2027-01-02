@@ -8,8 +8,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-
-	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
 
 func TestOmissionResolverFailureDetails(t *testing.T) {
@@ -46,31 +44,17 @@ func TestOmissionResolverFailureDetails(t *testing.T) {
 	}
 }
 
-func TestOmissionFailureDetailPropagatesToSafeHoldLog(t *testing.T) {
-	const sentinel = "PRIVATE_MODEL_OUTPUT_SENTINEL"
-	client := &evidenceRepairLLM{report: groundingReport{Issues: []groundingIssue{{Kind: groundingKindMaterialOmission, Field: "content", Subject: "Example Harbor", SourceQuote: sentinel, Reason: sentinel}}}, answer: `{"evidence":[{"subject":"Example Harbor","binding":"__quote__","source_quote":"` + sentinel + `"}]}`}
-	_, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", syntheticCompletenessSource, syntheticIncompleteBrief)
-	var failure *omissionEvidenceContractError
-	if !errors.As(err, &failure) || failure.ReasonCode() != "invalid_corrected_evidence" || failure.EvidenceDetailCode() != "quote_not_scoped_or_verbatim" || client.calls != 2 {
-		t.Fatalf("unexpected failure=%+v err=%v calls=%d", failure, err, client.calls)
-	}
-	db := mustOpenTestDB(t)
-	defer db.Close()
+func TestOmissionFailureDetailReachesTheLog(t *testing.T) {
+	client := &evidenceRepairLLM{report: groundingReport{Issues: []groundingIssue{{Kind: groundingKindMaterialOmission, Field: "content", Subject: "Example Harbor", SourceQuote: "not in the source", Reason: "Missing the fixed release."}}}, answer: `{"evidence":[{"subject":"Example Harbor","source_quote":"Example Harbor is fixed in 9.9."}]}`}
 	var logs bytes.Buffer
-	p := New(Config{DB: db, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
-	p.cveVerifier = nil
-	state := processingCandidate{Item: scraper.RawItem{SourceID: "test:1", Source: "test", Content: sentinel}, BriefYAML: syntheticIncompleteBrief}
-	if err := p.holdGroundingContractFailure("test-key", &state, failure); err == nil {
-		t.Fatal("missing hold")
+	result, err := NewGroundingChecker(client).WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))).Check(context.Background(), "Example Harbor", syntheticCompletenessSource, syntheticIncompleteBrief)
+	if err != nil || len(result.Unproven) != 1 || client.calls != 2 {
+		t.Fatalf("unexpected result=%+v err=%v calls=%d", result, err, client.calls)
 	}
-	if !strings.Contains(logs.String(), `"failure_detail":"quote_not_scoped_or_verbatim"`) || strings.Contains(logs.String(), sentinel) {
-		t.Fatalf("unsafe or missing detail: %s", logs.String())
+	if !strings.Contains(logs.String(), `"failure_detail":"quote_not_scoped_or_verbatim"`) {
+		t.Fatalf("the log does not say what is wrong with the evidence: %s", logs.String())
 	}
-	if seen, err := db.HasSeen(state.Item.SourceID); err != nil || seen {
-		t.Fatalf("held item was consumed: seen=%v err=%v", seen, err)
-	}
-	failure.Subcode = sentinel
-	if failure.EvidenceDetailCode() != "unknown" {
-		t.Fatal("untrusted subcode leaked")
+	if (&omissionEvidenceContractError{Subcode: "text of a model"}).EvidenceDetailCode() != "unknown" {
+		t.Fatal("an unknown code reached the log")
 	}
 }

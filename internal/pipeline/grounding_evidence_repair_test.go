@@ -101,9 +101,8 @@ func TestGroundingEvidenceCorrectionRejectsBindingForAnotherEligibleTarget(t *te
 		return errors.New("other-target reference is not actually scoped to that target")
 	}}
 	result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", source, brief)
-	var contract *omissionEvidenceContractError
-	if result != nil || !errors.As(err, &contract) || !strings.Contains(err.Error(), "invalid target/reference selection") || calls != 2 {
-		t.Fatalf("correction must remain held if it switches an existing target: result=%+v err=%v calls=%d", result, err, calls)
+	if err != nil || len(result.Issues) != 0 || len(result.Unproven) != 1 || calls != 2 {
+		t.Fatalf("evidence about another target must not prove an omission: result=%+v err=%v calls=%d", result, err, calls)
 	}
 }
 
@@ -114,9 +113,8 @@ func TestGroundingEvidenceCorrectionRejectsLegacyTargetSwitch(t *testing.T) {
 		answer: `{"evidence":[{"subject":"OtherPlugin","source_quote":"OtherPlugin is fixed in 2.0."}]}`,
 	}
 	result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", syntheticCompletenessSource+"\nOtherPlugin is fixed in 2.0.", brief)
-	var contract *omissionEvidenceContractError
-	if result != nil || !errors.As(err, &contract) || !strings.Contains(err.Error(), "changed its eligible target") || client.calls != 2 {
-		t.Fatalf("legacy correction must not switch an existing target: result=%+v err=%v calls=%d", result, err, client.calls)
+	if err != nil || len(result.Issues) != 0 || len(result.Unproven) != 1 || client.calls != 2 {
+		t.Fatalf("legacy evidence about another target must not prove an omission: result=%+v err=%v calls=%d", result, err, client.calls)
 	}
 }
 
@@ -149,12 +147,16 @@ func TestGroundingRepairsMalformedOmissionEvidenceWithoutDroppingBlockers(t *tes
 	}
 }
 
-func TestGroundingEvidenceCorrectionRemainsBoundedAndFailClosed(t *testing.T) {
+// An omission needs a passage of the source that shows it. After one correction
+// without such a passage it is a hint for the writer and no longer blocks. A
+// reply that leaves omissions out, or none at all, is still a failed check.
+func TestGroundingOmissionWithoutEvidenceIsAHintAfterOneCorrection(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer string
 		err          error
+		failed       bool
 	}{
-		{name: "missing correction", answer: `{"evidence":[]}`},
+		{name: "missing correction", answer: `{"evidence":[]}`, failed: true},
 		{name: "empty reference and quote", answer: `{"evidence":[{"subject":"Example Harbor","source_evidence_id":"","source_quote":""}]}`},
 		{name: "unknown reference", answer: `{"evidence":[{"subject":"Example Harbor","source_evidence_id":"unknown","source_quote":"Example Harbor is fixed in 2.4."}]}`},
 		{name: "missing quote", answer: `{"evidence":[{"subject":"Example Harbor","source_quote":""}]}`},
@@ -163,7 +165,7 @@ func TestGroundingEvidenceCorrectionRemainsBoundedAndFailClosed(t *testing.T) {
 		{name: "neighbor product", answer: `{"evidence":[{"subject":"Example Bridge","source_quote":"Example Bridge is fixed in 2.0."}]}`},
 		{name: "neighbor CVE", answer: `{"evidence":[{"subject":"Example Harbor","source_quote":"Example Harbor CVE-2099-4002 is fixed in 2.4."}]}`},
 		{name: "neighbor product structured record", answer: `{"evidence":[{"subject":"CVE-2099-4001","source_quote":"{\"cve_id\":\"CVE-2099-4001\",\"kind\":\"solution\",\"product\":\"Example Bridge\",\"text\":\"Upgrade to 2.0.\"}"}]}`},
-		{name: "provider unavailable", err: errors.New("provider unavailable")},
+		{name: "provider unavailable", err: errors.New("provider unavailable"), failed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &evidenceRepairLLM{
@@ -173,8 +175,12 @@ func TestGroundingEvidenceCorrectionRemainsBoundedAndFailClosed(t *testing.T) {
 			}
 			source := syntheticCompletenessSource + " Example Bridge is fixed in 2.0. Example Harbor CVE-2099-4002 is fixed in 2.4.\n" + `{"cve_id":"CVE-2099-4001","kind":"solution","product":"Example Bridge","text":"Upgrade to 2.0."}`
 			result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", source, syntheticIncompleteBrief)
-			if err == nil || result != nil {
-				t.Fatalf("invalid corrected evidence must keep the candidate held: %+v %v", result, err)
+			if tc.failed {
+				if err == nil || result != nil {
+					t.Fatalf("an unusable reply must remain a failed check: %+v %v", result, err)
+				}
+			} else if err != nil || !result.Grounded || len(result.Issues) != 0 || len(result.Unproven) != 1 || !strings.Contains(result.Unproven[0], "Missing the fixed release.") {
+				t.Fatalf("an omission without evidence must be a hint and not a blocker: %+v %v", result, err)
 			}
 			if client.calls != 2 {
 				t.Fatalf("evidence correction must stop after one attempt, got %d model calls", client.calls)

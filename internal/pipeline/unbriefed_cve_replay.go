@@ -62,54 +62,59 @@ func (m *UnbriefedCVEMonitor) replayGivenUp(ctx context.Context, cases []Unbrief
 	return len(cases), errors.Join(errs...)
 }
 
-// replayItem queues one item from its kept copy, unless a CVE it names has a
-// waiting draft or is not named by the source item itself, its source is not
-// enabled, there is no usable copy or
-// storage.ReplayGivenUpItem refuses it. A source that fetches by ID is not asked
-// live, unlike by `sources replay`: a copy exists only while it is the latest
-// revision the bot processed, and an unfinished queued one is refused.
+// replayItem replays one item of a widely reported CVE.
 func (m *UnbriefedCVEMonitor) replayItem(cve string, given quarantinedItem, cutoff, now time.Time, drafts draftCache) (bool, error) {
-	for _, named := range given.cves {
-		l, err := m.listing(named, drafts)
-		if err != nil || len(l.waiting) > 0 {
-			return false, err
-		}
-	}
-	source, _, _ := strings.Cut(given.id, ":")
-	if _, enabled := m.runner.Scraper(source); !enabled {
-		return false, nil
-	}
-	kept, ok, err := m.db.KeptQuarantinedItem(given.id)
-	if err != nil || !ok {
-		return false, err
-	}
-	item, tooOld, unusable := scraper.ReadKeptItem(kept, given.id, cutoff)
-	if unusable != nil || tooOld {
-		return false, nil
-	}
-	// Once queued, the item counts only for the CVEs it names itself; for any
-	// other CVE of its record the check would lose sight of it.
-	subjects := subjectCVEs(item)
-	for _, named := range given.cves {
-		if !slices.Contains(subjects, named) {
-			return false, nil
-		}
-	}
-	itemJSON, err := json.Marshal(item)
-	if err != nil {
-		return false, err
-	}
-	reason, queued, err := m.db.ReplayGivenUpItem(storage.GivenUpReplay{
-		SourceID: item.SourceID, Source: item.Source,
-		KeptJSON: kept, ItemJSON: string(itemJSON),
-		Build: m.build, MarkKey: unbriefedCVEReplayedPrefix + given.id, Now: now,
-	})
+	reason, queued, err := m.queueGivenUp(given, cutoff, now, drafts)
 	if err != nil || !queued {
 		return false, err
 	}
 	m.logger.Info("widely reported CVE has no brief: replaying its given-up item",
 		"cve", cve, "source_id", given.id, "build", m.build, "reason", reason)
 	return true, nil
+}
+
+// queueGivenUp queues one item from its kept copy, unless a CVE it names has a
+// waiting draft or is not named by the source item itself, its source is not
+// enabled, there is no usable copy or
+// storage.ReplayGivenUpItem refuses it. A source that fetches by ID is not asked
+// live, unlike by `sources replay`: a copy exists only while it is the latest
+// revision the bot processed, and an unfinished queued one is refused.
+func (m *UnbriefedCVEMonitor) queueGivenUp(given quarantinedItem, cutoff, now time.Time, drafts draftCache) (reason string, queued bool, err error) {
+	for _, named := range given.cves {
+		l, err := m.listing(named, drafts)
+		if err != nil || len(l.waiting) > 0 {
+			return "", false, err
+		}
+	}
+	source, _, _ := strings.Cut(given.id, ":")
+	if _, enabled := m.runner.Scraper(source); !enabled {
+		return "", false, nil
+	}
+	kept, ok, err := m.db.KeptQuarantinedItem(given.id)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	item, tooOld, unusable := scraper.ReadKeptItem(kept, given.id, cutoff)
+	if unusable != nil || tooOld {
+		return "", false, nil
+	}
+	// Once queued, the item counts only for the CVEs it names itself; for any
+	// other CVE of its record the check would lose sight of it.
+	subjects := subjectCVEs(item)
+	for _, named := range given.cves {
+		if !slices.Contains(subjects, named) {
+			return "", false, nil
+		}
+	}
+	itemJSON, err := json.Marshal(item)
+	if err != nil {
+		return "", false, err
+	}
+	return m.db.ReplayGivenUpItem(storage.GivenUpReplay{
+		SourceID: item.SourceID, Source: item.Source,
+		KeptJSON: kept, ItemJSON: string(itemJSON),
+		Build: m.build, MarkKey: unbriefedCVEReplayedPrefix + given.id, Now: now,
+	})
 }
 
 // replayUnderWay reports whether the earliest first replay among the items that

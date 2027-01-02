@@ -61,7 +61,7 @@ func TestAdvisoryURLAloneCannotEstablishMissingProductFact(t *testing.T) {
 	}
 }
 
-func TestGroundingMetadataFindingStaysHeldAfterBoundedCorrection(t *testing.T) {
+func TestGroundingMetadataFindingIsNoBlockerAfterBoundedCorrection(t *testing.T) {
 	quote := "CVE-2099-4001 coverage: unknown: usable remediation is not present in retained CNA evidence; this does not establish the absence of a fixed release"
 	answer, err := json.Marshal(materialOmissionEvidenceReport{Evidence: []materialOmissionEvidence{{Subject: "CVE-2099-4001", SourceQuote: quote}}})
 	if err != nil {
@@ -72,9 +72,8 @@ func TestGroundingMetadataFindingStaysHeldAfterBoundedCorrection(t *testing.T) {
 		answer: string(answer),
 	}
 	result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", integrityPrimarySource(nil, "Example Harbor permits a configuration change."), syntheticIncompleteBrief)
-	var failure *omissionEvidenceContractError
-	if result != nil || !errors.As(err, &failure) || failure.FailureKind() != "omission_evidence_contract" || len(failure.RequestDigest()) != 64 || client.calls != 2 {
-		t.Fatalf("invalid omission must remain a typed hold after exactly one correction: result=%+v err=%v calls=%d", result, err, client.calls)
+	if err != nil || len(result.Issues) != 0 || len(result.Unproven) != 1 || client.calls != 2 {
+		t.Fatalf("our own bookkeeping must not prove an omission, after exactly one correction: result=%+v err=%v calls=%d", result, err, client.calls)
 	}
 }
 
@@ -176,7 +175,7 @@ func TestGroundingDecodedPrimaryQuoteKeepsRecordIdentity(t *testing.T) {
 	}
 }
 
-func TestGroundingAmbiguousDecodedPrimaryQuoteStaysHeld(t *testing.T) {
+func TestGroundingAmbiguousDecodedPrimaryQuoteProvesNothing(t *testing.T) {
 	text := "Example Harbor is fixed in 2.4."
 	var lines []string
 	for _, id := range []string{"CVE-2099-4001", "CVE-2099-4002"} {
@@ -190,9 +189,8 @@ func TestGroundingAmbiguousDecodedPrimaryQuoteStaysHeld(t *testing.T) {
 		answer: string(answer),
 	}
 	result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", strings.Join(lines, "\n"), brief)
-	var failure *omissionEvidenceContractError
-	if result != nil || !errors.As(err, &failure) || client.calls != 2 {
-		t.Fatalf("ambiguous decoded quote must stay held after one correction: result=%+v err=%v calls=%d", result, err, client.calls)
+	if err != nil || len(result.Issues) != 0 || len(result.Unproven) != 1 || client.calls != 2 {
+		t.Fatalf("an ambiguous decoded quote must not prove an omission: result=%+v err=%v calls=%d", result, err, client.calls)
 	}
 }
 
@@ -285,8 +283,7 @@ func TestGroundingStructuredTextRequiresEligibleCompleteField(t *testing.T) {
 				answer: string(answer),
 			}
 			result, err := NewGroundingChecker(client).WithLogger(quietLogger()).Check(context.Background(), "Example Harbor", strings.Join(lines, "\n"), tc.brief)
-			var failure *omissionEvidenceContractError
-			if result != nil || !errors.As(err, &failure) || client.calls != 2 {
+			if err != nil || len(result.Findings) != 0 || len(result.Unproven) != 1 || client.calls != 2 {
 				t.Fatalf("ineligible or partial structured text became prose evidence: result=%+v err=%v calls=%d", result, err, client.calls)
 			}
 		})

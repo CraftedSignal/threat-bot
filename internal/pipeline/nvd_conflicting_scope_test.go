@@ -127,7 +127,7 @@ func TestRetainedNVDVersionFindingUsesScopedRepairWithoutReassembly(t *testing.T
 	}}
 	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger(), MaxGroundingAttempts: 3, RetryBackoff: -time.Second})
 	p.cveVerifier.cache["CVE-2026-85253"] = &CVEMeta{Exists: true, Verification: CVEVerification{Status: "verified", Source: "cve_program"}, CachedAt: time.Now(), CNAChecked: true, CNAFacts: []cnaSourceFact{fact}}
-	brief := strings.Replace(validWindowsPathBriefYAML, "title: Windows Path Detection", "title: IdentityIQ CVE-2026-85253", 1) + "\naffected_products: [IdentityIQ]\n"
+	brief := strings.Replace(validWindowsPathBriefYAML, "title: Windows Path Detection", "title: IdentityIQ CVE-2026-85253", 1) + "\naffected_products: [IdentityIQ]\naction_plan:\n  immediate_actions:\n    - action: Upgrade to the fixed release.\n      evidence: The record names one.\n"
 	state := processingCandidate{Item: item, Extraction: &ExtractionResult{}, BriefYAML: brief, Score: 5, Confidence: 1, Issues: []string{"content: conflicting version scope"}, GroundingFindingPolicy: groundingFindingPolicyVersion, GroundingAttemptCount: 1}
 	if _, err := db.RecordGroundingAttempt(item.SourceID); err != nil {
 		t.Fatal(err)

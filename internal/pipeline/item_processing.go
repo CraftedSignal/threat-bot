@@ -88,6 +88,14 @@ func (p *Pipeline) processItem(ctx context.Context, item scraper.RawItem) (resul
 		if state.Item.SourceID != item.SourceID {
 			return fmt.Errorf("checkpoint source identity mismatch")
 		}
+		if ended, err := p.holdEnded(state); err != nil {
+			return fmt.Errorf("reading the brief a hold protects: %w", err)
+		} else if ended {
+			if err := p.db.DropHold(*cp); err != nil {
+				return fmt.Errorf("dropping the hold of a brief thrown away: %w", err)
+			}
+			return p.processItem(ctx, item)
+		}
 		// Old Splunk checkpoints may already contain paid assembly from before
 		// commit-independent source matching. Hold those before policy or input
 		// invalidation can discard the candidate or start another model call.

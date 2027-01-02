@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -56,6 +57,10 @@ type UnbriefedCVEMonitor struct {
 	runner *scraper.Runner
 	build  string
 	pickup time.Duration
+	// restarts is set by EnableRestarts.
+	restarts bool
+	// nextCount is when the reports set aside are counted in the log again.
+	nextCount time.Time
 }
 
 func NewUnbriefedCVEMonitor(db *storage.DB, cfg config.UnbriefedCVEConfig, logger *slog.Logger) *UnbriefedCVEMonitor {
@@ -63,8 +68,9 @@ func NewUnbriefedCVEMonitor(db *storage.DB, cfg config.UnbriefedCVEConfig, logge
 }
 
 // Run starts a check in the background when one is due and none is running,
-// so the pipeline loop never waits for it. A failure of the check is logged
-// once at WARN until a check succeeds again.
+// so the pipeline loop never waits for it, and then starts reports again that
+// were set aside, which can take a minute of waiting for their sources. A
+// failure is logged once at WARN until a run succeeds again.
 func (m *UnbriefedCVEMonitor) Run(ctx context.Context, now time.Time) {
 	if m == nil || !m.cfg.On() || now.Before(m.nextRun) || !m.running.CompareAndSwap(false, true) {
 		return
@@ -72,7 +78,7 @@ func (m *UnbriefedCVEMonitor) Run(ctx context.Context, now time.Time) {
 	m.nextRun = now.Add(unbriefedCVECheckInterval)
 	go func() {
 		defer m.running.Store(false)
-		if err := m.Check(ctx, now); err != nil {
+		if err := errors.Join(m.Check(ctx, now), m.restartShelved(ctx, now)); err != nil {
 			if ctx.Err() == nil && m.failing.CompareAndSwap(false, true) {
 				m.logger.Warn("unbriefed CVE check failed", "error", err)
 			}

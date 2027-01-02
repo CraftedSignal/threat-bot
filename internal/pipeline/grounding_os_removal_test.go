@@ -34,6 +34,10 @@ content: SQL::Abstract versions from 1.69 before 2.000004 are affected by CVE-20
 affected_products: [SQL::Abstract]
 affected_os: [Perl]
 cves: [CVE-2026-159183]
+action_plan:
+  immediate_actions:
+    - action: Upgrade to SQL-Abstract 2.000004 or later.
+      evidence: Versions before 2.000004 are affected.
 `
 
 func osIncidentFinding() groundingIssue {

@@ -80,6 +80,9 @@ type GroundingResult struct {
 	// for letter, which it does not for a value YAML escapes. A caller that
 	// looks for a quote in the values themselves reads it here.
 	Quotes []string `json:"-"`
+	// Unproven are omissions the checker could not show in the source, also
+	// when asked again, as hints for the writer. They do not block.
+	Unproven []string `json:"-"`
 }
 
 // GroundingFinding is one blocking checker finding. SourceQuote is the
@@ -248,11 +251,13 @@ func (g *GroundingChecker) Recheck(ctx context.Context, sourceTitle, sourceConte
 // checkWithReview lets the review model decide where the first model leaves the
 // brief undecided. A correction costs a fraction of a review and settles most
 // disputes, so only a dispute that outlives one counts. An answer that breaks
-// the evidence contract always does: it leaves nothing to correct.
+// the evidence contract always does: it leaves nothing to correct. So does one
+// whose only finding is an omission it cannot show.
 func (g *GroundingChecker) checkWithReview(ctx context.Context, sourceTitle, sourceContent, briefYAML string, corrected bool) (*GroundingResult, error) {
 	result, err := g.check(ctx, sourceTitle, sourceContent, briefYAML, true)
 	var contract *omissionEvidenceContractError
-	undecided := corrected && err == nil && result != nil && !result.Grounded || errors.As(err, &contract)
+	undecided := errors.As(err, &contract) ||
+		err == nil && result != nil && (corrected && !result.Grounded || result.Grounded && len(result.Unproven) > 0)
 	// API, transport and pending errors do not authorize a competing inference.
 	if !g.hasReview() || !undecided {
 		return result, err
@@ -339,8 +344,10 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var unproven []string
 	if completeness {
-		if err := g.repairMaterialOmissionEvidence(ctx, source, briefYAML, &report, refs); err != nil {
+		var err error
+		if unproven, err = g.repairMaterialOmissionEvidence(ctx, source, briefYAML, &report, refs); err != nil {
 			var contract *omissionEvidenceContractError
 			if errors.As(err, &contract) {
 				contract.Digest = groundingRequestDigest(sourceTitle, sourceContent, briefYAML, prompt, system, schema)
@@ -350,7 +357,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 	}
 
 	normalizedBrief := normalizeForQuote(briefYAML)
-	result := &GroundingResult{Issues: identityGroundingIssues(sourceTitle+"\n"+sourceContent, briefYAML)}
+	result := &GroundingResult{Issues: identityGroundingIssues(sourceTitle+"\n"+sourceContent, briefYAML), Unproven: unproven}
 	for _, issue := range report.Issues {
 		if !completeness && issue.Kind != groundingKindUnsupported {
 			return nil, fmt.Errorf("partial grounding returned an invalid issue kind %q", issue.Kind)

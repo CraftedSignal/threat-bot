@@ -14,6 +14,7 @@ const (
 	PublicationFlush    = "publication flush"
 	publicationRecovery = "publication recovery"
 	heldHuntLeads       = "held hunt leads"
+	shelvedReports      = "shelved reports"
 	correlation         = "correlation"
 	ruleWriting         = "rule writing"
 	itemPrefix          = "item:"

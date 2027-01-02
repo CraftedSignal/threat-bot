@@ -63,7 +63,9 @@ type processingCandidate struct {
 	// for the first time is. Empty in checkpoints written before this record
 	// existed.
 	GroundingRepairedIssues []string `yaml:",omitempty"`
-	GroundingAttemptCount   int
+	// Accepted is set during a correction that the fact check did not call for.
+	Accepted              *acceptedBrief `yaml:",omitempty"`
+	GroundingAttemptCount int
 	// An admission deferral resumes this exact reserved round, including when
 	// an earlier transport attempt may already have incurred cost. Never refund
 	// an ambiguous request or reserve another round merely to resume it.
@@ -123,6 +125,7 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.GroundingIssueHistory = nil
 	s.GroundingReview = ""
 	s.GroundingRepairedIssues = nil
+	s.Accepted = nil
 	s.GroundingAttemptCount = 0
 	s.GroundingContractRecovery = nil
 	s.clearDeferredGrounding()
@@ -436,9 +439,12 @@ func (p *Pipeline) acceptedGroundingDigest(state processingCandidate) string {
 // accepted/finding digests above still bind the entire candidate. In particular,
 // a fresh cve_verification.checked_at is not new model input.
 func (p *Pipeline) groundingInputDigest(state processingCandidate) string {
+	return p.groundingDigestWith(state, p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML))
+}
+
+func (p *Pipeline) groundingDigestWith(state processingCandidate, evidence string) string {
 	data, _ := json.Marshal([]any{p.processingPolicyKey(), groundingFindingPolicyVersion,
-		state.EvidenceKey, state.Item.SourceID, state.Item.Title,
-		p.groundingEvidence(sploitusGroundingItem(state.Item), state.Extraction, state.BriefYAML),
+		state.EvidenceKey, state.Item.SourceID, state.Item.Title, evidence,
 		p.groundingViewWithDoSSeverity(state.BriefYAML, state)})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }

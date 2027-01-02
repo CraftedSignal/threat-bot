@@ -48,6 +48,38 @@ func (d *DB) ReviseHeldDraft(draft *Draft, briefYAML, notes string) (bool, error
 	return n == 1, err
 }
 
+// untouchedDraftSQL matches a draft that only the pipeline run that wrote it
+// has worked on: no other source updated it, no operator corrected it, no
+// correction of it is under way and its publication is not queued.
+const untouchedDraftSQL = `COALESCE(update_count, 0) = 0
+	 AND NOT EXISTS (SELECT 1 FROM draft_editorial_corrections c WHERE c.draft_id = drafts.id)
+	 AND NOT EXISTS (SELECT 1 FROM held_corrections h WHERE h.draft_id = drafts.id AND h.state IN ('ready','running','waiting','retry','review'))
+	 AND NOT EXISTS (SELECT 1 FROM publication_intents i WHERE i.draft_id = drafts.id)`
+
+// UntouchedHeldDraftsSince yields the drafts of HeldDraftsSince that
+// DiscardHeldDraft accepts.
+func (d *DB) UntouchedHeldDraftsSince(since time.Time) iter.Seq2[*Draft, error] {
+	return d.draftRows(
+		`SELECT id, status, score, source, source_ids, brief_yaml, reject_reason, validation_notes, created_at, reviewed_at, lastmod, update_count, update_log, last_l3_dispatch
+		 FROM drafts WHERE status = ? AND reviewed_at IS NULL AND created_at >= ? AND instr(COALESCE(validation_notes, ''), ?) > 0
+		 AND `+untouchedDraftSQL+` ORDER BY created_at, id`,
+		StatusPending, since, `"`+EditorialHoldNotePrefix,
+	)
+}
+
+// DiscardHeldDraft rejects the exact held draft that was read. It reports false
+// and writes nothing when the draft changed, was decided or was released since,
+// or when anything but its own run has worked on it.
+func (d *DB) DiscardHeldDraft(draft *Draft, reason string) (bool, error) {
+	result, err := d.db.Exec(`UPDATE drafts SET status = ?, reject_reason = ?, reviewed_at = ? WHERE `+heldDraftUnchangedSQL+` AND `+untouchedDraftSQL,
+		StatusRejected, reason, time.Now().UTC(), draft.ID, StatusPending, draft.BriefYAML, draft.ValidationNotes)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 // ReleaseHeldDraft replaces the notes of the exact held draft and queues its
 // first publication with the subscriber notice, in one transaction. It reports
 // false and writes nothing when the draft changed, was decided or was released

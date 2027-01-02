@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/cna"
@@ -40,9 +41,13 @@ const (
 type NVD struct {
 	client *http.Client
 	logger *slog.Logger
-	// pageDelay spaces out requests to stay within NVD's public rate limit;
-	// zero means nvdRateDelay.
+	// pageDelay is the pause after a request that keeps the bot within NVD's
+	// public rate limit; zero means nvdRateDelay.
 	pageDelay time.Duration
+	// request is held during a request and the pause before it. NVD counts the
+	// requests of an address, so a poll and lookups by ID share the limit.
+	request sync.Mutex
+	last    time.Time // when the last request ended
 }
 
 func NewNVD() *NVD {
@@ -188,11 +193,6 @@ func (n *NVD) modifiedWindow(ctx context.Context, apiURL string, start, end time
 	budget := nvdMaxModifiedPages * nvdModifiedPageSize
 	perPage := nvdModifiedPageSize
 	for {
-		select {
-		case <-ctx.Done():
-			return nvdWindow{}, ctx.Err()
-		case <-time.After(n.rateDelay()):
-		}
 		items, total, err := n.fetchPageMode(ctx, n.modifiedQuery(apiURL, start, end, 0, perPage), true)
 		if err != nil {
 			return nvdWindow{}, fmt.Errorf("NVD modified-record sweep incomplete: %w", err)
@@ -234,11 +234,6 @@ func (n *NVD) pollModified(ctx context.Context, apiURL, start, end string, first
 		if page == 0 && first != nil {
 			batch, total = first.items, first.total
 		} else {
-			select {
-			case <-ctx.Done():
-				return items, ctx.Err()
-			case <-time.After(n.rateDelay()):
-			}
 			query := fmt.Sprintf("%s?lastModStartDate=%s&lastModEndDate=%s&resultsPerPage=%d&startIndex=%d", apiURL, start, end, nvdModifiedPageSize, startIndex)
 			var err error
 			batch, total, err = n.fetchPageMode(ctx, query, true)
@@ -266,13 +261,6 @@ var errNVDModifiedPageLimit = errors.New("modified-record page limit reached")
 func (n *NVD) pollAwaitingAnalysis(ctx context.Context, apiURL, pubStart, pubEnd string) ([]RawItem, error) {
 	var allItems []RawItem
 	for page := range nvdMaxSweepPages {
-		// The severity passes have just queried NVD, so every sweep page waits.
-		select {
-		case <-ctx.Done():
-			return allItems, ctx.Err()
-		case <-time.After(n.rateDelay()):
-		}
-
 		startIndex := page * nvdResultsPerPage
 		url := fmt.Sprintf("%s?pubStartDate=%s&pubEndDate=%s&noRejected&resultsPerPage=%d&startIndex=%d",
 			apiURL, pubStart, pubEnd, nvdResultsPerPage, startIndex)
@@ -311,21 +299,12 @@ func (n *NVD) pollSeverity(ctx context.Context, apiURL, pubStart, pubEnd, severi
 	startIndex := 0
 
 	for len(allItems) < max {
-
-		if startIndex > 0 {
-			select {
-			case <-ctx.Done():
-				return allItems, ctx.Err()
-			case <-time.After(n.rateDelay()):
-			}
-		}
-
 		url := fmt.Sprintf("%s?pubStartDate=%s&pubEndDate=%s&cvssV3Severity=%s&resultsPerPage=%d&startIndex=%d",
 			apiURL, pubStart, pubEnd, severity, nvdResultsPerPage, startIndex)
 
 		items, totalResults, err := n.fetchPage(ctx, url)
 		if err != nil {
-			if len(allItems) > 0 {
+			if len(allItems) > 0 && ctx.Err() == nil {
 				return allItems, nil
 			}
 			return nil, err
@@ -356,14 +335,7 @@ func (n *NVD) FetchItems(ctx context.Context, sourceIDs []string) ([]RawItem, er
 func (n *NVD) fetchItemsFrom(ctx context.Context, apiURL string, sourceIDs []string) ([]RawItem, error) {
 	var items []RawItem
 	var errs []error
-	for i, sourceID := range sourceIDs {
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-				return items, ctx.Err()
-			case <-time.After(n.rateDelay()):
-			}
-		}
+	for _, sourceID := range sourceIDs {
 		cveID := strings.TrimPrefix(sourceID, "nvd:")
 		page, _, err := n.fetchPage(ctx, fmt.Sprintf("%s?cveId=%s", apiURL, cveID))
 		if err != nil {
@@ -380,6 +352,15 @@ func (n *NVD) fetchPage(ctx context.Context, url string) ([]RawItem, int, error)
 }
 
 func (n *NVD) fetchPageMode(ctx context.Context, url string, includeCorrections bool) ([]RawItem, int, error) {
+	n.request.Lock()
+	defer n.request.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	case <-time.After(time.Until(n.last.Add(n.rateDelay()))):
+	}
+	defer func() { n.last = time.Now() }()
+
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, 0, err

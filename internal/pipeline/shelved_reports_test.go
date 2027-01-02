@@ -554,8 +554,8 @@ func TestOldOrWithdrawnVulnerabilityDoesNotStartAgain(t *testing.T) {
 }
 
 // The places of a check are for requests and model calls. On 2 January 2027 old
-// reports that were set aside last took them for most of an hour, while a fresh
-// one with the highest score waited behind them.
+// reports that were set aside last took them, while a fresh one with the highest
+// score waited behind them.
 func TestReportThatCostsNothingTakesNoPlace(t *testing.T) {
 	f := newShelvedFixture(t) // set aside 47 hours ago
 	now := time.Now()

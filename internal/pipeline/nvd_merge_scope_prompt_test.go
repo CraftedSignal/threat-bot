@@ -99,13 +99,13 @@ func TestExistingNVDMergeHoldDoesNotBuyNewCheck(t *testing.T) {
 	}
 }
 
-// pinnedPolicyKey is the processing policy with the default Config. A change
+// pinnedPolicyDigest is the processing policy with the default Config. A change
 // of a prompt, a schema or a model that it covers makes every item in progress
 // start again. Change it on purpose only, and say so in the changelog.
-const pinnedPolicyKey = "41ca8d1d118038742a2150f6b7e2b4a3ec9693ab2854585116f6535d53b2dc9f"
+const pinnedPolicyDigest = "41ca8d1d118038742a2150f6b7e2b4a3ec9693ab2854585116f6535d53b2dc9f"
 
 func TestNVDMergePromptKeepsLegacyProcessingPolicyKey(t *testing.T) {
-	if got := New(Config{}).processingPolicyKey(); got != pinnedPolicyKey {
+	if got := New(Config{}).processingPolicyKey(); got != pinnedPolicyDigest {
 		t.Fatalf("existing checkpoints would be invalidated: got %s", got)
 	}
 }

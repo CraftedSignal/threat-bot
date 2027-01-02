@@ -164,11 +164,11 @@ func TestExistingNVDAssemblyCheckpointResumesGrounding(t *testing.T) {
 		return errors.New("test grounding outage")
 	}}
 	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
-	if p.processingPolicyKey() != pinnedPolicyKey {
+	if p.processingPolicyKey() != pinnedPolicyDigest {
 		t.Fatal("existing policy identity changed")
 	}
 	item := scraper.RawItem{SourceID: "nvd:CVE-2026-137274", Source: "nvd", Title: "CVE-2026-137274", Content: strings.Repeat("Authenticated Windows process access. ", 40), Enriched: true}
-	state := processingCandidate{Item: item, BriefYAML: validWindowsPathBriefYAML, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyKey, EvidenceKey: p.processingKey(item)}
+	state := processingCandidate{Item: item, BriefYAML: validWindowsPathBriefYAML, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyDigest, EvidenceKey: p.processingKey(item)}
 	payload, err := yaml.Marshal(state)
 	if err != nil {
 		t.Fatal(err)

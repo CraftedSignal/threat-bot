@@ -39,11 +39,11 @@ func TestPreviouslyAcceptedSploitusCheckpointIsCheckedAgain(t *testing.T) {
 		return stop
 	}}
 	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
-	if p.processingPolicyKey() != pinnedPolicyKey {
+	if p.processingPolicyKey() != pinnedPolicyDigest {
 		t.Fatal("existing policy identity changed")
 	}
 	brief := strings.Replace(validWindowsPathBriefYAML, "title: Windows Path Detection", "title: CVE-2024-38355 Windows Path Detection", 1) + "\naffected_products: [Example]\nhas_poc: true\n"
-	state := processingCandidate{Item: item, BriefYAML: brief, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyKey, EvidenceKey: p.processingKey(item), GroundingFindingPolicy: groundingFindingPolicyVersion}
+	state := processingCandidate{Item: item, BriefYAML: brief, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyDigest, EvidenceKey: p.processingKey(item), GroundingFindingPolicy: groundingFindingPolicyVersion}
 	payload, err := yaml.Marshal(state)
 	if err != nil {
 		t.Fatal(err)

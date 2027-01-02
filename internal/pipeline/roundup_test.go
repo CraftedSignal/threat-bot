@@ -354,7 +354,7 @@ func TestRoundupMergeBypassRejectsNonAuthoritativeMetadata(t *testing.T) {
 		AffectedProducts: []string{"Roblox", "Discord", "Windows"},
 		IOCs:             []ExtractedIOC{{Type: "url", Value: "https://solthere.net/api/v1/redeem"}},
 	}
-	if p.handlePostExtractionDedup(context.Background(), item, extraction, nil) {
+	if checkPostExtraction(p, item, extraction) {
 		t.Fatal("non-authoritative update should not be consumed by the roundup merge path")
 	}
 

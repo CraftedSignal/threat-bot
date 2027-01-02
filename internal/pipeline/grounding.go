@@ -199,49 +199,8 @@ func normalizeForQuote(s string) string {
 // Malformed or cross-target findings defer through the normal bounded retry
 // path rather than being trusted as repair instructions or silently accepted.
 func validateMaterialOmission(issue groundingIssue, source, brief string) error {
-	source = materialOmissionSource(source)
-	quote, subject := normalizeForQuote(issue.SourceQuote), normalizeForQuote(issue.Subject)
-	if quote == "" || subject == "" || len(issue.SourceQuote) > 4000 {
-		return omissionEvidenceValidationError{"missing_or_overlong_quote_or_subject", "material omission requires a verbatim source quote with its target subject"}
-	}
-	doc := parseBriefFrontmatter(brief)
-	ids := groundingTargetCVEs(doc)
-	matched := false
-	if id := normalizeCVEID(issue.Subject); id != "" {
-		matched = ids[id]
-	} else {
-		for _, product := range yamlStringList(doc["affected_products"]) {
-			if scopeProductKey(product) == scopeProductKey(issue.Subject) {
-				matched = true
-				break
-			}
-		}
-	}
-	if !matched {
-		return omissionEvidenceValidationError{"subject_not_target", "material omission subject does not match the brief target"}
-	}
-	// Structured primary evidence carries identity/product outside its text
-	// value. Bind a complete verbatim field to that explicit scope rather than
-	// requiring the CVE identifier to be repeated inside an ordinary sentence.
-	scoped := materialQuoteInScopedFact(issue, source, doc)
-	var quotedFact cnaSourceFact
-	structuredQuote := json.Unmarshal([]byte(issue.SourceQuote), &quotedFact) == nil && quotedFact.CVEID != ""
-	// A URL identifies provenance, not a factual passage about the product.
-	// Do not let a product or CVE appearing only in a URL satisfy the subject
-	// check for prose (structured facts use their explicit scope instead).
-	proseQuote := groundingURLPattern.ReplaceAllString(issue.SourceQuote, "")
-	mentionsSubject := strings.Contains(normalizeForQuote(proseQuote), subject) || productNameLocation(proseQuote, issue.Subject) != nil
-	// A complete structured record carries a CVE even when its product is a
-	// neighbor. Its metadata must not bypass the explicit product binding.
-	if !scoped && (structuredQuote || !materialQuoteInProse(issue.SourceQuote, source) || !mentionsSubject) {
-		return omissionEvidenceValidationError{"quote_not_scoped_or_verbatim", "material omission requires a verbatim source quote with its target subject"}
-	}
-	for _, id := range sourceCVEPattern.FindAllString(issue.SourceQuote, -1) {
-		if !ids[strings.ToUpper(id)] {
-			return omissionEvidenceValidationError{"quote_other_cve", "material omission quote belongs to another CVE"}
-		}
-	}
-	return nil
+	scope := newOmissionScope(source, brief)
+	return scope.check(scope.quote(issue.SourceQuote), newOmissionSubject(issue.Subject))
 }
 
 // The generated primary supplement mixes retained CNA facts with provenance
@@ -272,68 +231,6 @@ func materialOmissionSource(source string) string {
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
-}
-
-// Structured record bodies cannot serve as ordinary prose: that would bypass
-// their CVE/product binding or accept a partial decoded field. Keep records as
-// attribution boundaries so excluding them cannot splice disconnected prose.
-func materialQuoteInProse(quote, source string) bool {
-	quote = normalizeForQuote(quote)
-	var prose strings.Builder
-	for _, line := range strings.Split(source, "\n") {
-		var fact cnaSourceFact
-		if json.Unmarshal([]byte(line), &fact) == nil && fact.CVEID != "" {
-			if strings.Contains(normalizeForQuote(prose.String()), quote) {
-				return true
-			}
-			prose.Reset()
-			continue
-		}
-		prose.WriteString(line)
-		prose.WriteByte('\n')
-	}
-	return strings.Contains(normalizeForQuote(prose.String()), quote)
-}
-
-func materialQuoteInScopedFact(issue groundingIssue, source string, doc map[string]any) bool {
-	ids := groundingTargetCVEs(doc)
-	subjectID := normalizeCVEID(issue.Subject)
-	products := yamlStringList(doc["affected_products"])
-	for _, line := range strings.Split(source, "\n") {
-		var fact cnaSourceFact
-		if json.Unmarshal([]byte(line), &fact) != nil || !ids[fact.CVEID] {
-			continue
-		}
-		quote := normalizeForQuote(issue.SourceQuote)
-		if normalizeForQuote(fact.Text) != quote && normalizeForQuote(line) != quote {
-			continue
-		}
-		switch fact.Kind {
-		case "affected", "solution", "workaround", "metric", "description":
-		default:
-			continue
-		}
-		if subjectID != "" {
-			if fact.CVEID != subjectID {
-				continue
-			}
-		} else if scopeProductKey(fact.Product) != scopeProductKey(issue.Subject) {
-			continue
-		}
-		if len(products) > 0 {
-			productMatch := false
-			for _, product := range products {
-				if fact.Product != "" && scopeProductKey(fact.Product) == scopeProductKey(product) || fact.Product == "" && productNameLocation(fact.Text, product) != nil {
-					productMatch = true
-				}
-			}
-			if !productMatch {
-				continue
-			}
-		}
-		return true
-	}
-	return false
 }
 
 // Check compares the brief YAML against the original source content and

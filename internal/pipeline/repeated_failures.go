@@ -15,6 +15,7 @@ const (
 	publicationRecovery = "publication recovery"
 	heldHuntLeads       = "held hunt leads"
 	correlation         = "correlation"
+	ruleWriting         = "rule writing"
 	itemPrefix          = "item:"
 )
 

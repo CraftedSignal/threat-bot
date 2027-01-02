@@ -214,11 +214,13 @@ func getSourceAuthority(source string) int {
 type Deduplicator struct {
 	db     *storage.DB
 	logger *slog.Logger
+	facts  *briefFactsCache
+	read   map[string]*storedBrief // what one decision has read; nil outside of one
 }
 
 // NewDeduplicator creates a Deduplicator backed by the given DB.
 func NewDeduplicator(db *storage.DB, logger *slog.Logger) *Deduplicator {
-	return &Deduplicator{db: db, logger: logger}
+	return &Deduplicator{db: db, logger: logger, facts: &briefFactsCache{limit: maxKnownBriefs}}
 }
 
 // activeEntries removes index rows that can no longer lead to a live draft.
@@ -226,24 +228,16 @@ func NewDeduplicator(db *storage.DB, logger *slog.Logger) *Deduplicator {
 // stale rows can remain after older retirement paths or interrupted repairs.
 func (d *Deduplicator) activeEntries(entries []storage.ContentIndexEntry) []storage.ContentIndexEntry {
 	active := entries[:0]
-	status := make(map[string]bool, len(entries))
 	for _, entry := range entries {
-		if entry.DraftID == "" {
-			active = append(active, entry)
-			continue
+		// Historical/test indexes may intentionally have no draft row and
+		// still provide CVE overlap evidence. Only a known rejected owner is
+		// categorically ineligible as a dedup or merge target.
+		if entry.DraftID != "" {
+			if brief := d.stored(entry.DraftID); brief.draft != nil && !brief.live() {
+				continue
+			}
 		}
-		eligible, checked := status[entry.DraftID]
-		if !checked {
-			draft, err := d.db.GetDraft(entry.DraftID)
-			// Historical/test indexes may intentionally have no draft row and
-			// still provide CVE overlap evidence. Only a known rejected owner is
-			// categorically ineligible as a dedup or merge target.
-			eligible = err != nil || draft == nil || draft.Status != storage.StatusRejected
-			status[entry.DraftID] = eligible
-		}
-		if eligible {
-			active = append(active, entry)
-		}
+		active = append(active, entry)
 	}
 	return active
 }
@@ -281,8 +275,8 @@ func (d *Deduplicator) citedEntries(entries []storage.ContentIndexEntry) []stora
 // as a corroboration note and still indexes the item. It returns nil when the
 // draft cannot be read or cites no URL.
 func (d *Deduplicator) draftCitedURLHashes(draftID string) map[string]bool {
-	draft, err := d.db.GetDraft(draftID)
-	if err != nil || draft == nil {
+	draft := d.stored(draftID).draft
+	if draft == nil {
 		return nil
 	}
 	var fm map[string]any
@@ -332,11 +326,11 @@ func (d *Deduplicator) draftMatchesCVEs(draftID string, cves []string, chains []
 	if draftID == "" || len(cves) == 0 {
 		return true
 	}
-	draft, err := d.db.GetDraft(draftID)
-	if err != nil || draft == nil {
+	brief := d.stored(draftID)
+	if brief.draft == nil {
 		return true
 	}
-	return cvesOverlap(briefCVEIDs(parseBriefFrontmatter(draft.BriefYAML)), cves, cveChains(chains))
+	return cvesOverlap(d.factsOf(brief).cves, cves, cveChains(chains))
 }
 
 // reportCVEs returns the CVEs a report names: those the item asserts as its
@@ -457,6 +451,7 @@ func (d *Deduplicator) CheckPreExtraction(item scraper.RawItem) (DedupDecision, 
 
 // Prefetch needs the same decision without applying the corroboration boost.
 func (d *Deduplicator) checkPreExtraction(item scraper.RawItem, corroborate bool) (DedupDecision, []string, []storage.ContentIndexEntry) {
+	d = d.oneDecision()
 	if decision, entries, ok := d.sourceRevisionMatch(item); ok {
 		return decision, subjectCVEs(item), entries
 	}
@@ -649,12 +644,20 @@ func (d *Deduplicator) isDraftThin(draftID string) bool {
 	if draftID == "" {
 		return false
 	}
-	draft, err := d.db.GetDraft(draftID)
-	if err != nil || draft == nil || draft.Status == storage.StatusRejected {
+	brief := d.stored(draftID)
+	if !brief.live() {
 		return false
 	}
+	if brief.thin == nil {
+		thin := isBriefThin(brief.draft.BriefYAML)
+		brief.thin = &thin
+	}
+	return *brief.thin
+}
+
+func isBriefThin(briefYAML string) bool {
 	var fm map[string]any
-	if err := yaml.Unmarshal([]byte(draft.BriefYAML), &fm); err != nil {
+	if err := yaml.Unmarshal([]byte(briefYAML), &fm); err != nil {
 		return false
 	}
 	if len(publicationQualityIssues(fm)) > 0 || lacksDetectionCoverage(fm) {
@@ -672,11 +675,8 @@ func (d *Deduplicator) isProductDraft(draftID string) bool {
 	if draftID == "" {
 		return false
 	}
-	draft, err := d.db.GetDraft(draftID)
-	if err != nil || draft == nil || draft.Status == storage.StatusRejected {
-		return false
-	}
-	return briefType(draft.BriefYAML) == "product"
+	brief := d.stored(draftID)
+	return brief.live() && d.factsOf(brief).kind == "product"
 }
 
 // evaluateCVEOverlap uses heuristic scoring to decide if an item about an
@@ -738,6 +738,7 @@ func (d *Deduplicator) evaluateCVEOverlap(item scraper.RawItem, cve string, entr
 // vulnerability target with an already-indexed brief. The fallbacks never
 // match a draft about a different CVE (cve_identity.go).
 func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *ExtractionResult) (DedupDecision, []storage.ContentIndexEntry) {
+	d = d.oneDecision()
 	if decision, entries, ok := d.sourceRevisionMatch(item); ok {
 		return decision, entries
 	}
@@ -972,10 +973,10 @@ func firstNonPlaceholder(items []string) string {
 // and detection coverage) merge with each other; patch-cycle roundups and
 // campaign umbrellas stay separate.
 func briefType(briefYAML string) string {
-	var fm map[string]any
-	if err := yaml.Unmarshal([]byte(briefYAML), &fm); err != nil {
-		return "other"
-	}
+	return briefKind(parseBriefFrontmatter(briefYAML))
+}
+
+func briefKind(fm map[string]any) string {
 	for _, t := range yamlStringList(fm["tags"]) {
 		switch strings.ToLower(strings.TrimSpace(t)) {
 		case "roundup":

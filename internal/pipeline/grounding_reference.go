@@ -24,25 +24,36 @@ type scopedGroundingEvidence struct {
 // facts can still use the existing fully validated verbatim-quote path.
 const maxOmissionReferenceBytes = 6000
 
+// maxOmissionQuote bounds one quoted passage, in bytes.
+const maxOmissionQuote = 4000
+
 var evidenceSentenceEnd = regexp.MustCompile(`[.!?](?:[ \t]+|$)`)
 
 func scopedOmissionEvidence(source, brief string) []scopedGroundingEvidence {
-	source = materialOmissionSource(source)
-	subjects := materialOmissionSubjects(brief)
+	scope := newOmissionScope(source, brief)
+	names := materialOmissionSubjects(brief)
+	subjects := make([]omissionSubject, len(names))
+	for i, name := range names {
+		subjects[i] = newOmissionSubject(name)
+	}
 	refs := []scopedGroundingEvidence{}
 	seen := map[string]bool{}
 	referenceBytes := 2 // JSON array brackets
 	add := func(quote string) {
 		quote = strings.TrimSpace(quote)
 		key := normalizeForQuote(quote)
-		if key == "" || seen[key] || len(quote) > 4000 {
+		if key == "" || seen[key] || len(quote) > maxOmissionQuote {
 			return
 		}
 		seen[key] = true
+		evidence := scope.quote(quote)
+		if evidence.otherCVE {
+			return // it is no evidence for any subject
+		}
 		var eligible []string
-		for _, subject := range subjects {
-			if validateMaterialOmission(groundingIssue{Subject: subject, SourceQuote: quote}, source, brief) == nil {
-				eligible = append(eligible, subject)
+		for i, subject := range subjects {
+			if scope.check(evidence, subject) == nil {
+				eligible = append(eligible, names[i])
 			}
 		}
 		if len(eligible) > 0 {
@@ -56,7 +67,7 @@ func scopedOmissionEvidence(source, brief string) []scopedGroundingEvidence {
 			refs = append(refs, ref)
 		}
 	}
-	for _, line := range strings.Split(source, "\n") {
+	for _, line := range strings.Split(scope.source, "\n") {
 		var fact cnaSourceFact
 		if json.Unmarshal([]byte(line), &fact) == nil && fact.CVEID != "" {
 			// The decoded text alone can be identical across CVEs and may not
@@ -158,29 +169,25 @@ func resolveMaterialOmission(issue groundingIssue, source, brief string, refs []
 			return issue, omissionEvidenceValidationError{"unknown_reference", "material omission has an unknown source evidence reference"}
 		}
 	}
-	if err := validateMaterialOmission(issue, source, brief); err != nil {
+	scope, subject := newOmissionScope(source, brief), newOmissionSubject(issue.Subject)
+	quote := scope.quote(issue.SourceQuote)
+	if err := scope.check(quote, subject); err != nil {
 		return issue, err
 	}
-	eligibleSource := materialOmissionSource(source)
-	var fullRecord cnaSourceFact
-	if issue.SourceEvidenceID != "" || json.Unmarshal([]byte(issue.SourceQuote), &fullRecord) == nil && fullRecord.CVEID != "" || materialQuoteInProse(issue.SourceQuote, eligibleSource) {
+	if issue.SourceEvidenceID != "" || quote.structured || quote.inProse {
 		return issue, nil
 	}
 	// Decoded text fields are accepted for provider fidelity, but they cannot
 	// discard the identity that made them eligible. Bind an unambiguous field
 	// back to its complete source record before forming a repair instruction.
-	quote := normalizeForQuote(issue.SourceQuote)
 	var scopedQuote string
 	seen := map[cnaSourceFact]bool{}
-	doc := parseBriefFrontmatter(brief)
-	for _, line := range strings.Split(eligibleSource, "\n") {
+	for _, line := range strings.Split(scope.source, "\n") {
 		var fact cnaSourceFact
-		if json.Unmarshal([]byte(line), &fact) != nil || fact.CVEID == "" || normalizeForQuote(fact.Text) != quote || seen[fact] {
+		if json.Unmarshal([]byte(line), &fact) != nil || fact.CVEID == "" || normalizeForQuote(fact.Text) != quote.text || seen[fact] {
 			continue
 		}
-		candidate := issue
-		candidate.SourceQuote = line
-		if !materialQuoteInScopedFact(candidate, eligibleSource, doc) {
+		if !scope.quote(line).recordedFor(subject) {
 			continue
 		}
 		seen[fact] = true

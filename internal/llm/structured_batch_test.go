@@ -92,6 +92,44 @@ func TestStructuredBatchGroupsCallsAndReplaysAfterReleaseAndRestart(t *testing.T
 	}
 }
 
+// The provider reads the input of a job as one table, so each request gets the
+// answer fields of all the others. With those of a brief on top, the format of
+// the rules was refused.
+func TestStructuredBatchJobHoldsOneAnswerFormat(t *testing.T) {
+	api := &fakeBatchAPI{states: []string{jobSucceeded}}
+	var jobs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.ServeHTTP(w, r)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batchPredictionJobs") {
+			jobs = append(jobs, string(api.uploadBody))
+		}
+	}))
+	defer server.Close()
+	store := &combinedMemoryStore{memoryCacheStore: memoryCacheStore{values: map[string]string{}}, memoryJobs: memoryJobs{jobs: map[string]string{}}}
+	client := newPrefetchClient(&structuredCacheClient{}, reviewTestBatch(server, store), 100, quietLogger()).WithCache("gemini-test", store)
+	ctx, session := WithStructuredBatch(context.Background())
+	type otherReply struct {
+		Title string `json:"title"`
+	}
+	for i, schema := range []*Schema{MustSchemaOf[structuredBatchReply](), MustSchemaOf[otherReply](), MustSchemaOf[structuredBatchReply](), MustSchemaOf[otherReply]()} {
+		callctx := WithBatchScope(WithCallMetadata(ctx, CallMetadata{Stage: "grounding"}), "round-1")
+		var out map[string]any
+		var pending *PendingBatchError
+		if err := client.GenerateStructured(callctx, fmt.Sprint("request ", i), "system", schema, &out); !errors.As(err, &pending) {
+			t.Fatal(err)
+		}
+	}
+	session.Flush(ctx, nil)
+	if len(jobs) != 2 {
+		t.Fatalf("%d jobs for two answer formats with two requests each", len(jobs))
+	}
+	for _, job := range jobs {
+		if strings.Count(job, `"request"`) != 2 || strings.Contains(job, `"title"`) == strings.Contains(job, `"answer"`) {
+			t.Errorf("a job mixes answer formats:\n%s", job)
+		}
+	}
+}
+
 func TestStructuredBatchRetainsTypedTerminalArtifactsAndLargeAnswers(t *testing.T) {
 	req := Request{Prompt: "check", JSON: true, Structured: true, Schema: MustSchemaOf[structuredBatchReply](), Scope: "round"}
 	for _, tc := range []struct {

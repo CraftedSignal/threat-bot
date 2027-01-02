@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -269,5 +270,76 @@ func TestServicePublisherDropsRejectedQueuedDraftBeforeGit(t *testing.T) {
 	}
 	if len(rows) != 0 || draft.Status != storage.StatusRejected || claim.Status == "published" {
 		t.Fatalf("rejection not preserved: rows=%d draft=%s claim=%s", len(rows), draft.Status, claim.Status)
+	}
+}
+
+type publicBriefs struct {
+	cves map[string][]string
+	err  error
+}
+
+func (p publicBriefs) PublishedBriefs() (map[string][]string, error) { return p.cves, p.err }
+
+// Updates published waiting drafts without finishing them, so their public
+// briefs counted as missing. Ways the repair can go wrong, each checked below:
+//   - a public brief's draft still waits afterwards (the defect);
+//   - a draft that is held and not public gets approved;
+//   - a draft that names a CVE its public brief lacks hides the missing CVE;
+//   - a refused update of a public brief leaves the operator's list;
+//   - a rejected draft comes back;
+//   - an unreadable feed approves anything or hides the failure.
+func TestDraftsOfPublicBriefsAreFinished(t *testing.T) {
+	db, _ := publicationStateDB(t)
+	defer db.Close()
+	ids := []string{"public", "extended", "held", "refused-update", "rejected"}
+	for _, id := range ids {
+		if err := db.CreateDraft(&storage.Draft{ID: id, Status: storage.StatusPending, BriefYAML: "id: brief-" + id + "\ncves: [CVE-2026-1001, {id: cve-2026-1002}]", CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.UpdateDraftStatus("rejected", storage.StatusRejected, "duplicate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateDraftStatus("refused-update", storage.StatusApproved, ""); err != nil {
+		t.Fatal(err)
+	}
+	const refused = "id: brief-refused-update\ntitle: changed"
+	if err := db.UpdateDraftYAMLWithPublication("refused-update", refused, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.HoldPublicationIntent("refused-update", refused, "a check refused it"); err != nil {
+		t.Fatal(err)
+	}
+	statuses := func() map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for _, id := range append([]string{"draft-one"}, ids...) {
+			d, err := db.GetDraft(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[id] = d.Status
+		}
+		return out
+	}
+	before := statuses()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := finishPublishedDrafts(db, publicBriefs{err: errors.New("feed unavailable")}, logger); err == nil {
+		t.Fatal("an unreadable feed was reported as success")
+	}
+	if got := statuses(); !maps.Equal(got, before) {
+		t.Fatalf("an unreadable feed changed drafts: %v", got)
+	}
+	both := []string{"CVE-2026-1002", "CVE-2026-1001", "CVE-2026-1003"}
+	public := publicBriefs{cves: map[string][]string{"brief-public": both, "brief-extended": {"CVE-2026-1001"}, "brief-refused-update": both, "brief-rejected": both}}
+	want := maps.Clone(before)
+	want["public"] = storage.StatusApproved
+	for range 2 {
+		if err := finishPublishedDrafts(db, public, logger); err != nil {
+			t.Fatal(err)
+		}
+		if got := statuses(); !maps.Equal(got, want) {
+			t.Fatalf("drafts after the repair: %v, want %v", got, want)
+		}
 	}
 }

@@ -537,12 +537,14 @@ func (p *Pipeline) routeExtractedDuplicate(ctx context.Context, state processing
 	// vendor+product+class fingerprint fallback. On a skip, append the
 	// new source URL to the original draft's notes so the canonical
 	// brief still records that this source corroborated it.
+	var postDecision DedupDecision
+	var postEntries []storage.ContentIndexEntry
 	if extraction != nil && dedupDecision == DedupNew {
-		postDecision, postEntries := p.dedup.CheckPostExtraction(item, extraction)
+		postDecision, postEntries = p.dedup.CheckPostExtraction(item, extraction)
 		rebuildDraftID = p.draftRebuildTarget(item, postDecision, postEntries)
 	}
 	if extraction != nil && dedupDecision == DedupNew && rebuildDraftID == "" {
-		handled := p.handlePostExtractionDedup(ctx, item, extraction, preCVEs)
+		handled := p.handlePostExtractionDedup(ctx, item, extraction, preCVEs, postDecision, postEntries)
 		if err := ctx.Err(); err != nil {
 			return rebuildDraftID, true, err
 		}

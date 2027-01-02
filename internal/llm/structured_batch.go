@@ -506,6 +506,7 @@ func (c *PrefetchClient) runStructuredBatch(ctx context.Context, reqs []Request,
 	// their answer maps before binding an artifact to its logical request key.
 	type group struct {
 		reference string
+		format    string
 		requests  []Request
 		wireKeys  map[string]bool
 	}
@@ -526,13 +527,19 @@ func (c *PrefetchClient) runStructuredBatch(ctx context.Context, reqs []Request,
 		}
 		index, ok := groupIndex[ref]
 		wireKey := requestKey(req.vertexRequest())
+		format, _ := json.Marshal(req.Schema)
 		if ref == "" {
 			// Two authorized attempts can have identical prompts and schemas.
 			// The provider echoes no logical scope, so their independent samples
 			// must occupy different jobs rather than share an arbitrary first row.
+			//
+			// The provider also reads the input of a job as one table: each
+			// request gets the answer fields of all the others. Those of a brief
+			// made the format of the rules too large, and every request for rules
+			// in such a job was refused. So a job holds one answer format.
 			ok = false
 			for i := range groups {
-				if groups[i].reference == "" && !groups[i].wireKeys[wireKey] {
+				if groups[i].reference == "" && groups[i].format == string(format) && !groups[i].wireKeys[wireKey] {
 					index, ok = i, true
 					break
 				}
@@ -541,7 +548,7 @@ func (c *PrefetchClient) runStructuredBatch(ctx context.Context, reqs []Request,
 		if !ok {
 			index = len(groups)
 			groupIndex[ref] = index
-			groups = append(groups, group{reference: ref, wireKeys: map[string]bool{}})
+			groups = append(groups, group{reference: ref, format: string(format), wireKeys: map[string]bool{}})
 		}
 		groups[index].requests = append(groups[index].requests, req)
 		groups[index].wireKeys[wireKey] = true

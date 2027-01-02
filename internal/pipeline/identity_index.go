@@ -50,19 +50,10 @@ func (p *Pipeline) ensureUniqueDraftIdentity(briefYAML string, item scraper.RawI
 		if rowErr != nil {
 			return "", rowErr
 		}
-		var identity struct {
-			ID   string `yaml:"id"`
-			Slug string `yaml:"slug"`
-		}
-		if yaml.Unmarshal([]byte(draft.BriefYAML), &identity) != nil {
-			continue
-		}
-		if existingID := strings.TrimSpace(identity.ID); existingID != "" {
-			usedIDs[existingID] = struct{}{}
-		}
-		if existingSlug := strings.ToLower(strings.TrimSpace(identity.Slug)); existingSlug != "" {
-			usedSlugs[existingSlug] = struct{}{}
-		}
+		// An empty ID or slug is never looked up.
+		facts := p.dedup.facts.of(draft)
+		usedIDs[facts.id] = struct{}{}
+		usedSlugs[facts.slug] = struct{}{}
 	}
 	_, idCollision := usedIDs[id]
 	_, slugCollision := usedSlugs[slug]

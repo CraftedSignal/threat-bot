@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,11 +23,11 @@ func (p *Pipeline) processStructuredBatchWork(ctx context.Context, work []scrape
 	return w.resume(ctx, flush)
 }
 
-func structuredWaveCandidate(t *testing.T, p *Pipeline, id, product string) scraper.RawItem {
+func structuredWaveCandidate(t *testing.T, p *Pipeline, id, product string, cves ...string) scraper.RawItem {
 	t.Helper()
-	item := scraper.RawItem{SourceID: id, Source: "cisa", Title: product + " security notice", URL: "https://source.example/" + id,
+	item := scraper.RawItem{SourceID: id, Source: "cisa", Title: strings.TrimSpace(strings.Join(cves, " ") + " " + product + " security notice"), URL: "https://source.example/" + id,
 		Content: strings.Repeat(product+" has a documented security configuration issue. ", 5), Enriched: true}
-	state := processingCandidate{Item: item, Score: 5, Confidence: .9, Extraction: &ExtractionResult{AffectedProducts: []string{product}}, BriefYAML: fmt.Sprintf(`id: %s
+	state := processingCandidate{Item: item, Score: 5, Confidence: .9, Extraction: &ExtractionResult{CVEs: cves, AffectedProducts: []string{product}}, BriefYAML: fmt.Sprintf(`id: %s
 slug: %s
 title: %s security notice
 summary: %s has a documented security configuration issue.
@@ -217,6 +218,95 @@ func TestStructuredBatchKeepsEarlierOverlappingCandidateFirst(t *testing.T) {
 		if seen, err := db.HasSeen(item.SourceID); err != nil || seen {
 			t.Fatalf("pending predecessor or successor consumed: %s %v", item.SourceID, err)
 		}
+	}
+}
+
+// Reports about different CVEs of one product never join, so none of them has to
+// wait for another: a browser or kernel release brings dozens, and when they
+// took turns the last ones waited for more than a week. A report that names no
+// CVE may turn out to be about any of them.
+func TestStructuredBatchProductHoldsBackOnlyReportsThatCouldJoin(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		first, later []string
+		want         []string
+	}{
+		{"different CVEs", []string{"CVE-2026-5001"}, []string{"CVE-2026-5002"}, []string{"first", "later"}},
+		{"later names none", []string{"CVE-2026-5001"}, nil, []string{"first"}},
+		{"first names none", nil, []string{"CVE-2026-5002"}, []string{"first"}},
+		{"one CVE in common", []string{"CVE-2026-5001", "CVE-2026-5002"}, []string{"CVE-2026-5002"}, []string{"first"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := mustOpenTestDB(t)
+			defer db.Close()
+			var queued []string
+			client := referenceTestLLM{respond: func(ctx context.Context, _ string, _ string, _ *llm.Schema, _ any) error {
+				queued = append(queued, llm.CallMetadataFromContext(ctx).SourceID)
+				return &llm.PendingBatchError{Keys: []string{"reserved-check"}}
+			}}
+			p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
+			items := []scraper.RawItem{structuredWaveCandidate(t, p, "first", "Harbor", test.first...), structuredWaveCandidate(t, p, "later", "Harbor", test.later...)}
+			ctx, _ := llm.WithStructuredBatch(context.Background())
+			published := 0
+			if err := p.processStructuredBatchWork(ctx, items, &published, func(context.Context, func(llm.Request) bool) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(queued, test.want) {
+				t.Fatalf("sent to the model: %v, want %v", queued, test.want)
+			}
+		})
+	}
+}
+
+// The queue serves a due retry once. An item that only waited behind another one
+// has not used its turn: without a new due time it would wait until the whole
+// queue has been round.
+func TestDueRetryPutBackBehindAnotherItemStaysDue(t *testing.T) {
+	db := mustOpenTestDB(t)
+	defer db.Close()
+	client := referenceTestLLM{respond: func(context.Context, string, string, *llm.Schema, any) error {
+		return &llm.PendingBatchError{Keys: []string{"reserved-check"}}
+	}}
+	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
+	items := []scraper.RawItem{structuredWaveCandidate(t, p, "first", "Harbor"), structuredWaveCandidate(t, p, "later", "Harbor")}
+	saved, err := db.GetProcessingCheckpoint("later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := *saved
+	due.RetryAt = time.Now().Add(-time.Hour)
+	if ok, err := db.ReplaceProcessingCheckpointIfUnchanged(*saved, due); err != nil || !ok {
+		t.Fatalf("saving the due retry: %v %v", ok, err)
+	}
+	waiting := slices.Clone(items)
+	for i := range 8 {
+		waiting = append(waiting, scraper.RawItem{SourceID: fmt.Sprintf("other-%d", i), Source: "cisa", Title: "Other notice", Content: "Waiting for its turn."})
+	}
+	if err := p.retainBatchItems(waiting); err != nil {
+		t.Fatal(err)
+	}
+	served := func() []string {
+		t.Helper()
+		time.Sleep(2 * time.Millisecond) // Due times have millisecond precision.
+		candidates, err := db.NextIngestionCandidates(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, c := range candidates {
+			ids = append(ids, c.SourceID)
+		}
+		return ids
+	}
+	if ids := served(); !slices.Contains(ids, "first") || !slices.Contains(ids, "later") {
+		t.Fatalf("first delivery: %v", ids)
+	}
+	published := 0
+	if err := p.processBatchChunk(context.Background(), items, &published); err != nil {
+		t.Fatal(err)
+	}
+	if ids := served(); !slices.Contains(ids, "later") {
+		t.Fatalf("the item lost its turn; next delivery: %v", ids)
 	}
 }
 

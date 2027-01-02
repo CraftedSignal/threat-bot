@@ -591,11 +591,11 @@ func (p *Pipeline) processBatchChunkWithBlocks(ctx context.Context, chunk []scra
 		}
 		defer func() { *blocks = structuredWork.blocked }()
 	}
+	// Keep same-chunk waves immediately eligible. Only outstanding work
+	// receives a due marker when the parent leaves, including on shutdown.
 	defer func() {
-		// Keep same-chunk waves immediately eligible. Only outstanding work
-		// receives a due marker when the parent leaves, including on shutdown.
-		for _, cp := range structuredWork.scheduling {
-			resultErr = errors.Join(resultErr, p.schedulePendingCheckpoint(cp))
+		if err := structuredWork.schedule(); err != nil {
+			resultErr = errors.Join(resultErr, err)
 		}
 	}()
 	for phase, work := range [][]scraper.RawItem{ready, chunk} {

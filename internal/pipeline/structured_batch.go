@@ -34,10 +34,28 @@ type structuredBatchWork struct {
 	// Retain every observed pending snapshot until chunk exit, including when
 	// a later wave is interrupted. CAS ignores completed or replaced work.
 	scheduling map[string]storage.ProcessingCheckpoint
+	// Items put back behind an unfinished one, with the checkpoint they wait on.
+	putBack map[string]structuredBatchSnapshot
 }
 
 func newStructuredBatchWork(p *Pipeline, published *int) *structuredBatchWork {
-	return &structuredBatchWork{p: p, published: published, blocked: map[string]bool{}, snapshots: map[string]structuredBatchSnapshot{}, scheduling: map[string]storage.ProcessingCheckpoint{}}
+	return &structuredBatchWork{p: p, published: published, blocked: map[string]bool{}, snapshots: map[string]structuredBatchSnapshot{}, scheduling: map[string]storage.ProcessingCheckpoint{}, putBack: map[string]structuredBatchSnapshot{}}
+}
+
+// schedule keeps unfinished work due for the next pass when the parent leaves,
+// including on shutdown. An item that was put back has not used its turn: the
+// queue serves a due retry once, and would serve it again only after everything
+// else that waits.
+func (w *structuredBatchWork) schedule() error {
+	var errs []error
+	for _, cp := range w.scheduling {
+		errs = append(errs, w.p.schedulePendingCheckpoint(cp))
+	}
+	for _, waiting := range w.putBack {
+		_, err := w.p.db.RearmProcessingCheckpointAfterDelivery(waiting.checkpoint, waiting.item.ContentRevision(), pendingCheckpointRetryAt())
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawItem) error {
@@ -49,28 +67,28 @@ func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawIt
 			return err
 		}
 		var extraction *ExtractionResult
-		if cp, err := w.p.db.GetProcessingCheckpoint(item.SourceID); err != nil {
+		cp, err := w.p.db.GetProcessingCheckpoint(item.SourceID)
+		if err != nil {
 			return err
-		} else if cp != nil {
+		}
+		if cp != nil {
 			var state processingCandidate
 			if yaml.Unmarshal([]byte(cp.Payload), &state) == nil {
 				extraction = state.Extraction
 			}
 		}
-		identity := batchIdentity(item, extraction)
-		blocked := false
-		for key := range identity {
-			blocked = blocked || w.blocked[key]
-		}
-		if blocked {
+		identity := newBatchIdentity(item, extraction)
+		if identity.blockedBy(w.blocked) {
 			w.pending = append(w.pending, item)
-			// Carry the union forward: a later source may bridge two incidents.
-			for key := range identity {
-				w.blocked[key] = true
+			if cp != nil {
+				w.putBack[item.SourceID] = structuredBatchSnapshot{item, *cp}
 			}
+			// Carry the union forward: a later source may bridge two incidents.
+			identity.block(w.blocked)
 			continue
 		}
-		err := w.p.processItem(ctx, item)
+		delete(w.putBack, item.SourceID)
+		err = w.p.processItem(ctx, item)
 		// Boolean merge-routing helpers retain operational deferrals rather
 		// than return them. Their explicit checkpoint suspension still blocks
 		// later overlapping candidates and participates in the grouped flush.
@@ -101,14 +119,10 @@ func (w *structuredBatchWork) process(ctx context.Context, items []scraper.RawIt
 				}
 				var state processingCandidate
 				if yaml.Unmarshal([]byte(cp.Payload), &state) == nil {
-					for key := range batchIdentity(state.Item, state.Extraction) {
-						identity[key] = true
-					}
+					newBatchIdentity(state.Item, state.Extraction).block(w.blocked)
 				}
 			}
-			for key := range identity {
-				w.blocked[key] = true
-			}
+			identity.block(w.blocked)
 			w.pending = append(w.pending, item)
 			w.p.recordItemProcessingError(item, err)
 			continue

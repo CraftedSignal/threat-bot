@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -160,10 +161,17 @@ func (p *Pipeline) batchItemReady(ctx context.Context, item scraper.RawItem) (re
 	return true, false, &result
 }
 
+// batchIdentity holds what an item has in common with other items about the same
+// incident. An item waits while an earlier one that it could join is unfinished.
+type batchIdentity struct {
+	holds    map[string]bool // keys this item blocks while it is unfinished
+	waitsFor map[string]bool // keys that make this item wait while they are blocked
+}
+
 // Preserve known source precedence. Unknown extraction can later reveal a
 // relationship, exactly as with today's typed pending path; normal current
 // dedup/merge runs again when that item is eventually consumed.
-func batchIdentity(item scraper.RawItem, extraction *ExtractionResult) map[string]bool {
+func newBatchIdentity(item scraper.RawItem, extraction *ExtractionResult) batchIdentity {
 	keys := map[string]bool{"source:" + item.SourceID: true}
 	if key := NormalizeTitleHash(item.Title); key != "" {
 		keys["title:"+key] = true
@@ -177,24 +185,47 @@ func batchIdentity(item scraper.RawItem, extraction *ExtractionResult) map[strin
 	for _, cve := range subjectCVEs(item) {
 		keys[cve] = true
 	}
-	if extraction != nil {
-		for _, cve := range extraction.CVEs {
+	if extraction == nil {
+		return batchIdentity{holds: keys, waitsFor: keys}
+	}
+	for _, cve := range extraction.CVEs {
+		keys[cve] = true
+	}
+	for _, chain := range extraction.ChainedCVEs {
+		for _, cve := range chain {
 			keys[cve] = true
 		}
-		for _, chain := range extraction.ChainedCVEs {
-			for _, cve := range chain {
-				keys[cve] = true
-			}
-		}
-		if key := ProductFingerprint(extraction.AffectedVendors, extraction.AffectedProducts); key != "" {
-			keys["product:"+key] = true
-		}
-		if key := ClaimKey(extraction); key != "" {
-			keys["claim:"+key] = true
+	}
+	if key := ClaimKey(extraction); key != "" {
+		keys["claim:"+key] = true
+	}
+	identity := batchIdentity{holds: keys, waitsFor: maps.Clone(keys)}
+	if key := ProductFingerprint(extraction.AffectedVendors, extraction.AffectedProducts); key != "" {
+		// Reports about different CVEs of one product never join
+		// (cve_identity.go). Only a report that names no CVE could join any of
+		// them. A browser or kernel release brings dozens of CVEs, and while
+		// each of them waited for the one before, some took more than a week.
+		identity.waitsFor["product:"+key] = true
+		if len(reportCVEs(item, extraction)) > 0 {
+			identity.holds["product-cve:"+key] = true
+		} else {
+			identity.holds["product:"+key] = true
+			identity.waitsFor["product-cve:"+key] = true
 		}
 	}
-	return keys
+	return identity
 }
+
+func (i batchIdentity) blockedBy(blocked map[string]bool) bool {
+	for key := range i.waitsFor {
+		if blocked[key] {
+			return true
+		}
+	}
+	return false
+}
+
+func (i batchIdentity) block(blocked map[string]bool) { maps.Copy(blocked, i.holds) }
 
 func (p *Pipeline) readyBatchItems(ctx context.Context, items []scraper.RawItem) (ready, waiting []scraper.RawItem) {
 	blocked := map[string]bool{}
@@ -219,23 +250,16 @@ func (p *Pipeline) readyBatchItems(ctx context.Context, items []scraper.RawItem)
 			}
 		}
 		refreshed, _ := p.refreshSourceEvidence(ctx, item)
-		identity := batchIdentity(refreshed, extraction)
-		if !terminal {
-			for key := range identity {
-				if blocked[key] {
-					available = false
-					break
-				}
-			}
+		identity := newBatchIdentity(refreshed, extraction)
+		if !terminal && identity.blockedBy(blocked) {
+			available = false
 		}
 		if available {
 			ready = append(ready, item)
 			continue
 		}
 		waiting = append(waiting, item)
-		for key := range identity {
-			blocked[key] = true
-		}
+		identity.block(blocked)
 	}
 	return ready, waiting
 }

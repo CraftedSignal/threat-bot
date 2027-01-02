@@ -221,10 +221,18 @@ func (p *Publisher) bufferBrief(brief BundleBrief) {
 }
 
 // ValidatePublication runs the full local publication contract without
-// buffering. Merge paths use it before changing an approved draft.
+// buffering. Merge paths use it before changing an approved draft. A brief that
+// the website would leave out fails too: it would count as published and appear
+// nowhere.
 func (p *Publisher) ValidatePublication(briefYAML string) error {
-	_, err := p.prepareBrief(briefYAML)
-	return err
+	brief, err := p.prepareBrief(briefYAML)
+	if err != nil {
+		return err
+	}
+	if err := suppressionReason(*brief); err != nil {
+		return fmt.Errorf("publication contract: %w", err)
+	}
+	return nil
 }
 
 func (p *Publisher) prepareBrief(briefYAML string) (*BundleBrief, error) {

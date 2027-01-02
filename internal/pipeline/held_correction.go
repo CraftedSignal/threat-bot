@@ -391,11 +391,9 @@ func (p *Pipeline) runHeldCandidate(ctx context.Context, o *heldCandidateOwner) 
 		if err != nil {
 			return o.terminal("malformed frozen editorial feedback", false)
 		}
-		body, err := p.assembleWithVerifiedEvidence(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "assembly"}), state.Item, state.Extraction, nil, feedback)
-		if err != nil {
+		if err := p.writeBrief(ctx, &state, feedback); err != nil {
 			return err
 		}
-		state.BriefYAML = body
 		state.Stage = "grounding"
 		if err := p.saveCandidate(key, state, time.Time{}); err != nil {
 			return err
@@ -539,11 +537,13 @@ func (p *Pipeline) heldCandidatePipeline(o *heldCandidateOwner) *Pipeline {
 	quality := *p.quality
 	quality.client = wrap(quality.client, "quality")
 	quality.fallbackClient = wrap(quality.fallbackClient, "quality-fallback")
+	reportWriter, rulesWriter := *p.reportWriter, *p.rulesWriter
+	reportWriter.client, rulesWriter.client = wrap(reportWriter.client, "report"), wrap(rulesWriter.client, "rules")
 	grounding := *p.grounding
 	grounding.llm = wrap(grounding.llm, "grounding")
 	grounding.repairLLM = wrap(grounding.repairLLM, "repair")
 	grounding.reviewLLM = wrap(grounding.reviewLLM, "review")
-	return &Pipeline{admission: p.admission, build: p.build, failures: p.failures, db: p.db, dedup: p.dedup, quality: &quality, extractor: NewThreatExtractor(wrap(p.extractor.client, "extraction")), llmClient: wrap(p.llmClient, "main"), assembler: NewBriefAssembler(wrap(p.assembler.client, "assembly")), validator: p.validator, iocVerifier: p.iocVerifier, cveVerifier: verifier, kev: p.kev, cveEnricher: NewCVEEnricher(verifier), grounding: &grounding, maxGroundingAttempts: p.maxGroundingAttempts, processingPolicy: p.processingPolicy, retryBackoff: p.retryBackoff, enricher: p.enricher, watchlist: p.getWatchlist(), publisher: p.publisher, sigmaIdx: p.sigmaIdx, logger: p.logger, sourceConfidence: p.sourceConfidence, sourceSignalThresholds: p.sourceSignalThresholds, autoPublish: p.autoPublish, now: p.now}
+	return &Pipeline{admission: p.admission, build: p.build, failures: p.failures, db: p.db, dedup: p.dedup, quality: &quality, extractor: NewThreatExtractor(wrap(p.extractor.client, "extraction")), llmClient: wrap(p.llmClient, "main"), assembler: NewBriefAssembler(wrap(p.assembler.client, "assembly")), reportWriter: &reportWriter, rulesWriter: &rulesWriter, deepThinking: p.deepThinking, validator: p.validator, iocVerifier: p.iocVerifier, cveVerifier: verifier, kev: p.kev, cveEnricher: NewCVEEnricher(verifier), grounding: &grounding, maxGroundingAttempts: p.maxGroundingAttempts, processingPolicy: p.processingPolicy, retryBackoff: p.retryBackoff, enricher: p.enricher, watchlist: p.getWatchlist(), publisher: p.publisher, sigmaIdx: p.sigmaIdx, logger: p.logger, sourceConfidence: p.sourceConfidence, sourceSignalThresholds: p.sourceSignalThresholds, autoPublish: p.autoPublish, now: p.now}
 }
 
 type heldNoNetwork struct{}

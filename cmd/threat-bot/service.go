@@ -76,6 +76,17 @@ func runScraper() {
 		fastLLMClient = llm.WithPaidAdmission(llmHealth.Wrap("fast", llmClients.FastModel, llmClients.Fast), admission)
 		llmChecks = append(llmChecks, llmCheck{Role: "fast", Model: llmClients.FastModel, Client: fastLLMClient})
 	}
+	// A writer without a client leaves its work to the primary model.
+	reportWriter := llmCheck{Role: "report", Model: llmClients.ReportModel, Client: llmClients.Report}
+	rulesWriter := llmCheck{Role: "rules", Model: llmClients.RulesModel, Client: llmClients.Rules}
+	var writers []*llmCheck
+	for _, w := range []*llmCheck{&reportWriter, &rulesWriter} {
+		if w.Client != nil {
+			w.Client = llm.WithPaidAdmission(llmHealth.Wrap(w.Role, w.Model, w.Client), admission)
+			llmChecks = append(llmChecks, *w)
+			writers = append(writers, w)
+		}
+	}
 	var repairLLMClient llm.Client
 	if llmClients.Repair != nil {
 		repairLLMClient = llm.WithPaidAdmission(llmHealth.Wrap("repair", llmClients.RepairModel, llmClients.Repair), admission)
@@ -85,8 +96,8 @@ func runScraper() {
 	if llmClients.GroundingReview != nil {
 		groundingReviewLLMClient = llm.WithPaidAdmission(llmHealth.Wrap(llm.GroundingReviewStage, llmClients.GroundingReviewModel, llmClients.GroundingReview), admission)
 		llmChecks = append(llmChecks, llmCheck{Role: llm.GroundingReviewStage, Model: llmClients.GroundingReviewModel, Client: groundingReviewLLMClient})
-		// Reviews stay online and cached. They never compete with or replace
-		// an unresolved paid primary request or change its durable identity.
+		// A review never competes with or replaces an unresolved paid primary
+		// request and does not change its durable identity.
 		groundingReviewLLMClient = llm.NewCachedClient(groundingReviewLLMClient, llmClients.GroundingReviewModel, db, logger)
 	}
 	smoke := newStartupSmoke(admission, llmChecks, logger)
@@ -95,6 +106,9 @@ func runScraper() {
 	llmClient = llm.NewCachedClient(llmClient, llmClients.PrimaryModel, db, logger)
 	if fastLLMClient != nil {
 		fastLLMClient = llm.NewCachedClient(fastLLMClient, llmClients.FastModel, db, logger)
+	}
+	for _, w := range writers {
+		w.Client = llm.NewCachedClient(w.Client, w.Model, db, logger)
 	}
 
 	// Put batch caches outside health monitoring: only actual online requests
@@ -109,6 +123,19 @@ func runScraper() {
 			fastLLMClient, err = withBatchPrefetch(cfg.LLM, llmClients.FastModel, fastLLMClient, logger, admission)
 			if err != nil {
 				logger.Error("creating fast batch client", "error", err)
+				os.Exit(1)
+			}
+		}
+		for _, w := range writers {
+			if w.Client, err = withBatchPrefetch(cfg.LLM, w.Model, w.Client, logger, admission); err != nil {
+				logger.Error("creating batch client", "role", w.Role, "error", err)
+				os.Exit(1)
+			}
+		}
+		if groundingReviewLLMClient != nil {
+			groundingReviewLLMClient, err = withBatchPrefetch(cfg.LLM, llmClients.GroundingReviewModel, groundingReviewLLMClient, logger, admission)
+			if err != nil {
+				logger.Error("creating grounding review batch client", "error", err)
 				os.Exit(1)
 			}
 		}
@@ -196,10 +223,13 @@ func runScraper() {
 		Build:                    build,
 		Failures:                 repeated,
 		LLMClient:                llmClient,
+		ReportLLMClient:          reportWriter.Client,
+		RulesLLMClient:           rulesWriter.Client,
+		DeepThinking:             cfg.LLM.DeepThinking,
 		FastLLMClient:            fastLLMClient,
 		RepairLLMClient:          repairLLMClient,
 		GroundingReviewLLMClient: groundingReviewLLMClient,
-		ProcessingPolicy:         fmt.Sprintf("%s/%s/%s/%s/%s", cfg.LLM.Provider, cfg.LLM.Location, cfg.LLM.Model, cfg.LLM.FastModel, cfg.LLM.RepairModel),
+		ProcessingPolicy:         fmt.Sprintf("%s/%s/%s/%s/%s/%s/%t/%s", cfg.LLM.Provider, cfg.LLM.Location, cfg.LLM.Model, cfg.LLM.FastModel, cfg.LLM.ReportModel, cfg.LLM.RulesModel, cfg.LLM.DeepThinking, cfg.LLM.RepairModel),
 		RetryBackoff:             cfg.Pipeline.RetryBackoff,
 		SigmaIdx:                 sigmaIdx,
 		QualityThreshold:         cfg.Pipeline.QualityThreshold,

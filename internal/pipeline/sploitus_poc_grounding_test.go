@@ -22,7 +22,6 @@ func sploitusPoCItem() scraper.RawItem {
 }
 
 func TestPreviouslyAcceptedSploitusCheckpointIsCheckedAgain(t *testing.T) {
-	const legacyPolicy = "c05ecfd7846d565f717a408964254640d915bda165e3c575854198b1845e11b3"
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	item := sploitusPoCItem()
@@ -40,11 +39,11 @@ func TestPreviouslyAcceptedSploitusCheckpointIsCheckedAgain(t *testing.T) {
 		return stop
 	}}
 	p := New(Config{DB: db, LLMClient: client, Logger: quietLogger()})
-	if p.processingPolicyKey() != legacyPolicy {
+	if p.processingPolicyKey() != pinnedPolicyDigest {
 		t.Fatal("existing policy identity changed")
 	}
 	brief := strings.Replace(validWindowsPathBriefYAML, "title: Windows Path Detection", "title: CVE-2024-38355 Windows Path Detection", 1) + "\naffected_products: [Example]\nhas_poc: true\n"
-	state := processingCandidate{Item: item, BriefYAML: brief, Score: 5, Confidence: 1, PolicyKey: legacyPolicy, EvidenceKey: p.processingKey(item), GroundingFindingPolicy: groundingFindingPolicyVersion}
+	state := processingCandidate{Item: item, BriefYAML: brief, Score: 5, Confidence: 1, PolicyKey: pinnedPolicyDigest, EvidenceKey: p.processingKey(item), GroundingFindingPolicy: groundingFindingPolicyVersion}
 	payload, err := yaml.Marshal(state)
 	if err != nil {
 		t.Fatal(err)

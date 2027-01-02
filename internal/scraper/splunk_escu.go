@@ -67,7 +67,7 @@ func (s *SplunkESCU) pollFrom(ctx context.Context, since time.Time, apiURL, rawU
 				}
 				seen[f.Filename] = true
 
-				blobURL := fmt.Sprintf("https://github.com/%s/%s/blob/main/%s", splunkOwner, splunkRepo, f.Filename)
+				blobURL := fmt.Sprintf("https://github.com/%s/%s/blob/develop/%s", splunkOwner, splunkRepo, f.Filename)
 				rawFileURL := fmt.Sprintf("%s/%s/%s/%s/%s", rawURL, splunkOwner, splunkRepo, commit.SHA, f.Filename)
 				content, _ := fetchRawContent(ctx, s.client, s.tokenFn(), rawFileURL)
 

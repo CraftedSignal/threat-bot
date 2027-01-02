@@ -12,15 +12,9 @@ import (
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
-	"github.com/craftedsignal/threat-bot/internal/sigma"
 
 	"gopkg.in/yaml.v3"
 )
-
-// sigmaStructureGuidance explains how a Sigma detection is written in a
-// schema-constrained answer. Every prompt that asks for a brief or a rewrite
-// of one shares it, so they cannot drift apart.
-const sigmaStructureGuidance = `SIGMA STRUCTURE: the examples below are written as Sigma YAML for reference. In your answer a detection is an object with "selections", "condition" and optionally "timeframe". Each selection is {name, fields}; fields is a list of {field, modifier, values}. For example, CommandLine|contains with two values becomes {"field": "CommandLine", "modifier": "contains", "values": ["-enc ", "-EncodedCommand"]}; a field without a modifier leaves modifier out. Several values mean any one matches; use modifier "contains|all" to require every one. List each field+modifier once per selection with all of its values. When you need different match conditions on the same field, give each its own selection name (e.g. selection_exec, selection_script) and combine the names in the condition.`
 
 const briefSystemPrompt = `You are a senior threat intelligence analyst writing detection-focused threat briefs for a security operations platform. Your audience is detection engineers who need actionable intelligence to protect their organizations.
 
@@ -34,7 +28,7 @@ UNRESOLVED PRIMARY VERSION SCOPE: When the verified evidence includes an "Applic
 
 ` + releaseBoundRemediationRule + `
 
-FIELD GUIDE (what each schema field holds; the YAML notation is for reading only, and Sigma detections and test data take the structured form described under SIGMA STRUCTURE):
+FIELD GUIDE (what each schema field holds; the YAML notation is for reading only):
 
 id: "brief-YYYY-MM-DD-short-slug"
 slug: "YYYY-MM-short-slug"
@@ -65,11 +59,11 @@ content: |
   Tie each bullet to a sourced artifact or affected product. For an early
   advisory, inventorying the named product and preparing for the announced
   patch are valid actions even before a CVE or detection artifact exists.
-  Examples: "Enable Sysmon process-creation logging to activate the rules above",
+  Examples: "Collect process-creation logs on the affected web servers and alert when the service account starts a shell",
   "Block the C2 domains listed in the IOC table at the DNS resolver",
-  "Patch CVE-XXXX-YYYY on all internet-facing Exchange servers immediately",
-  "Deploy the Sigma rules in this brief to your SIEM and tune for your environment".
+  "Patch CVE-XXXX-YYYY on all internet-facing Exchange servers immediately".
   Do NOT include generic advice like "stay vigilant" or "monitor your network".
+  Detection rules are written in a separate step: write none, and do not refer to rules in this brief.
 tags:
   - relevant-keyword
   - threat-type
@@ -84,59 +78,6 @@ cpes:
   - "cpe:2.3:a:vendor:product:*:*:*:*:*:*:*:*"
 references:
   - "https://source-url"
-rules:
-  - title: "Descriptive Detection Rule Name"
-    description: "What malicious behavior this detects and why"
-    logsource:
-      category: "process_creation|network_connection|file_event|registry_set|dns_query|image_load"
-      product: "windows|linux|macos"
-    detection:
-      selection:
-        FieldName|modifier: "value"
-      condition: "selection"
-    level: "critical|high|medium|low|informational"
-    tags:
-      - "attack.tactic_name"
-      - "attack.t1234.001"
-    tests:
-      positive:
-        - name: "Description of what triggers this detection"
-          data:
-            - FieldName: "value that should match"
-      negative:
-        - name: "Description of benign activity that should NOT trigger"
-          data:
-            - FieldName: "value that should NOT match"
-    falsepositives:
-      - "Description of benign activity that could trigger this rule (used for analyst tuning)"
-    handoff:
-      detection_confidence: "high|medium|low"
-      required_telemetry:
-        - log_source: "Sysmon process_creation"
-          event_or_channel: "Event ID 1"
-          required_fields:
-            - "Image"
-            - "CommandLine"
-          availability: "available|needs_enablement|unknown"
-          notes: "What logging must be enabled or validated"
-      validation:
-        status: "test_defined|needs_environment_validation|no_atomic_mapping"
-        steps:
-          - "Safe validation step for a lab environment"
-        expected_telemetry: "What event should appear if the rule works"
-        pass_criteria: "What confirms the rule fired"
-        atomic_reference: "Atomic Red Team test name/number, or omit"
-      known_evasions:
-        - "Evasion or bypass relevant to this exact detection"
-      limitations:
-        - "What this rule will not catch"
-      tuning:
-        - source: "Likely benign source"
-          guidance: "How to tune without suppressing the threat"
-      portability_notes:
-        - platform: "Splunk|Elastic|Sentinel"
-          note: "Field mapping or translation caveat"
-      suggested_owner: "Detection Engineering"
 iocs:
   - type: "domain|ip|hash_sha256|hash_md5|url|email"
     value: "actual_indicator_value"
@@ -187,7 +128,7 @@ qa_status:
   format_gaps:
     - "Missing or malformed output element"
   technical_checks:
-    - "Detection, telemetry, ATT&CK, CVE, or IOC check that needs review"
+    - "Telemetry, ATT&CK, CVE, or IOC check that needs review"
   manual_verification:
     - "Highest priority thing a human must verify before action"
   validation_status: "What was checked against the source and what still needs environment validation"
@@ -198,7 +139,7 @@ action_plan:
     - "CTI"
     - "Detection Engineering"
   immediate_actions:
-    - action: "Concrete action tied to a rule, IOC, CVE, TTP, or affected product"
+    - action: "Concrete action tied to an IOC, CVE, TTP, or affected product"
       owner: "SOC"
       due: "24h"
       evidence: "Source sentence or brief artifact supporting the action"
@@ -248,173 +189,7 @@ Content:
 - Do NOT speculate about delivery mechanisms (e.g., phishing) unless the source explicitly describes them
 - If the source only describes vulnerabilities without observed exploitation, describe the exploitation steps for those specific CVEs, not hypothetical campaign scenarios
 - Clearly distinguish between observed attacker behavior and theoretical impact
-
-Rules (write 0-3 native Sigma rules; omit rules entirely when source lacks concrete attacker behavior, exploitable vulnerability details, IOCs, or log-observable TTPs):
-- Use native Sigma YAML syntax — NOT SPL, NOT KQL, NOT any SIEM-specific query language
-- NEVER use a "query" field — Sigma rules use logsource + detection blocks, not raw queries
-- NEVER use "index=", "sourcetype=", "| stats", or any SPL/KQL pipe commands
-- Use proper logsource with category (process_creation, network_connection, file_event, registry_set, dns_query, image_load, webserver, proxy, firewall, etc.) and product (windows, linux, macos)
-- Use detection blocks with named selections and field modifiers (e.g., Image|endswith, CommandLine|contains, TargetObject|contains)
-- A value without a modifier must equal the whole field: CommandLine: "-NoProfile" only matches a command line that is exactly "-NoProfile". To match a parameter or part of a command line, use CommandLine|contains: "-NoProfile"; use exact values only for whole command lines
-- Use level (not severity): critical, high, medium, low, informational
-- Tags use attack.tactic_name and attack.tXXXX format (e.g., attack.execution, attack.t1059.001)
-- Each rule MUST have positive AND negative test cases
-- Positive tests: realistic field values that SHOULD trigger the rule
-- Negative tests: realistic benign values that should NOT trigger
-- Test data field names must match the detection field names (before |modifier)
-- Each rule MUST include a falsepositives list with at least one realistic false positive scenario
-- If the brief has CVEs, the rule description MUST start with the CVE ID: e.g. "Detects CVE-2024-1234 exploitation — [behavior]"
-- Rule level must NOT exceed the brief severity — reserve "critical" for confirmed in-the-wild exploitation evidence, not mere attempts or theoretical vectors; if brief severity is "high", rule level is at most "high"
-- Do NOT write two rules that detect the same behavior with only minor threshold differences — either combine them into one rule with a list of values, or clearly differentiate the detection logic (different field, different stage, different platform)
-- ` + sigmaStructureGuidance + `
-- A rule test event is a list of {field, value} pairs; test field names must match the detection field names (before the |modifier).
-
-` + sigmaSyntax + `
-LOG SOURCE SELECTION — choose the log source that actually records the threat activity:
-- Web application vulnerabilities (WordPress, GitLab, Exchange, Confluence, etc.): use category "webserver" with NO product field — the webserver category is platform-agnostic and covers Apache, nginx, IIS, and others. Detect via HTTP request fields (cs-uri-stem, cs-uri-query, cs-method, sc-status). NEVER add product: linux or product: windows to a webserver rule — the category already implies server-side HTTP logs regardless of OS
-- Cloud/SaaS vulnerabilities: use appropriate service (e.g., service: "cloudtrail", service: "o365")
-- Network-based attacks: use category "network_connection" or "firewall"
-- Endpoint malware/tools: use process_creation, file_event, registry_set with the correct OS product
-- DO NOT use Windows Sysmon rules to detect Linux/web server vulnerabilities
-- Match the detection log source to where the threat actually manifests in defender telemetry
-- Product announcements, capability launches, integrations, support announcements, pricing/services updates, and other informational vendor news MUST NOT produce Sigma rules unless the source also documents concrete malicious behavior, exploitation, a specific CVE, IOCs, or log-observable TTPs. For those informational items, set severity "low", omit rules and ttps, and add tags "informational" and "product-news".
-
-EXAMPLE SIGMA RULES (use these as reference for quality and field accuracy):
-
-Example 1 — Process creation detection:
-  title: "Detect Suspicious PowerShell Encoded Commands"
-  logsource:
-    category: process_creation
-    product: windows
-  detection:
-    selection:
-      Image|endswith: "\\powershell.exe"
-      CommandLine|contains:
-        - "-enc "
-        - "-EncodedCommand"
-    condition: selection
-  level: high
-  tags:
-    - attack.execution
-    - attack.t1059.001
-  falsepositives:
-    - "Security tooling or deployment scripts that legitimately use encoded PowerShell commands"
-  tests:
-    positive:
-      - name: "PowerShell with encoded command"
-        data:
-          - Image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-            CommandLine: "powershell.exe -enc SQBFAFgA..."
-            ParentImage: "C:\\Windows\\System32\\cmd.exe"
-    negative:
-      - name: "Normal PowerShell without encoding"
-        data:
-          - Image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-            CommandLine: "powershell.exe -File script.ps1"
-            ParentImage: "C:\\Windows\\explorer.exe"
-
-Example 2 — Network connection detection with filter:
-  title: "Detect Suspicious Outbound Connection"
-  logsource:
-    category: network_connection
-    product: windows
-  detection:
-    selection:
-      Initiated: "true"
-    filter:
-      Image|startswith:
-        - "C:\\Program Files\\"
-        - "C:\\Windows\\"
-    condition: selection and not filter
-  level: medium
-  tags:
-    - attack.command_and_control
-    - attack.t1071.001
-  falsepositives:
-    - "Custom internal tooling running from user home directories; allowlist known paths"
-  tests:
-    positive:
-      - name: "Uncommon process connecting outbound"
-        data:
-          - Image: "C:\\Users\\Public\\beacon.exe"
-            Initiated: "true"
-            DestinationIp: "185.220.101.45"
-    negative:
-      - name: "Browser connecting outbound"
-        data:
-          - Image: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-            Initiated: "true"
-            DestinationIp: "142.250.80.46"
-
-Example 3 — Registry modification detection:
-  title: "Detect Suspicious Run Key Modification"
-  logsource:
-    category: registry_set
-    product: windows
-  detection:
-    selection:
-      TargetObject|contains: "\\CurrentVersion\\Run"
-      Details|contains:
-        - "powershell"
-        - "cmd.exe"
-        - "mshta"
-    condition: selection
-  level: high
-  tags:
-    - attack.persistence
-    - attack.t1547.001
-  falsepositives:
-    - "Legitimate software installers that write to Run keys during setup"
-  tests:
-    positive:
-      - name: "Run key set with PowerShell"
-        data:
-          - TargetObject: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\\Updater"
-            Details: "powershell.exe -w hidden -c ..."
-    negative:
-      - name: "Legitimate Run key entry"
-        data:
-          - TargetObject: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\\SecurityHealth"
-            Details: "C:\\Windows\\System32\\SecurityHealthSystray.exe"
-
-Example 4 — Web application exploitation detection (CVE-based, webserver category, NO product field):
-  title: "Detects CVE-2024-1234 Exploitation — Unauthenticated RCE via /api/upload"
-  description: "Detects CVE-2024-1234 exploitation — HTTP POST to /api/upload with shell metacharacters in the filename parameter indicating command injection attempt"
-  logsource:
-    category: webserver
-  detection:
-    selection:
-      cs-method: "POST"
-      cs-uri-stem|contains: "/api/upload"
-      cs-uri-query|contains:
-        - ";"
-        - "|"
-        - "&&"
-        - "$({"
-    filter:
-      sc-status|startswith: "4"
-    condition: selection and not filter
-  level: high
-  tags:
-    - attack.initial_access
-    - attack.t1190
-  falsepositives:
-    - "Legitimate API clients that POST to /api/upload with percent-encoded special characters in filenames"
-  tests:
-    positive:
-      - name: "POST to upload endpoint with shell metacharacter in query"
-        data:
-          - cs-method: "POST"
-            cs-uri-stem: "/api/upload"
-            cs-uri-query: "filename=shell.php;id"
-            sc-status: "200"
-    negative:
-      - name: "Normal file upload with clean filename"
-        data:
-          - cs-method: "POST"
-            cs-uri-stem: "/api/upload"
-            cs-uri-query: "filename=report.pdf"
-            sc-status: "200"
+- Product announcements, capability launches, integrations, support announcements, pricing/services updates, and other informational vendor news are not threats unless the source also documents concrete malicious behavior, exploitation, a specific CVE, IOCs, or log-observable TTPs. For those informational items, set severity "low", omit ttps, and add tags "informational" and "product-news".
 
 IOCs:
 - ONLY use IOC types from the schema: domain, ip, hash_sha256, hash_md5, url, email. NEVER invent types such as "campaign", "campaign_name", "string", "variable", "keyword", "directory", "filename", "file-path", "filepath", "operating_system_function", "npm package", "cryptocurrency_wallet", or "other".
@@ -440,11 +215,6 @@ TTPs:
 - T1203 is exploitation of a client application. Do not use it for a server-side web application flaw; T1190 may apply when a public-facing application is exploited.
 - For every TTP, set "evidence" to a verbatim sentence from the source that justifies the mapping, and "confidence" to a number from 0.0 to 1.0 reflecting how strongly the source supports it. Do not invent evidence; if the source does not clearly support a technique, omit the TTP.
 
-Detection handoff:
-- For every generated rule, include handoff metadata that states required telemetry, required fields, validation status, known evasions, limitations, false-positive tuning, portability caveats, and suggested owner
-- Do not fabricate Atomic Red Team IDs, event IDs, or exact field names; if the source does not support a detail, write "unknown" or omit the field
-- Detection confidence reflects the detection logic only: high for specific high-signal behavior, medium for noisy or environment-dependent behavior, low for weak signals or rare telemetry
-
 Source assessment, QA, and action plan:
 - source_assessment grades the trustworthiness of the reporting, not the severity of the threat. Keep source reliability and claim credibility separate. Use rating like B2 only when both axes are available.
 - Flag single-source claims, possible circular reporting, vendor-marketing bias, anonymous sourcing, recency/version drift, and translation/context loss when present.
@@ -452,8 +222,8 @@ Source assessment, QA, and action plan:
 - action_plan must convert the brief into prioritized work. Every immediate action, hunt lead, and mitigation must tie to a concrete artifact in this YAML or a source-supported finding.
 - When the source gives a fixed version, every patch/update/upgrade action must name the affected product and that exact fixed version, for example "Upgrade Synology Chat Server to 2.4.5-22148 or later"; do not write vague actions such as "Upgrade software".
 - Hunt leads are candidate observable behaviors or artifacts, not full search queries. Use disposition to say whether to hunt now, defer, close a telemetry gap first, or convert to a detection.
-- When the source supports observable attacker or abuse behavior but does not ground portable Sigma fields, you MUST emit at least one action_plan.hunt_leads entry instead of dropping detection coverage. Name the product-native telemetry in data_needed, describe the behavioral search or grouping in lead, and quote or closely tie evidence to the source. Do not invent event IDs, field names, or a fixed threshold the source does not provide.
-- Product-native telemetry includes audit records and administrative activity that may not map cleanly to Sigma. For Splunk scheduled-search abuse, for example, hunt for unusual scheduled-search activity, risky SPL commands, export or result volume, and search count per user; baseline the environment and do not invent a fixed threshold.
+- When the source describes observable attacker or abuse behavior, you MUST emit at least one action_plan.hunt_leads entry. Name the telemetry, product-native where there is one, in data_needed, describe the behavioral search or grouping in lead, and quote or closely tie evidence to the source. Do not invent event IDs, field names, or a fixed threshold the source does not provide.
+- Product-native telemetry includes audit records and administrative activity. For Splunk scheduled-search abuse, for example, hunt for unusual scheduled-search activity, risky SPL commands, export or result volume, and search count per user; baseline the environment and do not invent a fixed threshold.
 
 Priority signals (priority_signals):
 - priority_signals is a list of stringly-typed flags that drive downstream classification. Populate ANY signal you can confidently support from the source material. Omit the list entirely (or leave it empty) if no signal applies.
@@ -532,11 +302,7 @@ Affected OS: %s
 %s
 </extracted_iocs>
 
-<related_sigma_rules>
-%s
-</related_sigma_rules>
-
-Write the threat brief from the source content above. Include CVEs, IOCs and ATT&CK techniques only where the content states or clearly shows them; leaving a field out is better than inferring it. Write Sigma detection rules with positive and negative tests only when the source contains concrete detector-grade behavior; otherwise omit rules. When source-supported observable behavior exists but portable Sigma fields are not grounded, include an action_plan.hunt_leads entry using the available product-native telemetry instead. Write a detailed attack chain with 6-8 steps only when the source documents an actual attack chain; do not invent one for product or capability announcements. Only include IOCs that appear in the source material above. Populate affected_vendors / affected_products / affected_os from the source when available; omit any of these lists rather than guessing. Generate title in English and never encode update status in title.`
+Write the threat brief from the source content above. Include CVEs, IOCs and ATT&CK techniques only where the content states or clearly shows them; leaving a field out is better than inferring it. When the source describes observable behavior, include an action_plan.hunt_leads entry that names the available telemetry. Write a detailed attack chain with 6-8 steps only when the source documents an actual attack chain; do not invent one for product or capability announcements. Only include IOCs that appear in the source material above. Populate affected_vendors / affected_products / affected_os from the source when available; omit any of these lists rather than guessing. Generate title in English and never encode update status in title.`
 
 // structuredAdvisoryFacts renders the machine-readable facts GHSA and NVD
 // publish (package, version ranges, CVSS) as a prompt block, so the model
@@ -647,7 +413,8 @@ func generateStructured(ctx context.Context, client llm.Client, prompt, system s
 	err := client.GenerateStructured(ctx, prompt, system, schema, out)
 	var finish *llm.FinishReasonError
 	if errors.As(err, &finish) && finish.Truncated() {
-		err = client.GenerateStructured(ctx, prompt, system, schema, out)
+		// A batch keeps the cut-off answer, and would return it for the same scope.
+		err = client.GenerateStructured(llm.WithBatchScope(ctx, "again"), prompt, system, schema, out)
 	}
 	if err != nil {
 		return generationFailure(err, what)
@@ -677,17 +444,21 @@ Correct its exact editorial finding using only the original source and verified 
 
 type BriefAssembler struct {
 	client llm.Client
+	// thinkLonger is for a model whose rules are good only when it does. Briefs
+	// gain nothing from it.
+	thinkLonger bool
 }
 
 func NewBriefAssembler(client llm.Client) *BriefAssembler {
 	return &BriefAssembler{client: client}
 }
 
-func (a *BriefAssembler) Assemble(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, sigmaRules []sigma.Rule) (string, error) {
-	return a.assemble(ctx, item, extraction, sigmaRules, "")
+func (a *BriefAssembler) Assemble(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult) (string, error) {
+	return a.assemble(ctx, item, extraction, briefWriting{Month: time.Now().UTC().Format("2006-01")})
 }
 
-func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, sigmaRules []sigma.Rule, primaryEvidence string, revision ...*editorialCorrectionFeedback) (string, error) {
+func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, writing briefWriting, revision ...*editorialCorrectionFeedback) (string, error) {
+	primaryEvidence := writing.Evidence
 	var feedback *editorialCorrectionFeedback
 	if len(revision) > 0 {
 		feedback = revision[0]
@@ -697,25 +468,13 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 			return "", err
 		}
 	}
-	content := smartTruncate(item.Content, 12000)
+	content := modelArticle(item)
 	if primaryEvidence != "" {
 		content = primaryEvidence + "\nOriginal source:\n" + content
 	}
 	sourceTitle := cleanBriefSourceTitle(item.Title)
 	if sourceTitle == "" {
 		sourceTitle = item.Title
-	}
-
-	var sigmaInfo strings.Builder
-	for i, rule := range sigmaRules {
-		if i >= 5 {
-			fmt.Fprintf(&sigmaInfo, "... and %d more rules\n", len(sigmaRules)-5)
-			break
-		}
-		fmt.Fprintf(&sigmaInfo, "- %s (logsource: %s/%s)\n", rule.Title, rule.LogSource.Category, rule.LogSource.Product)
-	}
-	if sigmaInfo.Len() == 0 {
-		sigmaInfo.WriteString("None found")
 	}
 
 	tactics, techniques, cves, platforms, summary := "none", "none", "none", "none", "N/A"
@@ -759,15 +518,12 @@ func (a *BriefAssembler) assemble(ctx context.Context, item scraper.RawItem, ext
 	if !item.PublishedAt.IsZero() {
 		published = item.PublishedAt.Format("2006-01-02T15:04:05Z")
 	}
-	briefDate := time.Now().UTC().Format("2006-01")
-
 	prompt := fmt.Sprintf(briefPrompt,
-		sourceTitle, item.Source, item.URL, published, briefDate,
+		sourceTitle, item.Source, item.URL, published, writing.Month,
 		content,
 		summary, tactics, techniques, cves, platforms,
 		vendors, products, oses,
 		iocInfo,
-		sigmaInfo.String(),
 	)
 
 	prompt += structuredAdvisoryFacts(item)

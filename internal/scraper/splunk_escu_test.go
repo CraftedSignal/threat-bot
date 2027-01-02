@@ -71,4 +71,7 @@ func TestSplunkESCU_Poll(t *testing.T) {
 	if items[0].Source != "splunk-escu" {
 		t.Errorf("expected source 'splunk-escu', got %q", items[0].Source)
 	}
+	if want := "https://github.com/splunk/security_content/blob/develop/detections/endpoint/credential_dump.yml"; items[0].URL != want {
+		t.Errorf("URL = %q, want %q: the project has no main branch", items[0].URL, want)
+	}
 }

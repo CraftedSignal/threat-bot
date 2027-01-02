@@ -25,7 +25,8 @@ correction kept a disputed claim, or there was no usable correction. In the last
 two cases only the review can accept the brief; the first model is not asked
 again, and the brief is held if no review model is configured any more. A
 correction model that is out of reach is tried again within the attempt budget
-before the review is asked. The review is also asked when the first model's answer breaks the evidence
+before the review is asked. A correction changes what the check disputed and
+keeps the rest of the brief. The review is also asked when the first model's answer breaks the evidence
 contract, which leaves nothing to correct. It names errors that the first model
 did not see, but only in the briefs it is asked about. The review receives the
 identical full source, brief, schema and factual/completeness instructions. The
@@ -258,6 +259,31 @@ precede long article text. Missing, truncated or unavailable evidence remains an
 explicit uncertainty; an ordinary supplemental outage preserves a verified NVD
 identity. An explicit rejected/reserved primary identity requires review.
 
+## Detection rules
+
+Rules are written in a step of their own, after the brief, by
+`llm.rules_model`. The step reads the source the brief was written from, up to
+40,000 characters of it. It is skipped for a short notice about a vulnerability
+that is neither reported as exploited, nor in the CISA KEV catalog, nor has a
+public exploit: such a notice says which versions are affected, not what an
+attack looks like in a log. Reports about attacks, sources of 6,000 characters
+or more, and the detection rules of other projects get the step. It may return
+no rule.
+
+Every rule comes with events that it must match and events that it must not
+match; one that lacks either kind is left out, and the others stay. Code runs the
+rule against its events. A rule that is not valid Sigma, or that fails one of its
+tests, goes back to the model with what went wrong, at most twice. A rule that
+then still fails its tests is dropped. The tests are written by the same model,
+so a pass shows that a rule does what its writer meant, not that it finds the
+attack.
+
+The fact check reads the title, description, log source and detection of a rule.
+A rule it disputes is removed in code, and the rest of the brief goes on. A rule
+stays when only its condition is disputed: a condition combines the selections
+of the rule and states nothing about the source. Three failed requests end the
+step, and the brief goes out without rules.
+
 ## Sigma predicate grouping
 
 Generated and repaired rules preserve the conjunction between separate field
@@ -286,7 +312,9 @@ oldest first in windows that fit. Such low/rejected NVD records can update
 existing coverage but do not create new low-value briefs.
 
 Validated candidates, extraction provenance and the canonical rebuild target
-survive restart. Model IDs, prompts, schemas, quality configuration and policy
+survive restart. An item whose brief or rules are being written keeps the
+evidence its writer was given, so that waiting for a batch buys nothing twice.
+Model IDs, prompts, schemas, quality configuration and policy
 versions invalidate incompatible work. Built-in source confidence defaults are
 not part of that policy: adding a source or retuning its default applies to new
 items without discarding pending candidates. Configured confidence overrides,

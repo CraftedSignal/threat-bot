@@ -151,6 +151,9 @@ func (f *fixtureLLM) GenerateStructured(_ context.Context, _, _ string, schema *
 	if _, ok := schema.Properties["issues"]; ok {
 		return json.Unmarshal([]byte(`{"issues":[]}`), out)
 	}
+	if _, ok := schema.Properties["rules"]; ok {
+		return json.Unmarshal([]byte(`{"behaviors":[],"rules":[]}`), out)
+	}
 	if _, ok := schema.Properties["id"]; !ok {
 		return fmt.Errorf("unexpected fixture structured request %T", out)
 	}

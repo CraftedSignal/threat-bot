@@ -44,12 +44,9 @@ func TestSecondRepairRoundBuysNoRuleRepair(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	// A valid rule the Sigma parser warns about and the model cannot improve.
-	warned := strings.Replace(secondRoundBrief, "        Image|endswith: '\\Windows\\System32\\cmd.exe'\n", "        Image|endswith: /mkpassdb\n        CommandLine: -dump\n", 1)
-	if warned == secondRoundBrief {
-		t.Fatal("fixture did not change the rule")
-	}
-	script := &secondRoundScript{t: t, brief: warned, detection: "selection:\n  Image|endswith: /mkpassdb\n  CommandLine: -dump\ncondition: selection\n", checks: [][]string{{firstCheckFinding}, {recheckFinding}, nil}}
-	pipe := New(Config{DB: db, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
+	warned := []writtenMatch{{Selection: "selection", Field: "Image", Modifier: "endswith", Values: []string{"/mkpassdb"}}, {Selection: "selection", Field: "CommandLine", Values: []string{"-dump"}}}
+	script := &secondRoundScript{t: t, brief: secondRoundBrief, detection: "selection:\n  Image|endswith: /mkpassdb\n  CommandLine: -dump\ncondition: selection\n", checks: [][]string{{firstCheckFinding}, {recheckFinding}, nil}}
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{matches: warned, repair: script.client()}, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
 	item := secondRoundItem("kev:second-round-rules")
 
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
@@ -178,7 +175,7 @@ func TestSecondRepairRoundRepairsEveryNewFinding(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	script := &secondRoundScript{t: t, brief: secondRoundBrief, checks: [][]string{{firstCheckFinding}, {recheckFinding, thirdFinding}, nil}}
-	pipe := New(Config{DB: db, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
 	item := secondRoundItem("kev:second-round-several")
 
 	for round := 1; round <= 2; round++ {
@@ -229,7 +226,7 @@ func TestOutageDuringSecondRepairKeepsTheFindingRepairable(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	script := &secondRoundScript{t: t, brief: secondRoundBrief, repairOutage: 2, checks: [][]string{{firstCheckFinding}, {recheckFinding}, nil}}
-	pipe := New(Config{DB: db, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 3, RetryBackoff: -time.Second, Logger: quietLogger()})
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 3, RetryBackoff: -time.Second, Logger: quietLogger()})
 	item := secondRoundItem("kev:second-round-outage")
 
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {

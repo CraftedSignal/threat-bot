@@ -36,5 +36,14 @@ func CheckDetection(detection map[string]any) (problems, warnings []string) {
 		return []string{fmt.Sprintf("detection cannot be encoded as YAML: %v", err)}, nil
 	}
 	result := sigmaparser.ExtractConditions(string(doc))
-	return result.Errors, result.Warnings
+	for _, warning := range result.Warnings {
+		if !strings.HasPrefix(warning, groupingNote) {
+			warnings = append(warnings, warning)
+		}
+	}
+	return result.Errors, warnings
 }
+
+// groupingNote begins a warning to programs that read the parser's older, flat
+// result. It says nothing about the rule.
+const groupingNote = "legacy flat Conditions projection"

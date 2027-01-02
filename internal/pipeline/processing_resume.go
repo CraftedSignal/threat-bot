@@ -75,8 +75,12 @@ type processingCandidate struct {
 	GroundingDeferredScopeDigest string `yaml:",omitempty"`
 	GroundingDeferredLegacy      bool   `yaml:",omitempty"`
 	RuleRepairReservation        string `yaml:",omitempty"`
-	MergeBatchPending            bool   `yaml:",omitempty"`
-	GroundingRecheckFailed       bool
+	// RulesChecked is set once the rules of this brief are written, tested and
+	// repaired. What is wrong with them after that stays as it is: later rounds
+	// would buy the same repairs again.
+	RulesChecked           bool `yaml:",omitempty"`
+	MergeBatchPending      bool `yaml:",omitempty"`
+	GroundingRecheckFailed bool
 	// Retains the need to check sanitized Sploitus evidence across restarts.
 	SploitusPoCRecheckPending bool `yaml:",omitempty"`
 	CNAEndpointRecheckPending bool `yaml:",omitempty"`
@@ -99,6 +103,8 @@ type processingCandidate struct {
 	// holds a complete refresh. That evidence is reused until the source input
 	// itself changes. Empty means incomplete or written before pinning existed.
 	PinnedInput string `yaml:",omitempty"`
+	// Writing is set while the brief or its rules are still to be written.
+	Writing *briefWriting `yaml:",omitempty"`
 	// QualityRetry marks a recent critical disclosure retained after a low
 	// quality score. It carries no paid work; it only holds a retry deadline.
 	QualityRetry         bool `yaml:",omitempty"`
@@ -236,8 +242,8 @@ func (p *Pipeline) groundingRetryDelay(attempt int) time.Duration {
 }
 
 func (p *Pipeline) processingKey(item scraper.RawItem) string {
-	schemas, _ := json.Marshal([]any{briefResponseSchema, revisedBriefSchema, detectionResponseSchema, groundingReportSchema, claimGroundingReportSchema, llm.MustSchemaOf[materialOmissionEvidenceReport]()})
-	prompts := qualitySystemPrompt + qualityPrompt + extractionSystemPrompt + extractionPrompt + briefSystemPrompt + compactAdvisorySystemPrompt + briefPrompt + groundingSystem + groundingClaimsSystem + groundingRepairSystemPrompt + materialOmissionEvidenceSystem + mergeRelevanceSystemPrompt + mergeRelevancePrompt + roundupContentRelevanceSystemPrompt + roundupContentRelevancePrompt + mergeReviewPolicyVersion
+	schemas, _ := json.Marshal([]any{briefResponseSchema, revisedBriefSchema, writtenRulesSchema, detectionResponseSchema, groundingReportSchema, claimGroundingReportSchema, llm.MustSchemaOf[materialOmissionEvidenceReport]()})
+	prompts := qualitySystemPrompt + qualityPrompt + extractionSystemPrompt + extractionPrompt + briefSystemPrompt + compactAdvisorySystemPrompt + briefPrompt + ruleWriterSystemPrompt + ruleWriterPrompt + groundingSystem + groundingClaimsSystem + groundingRepairSystemPrompt + materialOmissionEvidenceSystem + mergeRelevanceSystemPrompt + mergeRelevancePrompt + roundupContentRelevanceSystemPrompt + roundupContentRelevancePrompt + mergeReviewPolicyVersion
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(schemas)+prompts+processingPolicyVersion+"\x00"+llm.CachePolicyVersion+"\x00"+p.processingPolicy+"\x00"+item.EvidenceRevision())))
 }
 func (p *Pipeline) processingPolicyKey() string { return p.processingKey(scraper.RawItem{}) }
@@ -531,17 +537,18 @@ func (p *Pipeline) repeatNotedGroundingCheck(ctx context.Context, key string, st
 }
 
 // groundingCheckerFor returns the checker for a candidate's whole-brief check.
-// A check that an earlier release deferred may only consume the answer stored
-// for the request that release sent: it never falls back to a new request,
-// and its request stays as it was.
+// The brief of an article is long, and the main model overlooks wrong details in
+// it unless it thinks longer. A check that an earlier release deferred may only
+// consume the answer stored for the request that release sent: it never falls
+// back to a new request, and its request stays as it was.
 func (p *Pipeline) groundingCheckerFor(state *processingCandidate) *GroundingChecker {
-	if !state.GroundingDeferredLegacy {
-		return p.grounding
+	checker := *p.grounding
+	if state.GroundingDeferredLegacy {
+		checker.llm, checker.retained = llm.RecoverGroundingSequence(checker.llm), true
+	} else {
+		checker.thinkLonger = p.deepThinking && isArticle(state.Item)
 	}
-	retained := *p.grounding
-	retained.llm = llm.RecoverGroundingSequence(retained.llm)
-	retained.retained = true
-	return &retained
+	return &checker
 }
 
 func (p *Pipeline) acceptedGroundingCurrent(state processingCandidate) bool {

@@ -174,7 +174,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	item, extraction := state.Item, state.Extraction
 	briefYAML := state.BriefYAML
 	var err error
-	if !secondRound && !resumeGroundingRecheck && state.RuleRepairReservation == "" {
+	if !state.RulesChecked && state.RuleRepairReservation == "" {
 		state.RuleRepairReservation = uuid.NewString()
 	}
 	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
@@ -187,23 +187,25 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		briefYAML = backfilled
 		p.logger.Info("backfilled affected vendor/product into assembled brief", "source_id", item.SourceID, "stages", stages)
 	}
-	// Feed the Sigma parser's errors back to the LLM for rules it got wrong;
-	// validation rejects any rule that is still invalid. The rules of a brief
-	// in its second repair round went through this before its first check, so
-	// that round pays for its repair and re-check only.
+	// The rules are written once the brief is, by a model of their own. Then the
+	// Sigma parser's errors and the tests a rule fails go back to that model; a
+	// rule that stays wrong is dropped.
 	var repairNotes []string
-	if !secondRound && !resumeGroundingRecheck {
-		var repairErr error
-		ruleCtx := llm.WithBatchScope(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "rule_repair"}), "rule:"+state.RuleRepairReservation)
-		briefYAML, repairNotes, repairErr = p.assembler.RepairRules(ruleCtx, briefYAML)
-		if repairErr != nil {
-			var pending *llm.PendingBatchError
-			if errors.As(repairErr, &pending) {
-				return errors.Join(repairErr, p.saveCandidate(key, state, time.Time{}))
-			}
-			return repairErr
+	if !state.RulesChecked {
+		var ruleErr error
+		ruleCtx := llm.WithBatchScope(ctx, "rule:"+state.RuleRepairReservation)
+		briefYAML, ruleErr = p.writeRules(ruleCtx, key, &state, briefYAML)
+		if ruleErr == nil {
+			briefYAML, repairNotes, ruleErr = p.rulesWriter.RepairRules(llm.WithCallMetadata(ruleCtx, llm.CallMetadata{Stage: "rule_repair"}), briefYAML)
 		}
-		state.RuleRepairReservation = ""
+		if ruleErr != nil {
+			var pending *llm.PendingBatchError
+			if errors.As(ruleErr, &pending) {
+				return errors.Join(ruleErr, p.saveCandidate(key, state, pendingRetryAt(ruleErr)))
+			}
+			return ruleErr
+		}
+		state.Writing, state.RuleRepairReservation, state.RulesChecked = nil, "", true
 	}
 
 	if p.paidAdmissionClosed() {
@@ -461,6 +463,18 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		validationNotes = append(validationNotes, "grounding: removed unsupported technique mappings "+strings.Join(mappings, ", "))
 		p.logger.Info("removed unsupported technique mappings in code", "source_id", item.SourceID, "attempt", attempts, "stage", stage, "mappings", mappings)
 	}
+	dropDisputedRules := func() {
+		rest, rules := p.settleDisputedRules(&state, groundingResult)
+		if len(rules) > 0 {
+			cleanedYAML = state.BriefYAML
+			validationNotes = append(validationNotes, "grounding: removed disputed rules "+strings.Join(rules, ", "))
+			p.logger.Info("removed disputed rules in code", "source_id", item.SourceID, "attempt", attempts, "stage", groundingDispatchStage, "rules", rules, "issues", groundingResult.Issues)
+		}
+		groundingResult = rest
+	}
+	if !resumeGroundingRecheck {
+		dropDisputedRules()
+	}
 	// A completed check that only disputes named entries of one supported list
 	// can be settled by deleting exactly those entries. Pending work has already
 	// returned above; no saved paid checker input is changed before consumption.
@@ -505,7 +519,17 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			return err
 		}
 		repairSource := p.groundingEvidence(sploitusGroundingItem(item), extraction, cleanedYAML)
-		repaired, err := p.grounding.repair(llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"}), item.Title, repairSource, cleanedYAML, groundingResult.Issues, repairGuidance(item, repairSource))
+		repairCtx := llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_repair"})
+		if reservationToken != "" {
+			// The correction is the next request of this round. It is noted for
+			// the brief as it is now, without the rules that code removed.
+			state.clearGroundingRequest()
+			state.GroundingDeferredInputDigest = p.groundingInputDigest(state)
+			state.GroundingDeferredScopeDigest = state.GroundingDeferredInputDigest
+			groundingDispatchStage = "grounding"
+			repairCtx = llm.WithBatchScope(repairCtx, "grounding:"+reservationToken+":"+state.GroundingDeferredScopeDigest+"/initial")
+		}
+		repaired, err := p.grounding.repair(repairCtx, item.Title, repairSource, cleanedYAML, groundingResult.Issues, repairGuidance(item, repairSource))
 		if err != nil {
 			if errors.Is(err, paidadmission.ErrDeferred) || errors.As(err, &pending) {
 				return err
@@ -519,6 +543,10 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		flaggedYAML := cleanedYAML
 		repairCapped := false
 		if err == nil {
+			var restored []string
+			if repaired, restored = restoreUndisputedSections(flaggedYAML, repaired, groundingResult); len(restored) > 0 {
+				p.logger.Info("restored sections that the correction left out", "source_id", item.SourceID, "attempt", attempts, "sections", restored)
+			}
 			cleanedYAML, repairCapped, err = p.prepareCorrection(ctx, &state, repaired)
 		}
 		// A dispute that the correction does not settle ends the round, unless
@@ -606,6 +634,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			groundingUnavailable = true
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
 		}
+		dropDisputedRules()
 		if !groundingResult.Grounded && settledInCode(groundingResult) {
 			groundingResult = &GroundingResult{Grounded: true}
 		}

@@ -1,7 +1,13 @@
 package scraper
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -47,5 +53,28 @@ level: low
 	tactics := rule.MITRETactics()
 	if len(tactics) != 2 {
 		t.Fatalf("expected 2 tactics, got: %v", tactics)
+	}
+}
+
+// Failure case: the link names a branch that the project does not have.
+func TestSigmaHQLinksToTheRule(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/commits"):
+			fmt.Fprint(w, `[{"sha":"def12345abc67890def12345abc67890def12345","commit":{"author":{"date":"2026-12-01T00:00:00Z"}}}]`)
+		case strings.Contains(r.URL.Path, "/commits/"):
+			fmt.Fprint(w, `{"files":[{"filename":"rules/windows/a.yml","status":"added"}]}`)
+		default:
+			fmt.Fprint(w, "title: Loader\nlogsource: {product: windows}\ndetection: {condition: selection}\n")
+		}
+	}))
+	defer srv.Close()
+	s := &SigmaHQ{client: srv.Client(), tokenFn: func() string { return "" }}
+	items, err := s.pollFrom(context.Background(), time.Time{}, srv.URL, srv.URL)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items = %+v, err = %v", items, err)
+	}
+	if want := "https://github.com/SigmaHQ/sigma/blob/master/rules/windows/a.yml"; items[0].URL != want {
+		t.Errorf("URL = %q, want %q", items[0].URL, want)
 	}
 }

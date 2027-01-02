@@ -25,7 +25,7 @@ import (
 
 // generatedBrief is a brief as the model writes it. Pipeline-owned fields
 // (published_at, cves, cvss, epss, exploited, priority, source, ...) are not
-// part of it.
+// part of it, and neither are its rules, which WriteRules asks for separately.
 type generatedBrief struct {
 	ID          string `json:"id" desc:"brief-YYYY-MM-DD-short-slug"`
 	Slug        string `json:"slug" desc:"YYYY-MM-short-slug"`
@@ -42,7 +42,6 @@ type generatedBrief struct {
 	CPEs             []string `json:"cpes,omitempty" desc:"CPE 2.3 URIs"`
 	References       []string `json:"references,omitempty" desc:"Source URLs"`
 
-	Rules            []generatedRule            `json:"rules,omitempty"`
 	IOCs             []generatedIOC             `json:"iocs,omitempty"`
 	TTPs             []generatedTTP             `json:"ttps,omitempty" desc:"Only techniques for attacker behavior the source describes, with the tactic matching the stated effect; omit when it describes none"`
 	SourceAssessment *generatedSourceAssessment `json:"source_assessment,omitempty"`
@@ -198,7 +197,7 @@ type generatedTTP struct {
 
 type generatedSourceAssessment struct {
 	Reliability   string                `json:"reliability,omitempty" enum:"A,B,C,D,E,F"`
-	Credibility   string                `json:"credibility,omitempty" enum:"1,2,3,4,5,6"`
+	Credibility   string                `json:"credibility,omitempty" desc:"One digit from 1 (confirmed) to 6 (cannot be judged)"`
 	Rating        string                `json:"rating,omitempty" desc:"Combined rating such as B2, only when both axes are known"`
 	Confidence    string                `json:"confidence,omitempty" enum:"low,moderate,high"`
 	Likelihood    string                `json:"likelihood,omitempty" enum:"unlikely,roughly even chance,likely,very likely,almost certain"`
@@ -325,23 +324,30 @@ func (b generatedBrief) ValidateLLMResponse() error {
 // a field the model had nothing to say about is absent, as when it was
 // omitted.
 func (b generatedBrief) document() (map[string]any, error) {
+	if b.SourceAssessment != nil {
+		assessment := *b.SourceAssessment
+		assessment.Credibility = credibilityGrade(assessment.Credibility)
+		b.SourceAssessment = &assessment
+	}
 	doc, err := toMap(b)
 	if err != nil {
 		return nil, err
 	}
 	pruneEmpty(doc)
-	delete(doc, "rules")
-	rules, err := b.rulesDocument()
-	if err != nil {
-		return nil, err
-	}
-	if len(rules) > 0 {
-		doc["rules"] = rules
-	}
 	if severity, ok := canonicalSeverity(b.Severity); ok {
 		doc["severity"] = severity
 	}
 	return doc, nil
+}
+
+// credibilityGrade returns the grade if it is on the scale from 1 to 6, and
+// nothing otherwise. The schema cannot list these digits (see llm.SchemaOf).
+func credibilityGrade(given string) string {
+	grade := strings.TrimSpace(given)
+	if len(grade) != 1 || grade < "1" || grade > "6" {
+		return ""
+	}
+	return grade
 }
 
 // document is generatedBrief.document plus the exploitation evidence the
@@ -379,9 +385,9 @@ func toMap(v any) (map[string]any, error) {
 // optional values are pruned from the rule, but its detection and test data
 // are rebuilt from the explicit-key form and not pruned: a test event may
 // legitimately hold an empty value.
-func (b generatedBrief) rulesDocument() ([]any, error) {
-	rules := make([]any, 0, len(b.Rules))
-	for _, rule := range b.Rules {
+func rulesDocument(generated []generatedRule) ([]any, error) {
+	rules := make([]any, 0, len(generated))
+	for _, rule := range generated {
 		m, err := toMap(rule)
 		if err != nil {
 			return nil, err
@@ -649,7 +655,11 @@ func rebuildTestCases(cases []generatedTestCase, stringOnly map[string]bool) []a
 		for _, event := range c.Data {
 			row := map[string]any{}
 			for _, f := range event.Fields {
-				if field := strings.TrimSpace(f.Field); field != "" {
+				field := strings.TrimSpace(f.Field)
+				if field == "" && f.Value != "" {
+					field = "message" // the raw line that a keyword search reads
+				}
+				if field != "" {
 					row[field] = testValue(f.Value, !stringOnly[field])
 				}
 			}

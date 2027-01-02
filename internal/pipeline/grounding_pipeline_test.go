@@ -45,7 +45,7 @@ func TestPipelineRepairsUngroundedBriefBeforeSaving(t *testing.T) {
 			return nil
 		},
 	}
-	pipe := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	item := scraper.RawItem{SourceID: "kev:repair", Source: "cisa-kev", URL: "https://www.cisa.gov/known-exploited-vulnerabilities-catalog", Title: "APT29 credential theft advisory", Content: strings.Repeat("APT29 credential theft was confirmed. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestPipelineAcceptsGroundingRepairWithYAMLHazardsInText(t *testing.T) {
 			return nil
 		},
 	}
-	pipe := New(Config{DB: db, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 3, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	item := scraper.RawItem{SourceID: "nvd:CVE-2025-55702", Source: "cisa-kev", URL: "https://nvd.nist.gov/vuln/detail/CVE-2025-55702", Title: "CVE-2025-55702 advisory", Content: strings.Repeat("The vendor confirms the vulnerability. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {
 		t.Fatal(err)

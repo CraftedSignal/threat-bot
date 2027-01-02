@@ -87,7 +87,7 @@ func evidenceAssemblyPipeline(t *testing.T, verifier *CVEVerifier) (*Pipeline, *
 		prompts = append(prompts, prompt)
 		return structuredFromText(syntheticCompletenessBrief(t, true), out)
 	}}
-	return &Pipeline{assembler: NewBriefAssembler(client), cveVerifier: verifier}, &prompts
+	return &Pipeline{assembler: NewBriefAssembler(client), reportWriter: NewBriefAssembler(client), cveVerifier: verifier}, &prompts
 }
 func verifiedAssemblyMeta(id, product, text string) *CVEMeta {
 	return &CVEMeta{Exists: true, Verification: CVEVerification{Status: "verified", Source: "cve_program"}, CachedAt: time.Now(), CNAChecked: true, CNAFacts: []cnaSourceFact{{CVEID: id, Product: product, Kind: "solution", Text: text}}}
@@ -108,7 +108,7 @@ func TestAssemblyFetchesPrimaryEvidenceBeforeGeneration(t *testing.T) {
 	}}}
 	p, prompts := evidenceAssemblyPipeline(t, v)
 	item := scraper.RawItem{Source: "nvd", Title: "Example Harbor CVE-2099-4001", Content: "Example Harbor advisory."}
-	if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, nil, nil); err != nil {
+	if err := p.writeBrief(context.Background(), &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	if lookups != 1 || len(*prompts) != 1 {
@@ -132,7 +132,7 @@ func TestAssemblyEvidenceKeepsTargetsScopedAndDiscoveryUnmodified(t *testing.T) 
 	// The supplement must never be stored in the original discovery evidence.
 	before, _ := json.Marshal(item)
 	extraction := &ExtractionResult{CVEs: []string{"CVE-2099-4999", "CVE-2099-4001"}}
-	if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, extraction, nil); err != nil {
+	if err := p.writeBrief(context.Background(), &processingCandidate{Item: item, Extraction: extraction}); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := json.Marshal(item)
@@ -181,7 +181,7 @@ func TestAssemblyEvidenceLookupBoundPreservesFallbackAndPriority(t *testing.T) {
 	if !reflect.DeepEqual(ids[:2], []string{"CVE-2099-5039", "CVE-2099-5000"}) {
 		t.Fatalf("subject priority=%v", ids[:2])
 	}
-	if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, extraction, nil); err != nil {
+	if err := p.writeBrief(context.Background(), &processingCandidate{Item: item, Extraction: extraction}); err != nil {
 		t.Fatal(err)
 	}
 	prompt := (*prompts)[0]
@@ -232,7 +232,7 @@ func TestAssemblyEvidenceMissingOutageAndCancellation(t *testing.T) {
 			if scenario == "cancel" {
 				cancel()
 			}
-			_, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil)
+			err := p.writeBrief(ctx, &processingCandidate{Item: item})
 			if scenario == "cancel" {
 				if !errors.Is(err, context.Canceled) || len(*prompts) != 0 || requests != 0 {
 					t.Fatal("cancellation bought work")
@@ -252,7 +252,7 @@ func TestAssemblyEvidenceMissingOutageAndCancellation(t *testing.T) {
 				t.Fatal("outage coverage hidden")
 			}
 			if scenario == "outage" {
-				if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+				if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 					t.Fatal(err)
 				}
 				if !strings.Contains((*prompts)[1], assemblyEvidenceIncomplete) {
@@ -269,11 +269,11 @@ func TestAssemblyEvidenceBoundedUTF8AndChangedFactInvalidatesCache(t *testing.T)
 	v := NewCVEVerifier(nil, nil)
 	v.cache["CVE-2099-4001"] = verifiedAssemblyMeta("CVE-2099-4001", "Example Harbor", "Update Example Harbor to 2.4.")
 	p, prompts := evidenceAssemblyPipeline(t, v)
-	p.assembler.client = llm.NewCachedClient(p.assembler.client, "synthetic-model", db, quietLogger())
+	p.reportWriter.client = llm.NewCachedClient(p.reportWriter.client, "synthetic-model", db, quietLogger())
 	item := scraper.RawItem{Source: "nvd", Title: "Example Harbor CVE-2099-4001", Content: strings.Repeat("概要脆弱性。", 5000)}
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
 	for range 2 {
-		if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+		if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -281,7 +281,7 @@ func TestAssemblyEvidenceBoundedUTF8AndChangedFactInvalidatesCache(t *testing.T)
 		t.Fatal("unchanged source package repurchased assembly")
 	}
 	v.cache["CVE-2099-4001"] = verifiedAssemblyMeta("CVE-2099-4001", "Example Harbor", "Update Example Harbor to 2.5.")
-	if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+	if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	if len(*prompts) != 2 || !strings.Contains((*prompts)[1], "Update Example Harbor to 2.5.") {
@@ -291,7 +291,7 @@ func TestAssemblyEvidenceBoundedUTF8AndChangedFactInvalidatesCache(t *testing.T)
 		v.cache["CVE-2099-4001"].CNAFacts = append(v.cache["CVE-2099-4001"].CNAFacts,
 			cnaSourceFact{CVEID: "CVE-2099-4001", Product: "Sibling Product", Kind: "solution", Text: "Update Sibling Product to 8.7."}, cnaSourceFact{CVEID: "CVE-2099-4001", Product: "Example Harbor", Kind: "description", Text: strings.Repeat("適用範囲。", 200)})
 	}
-	if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+	if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	prompt := (*prompts)[2]
@@ -303,7 +303,7 @@ func TestAssemblyEvidenceBoundedUTF8AndChangedFactInvalidatesCache(t *testing.T)
 		baseline = prompt
 		return structuredFromText(syntheticCompletenessBrief(t, true), out)
 	}})
-	if _, err := raw.Assemble(context.Background(), item, nil, nil); err != nil {
+	if _, err := raw.Assemble(context.Background(), item, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(prompt)-len(baseline) > maxCNAEvidenceBytes+len("\nOriginal source:\n") {
@@ -325,11 +325,11 @@ func TestAssemblyEvidenceStructuredPrefetchUsesSameCachedInput(t *testing.T) {
 	p.assembler.client = llm.NewPrefetchClient(cached, &llm.VertexBatch{}, 64, quietLogger())
 	item := scraper.RawItem{Source: "nvd", Title: "Example Harbor CVE-2099-4001", Content: "Example Harbor source notice."}
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
-	if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+	if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	p.assembler.client = cached
-	if _, err := p.assembleWithVerifiedEvidence(ctx, item, nil, nil); err != nil {
+	if err := p.writeBrief(ctx, &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	if len(*prompts) != 1 {

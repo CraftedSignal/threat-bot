@@ -15,7 +15,6 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
-	"github.com/craftedsignal/threat-bot/internal/sigma"
 	"github.com/craftedsignal/threat-bot/internal/storage"
 
 	"gopkg.in/yaml.v3"
@@ -66,7 +65,7 @@ func TestBriefAssemblyMakesOneCall(t *testing.T) {
 
 	if _, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 		Title: "Windows Path Detection", Content: "Enough source content for assembly.", Source: "sigma-hq",
-	}, nil, nil); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(client.prompts) != 1 {
@@ -85,7 +84,7 @@ published_at: "2026-10-01T14:09:00Z"
 
 	got, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 		Title: "RMM Abuse", Content: "Detection logic for commonly abused RMM tools.", Source: "elastic",
-	}, nil, nil)
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,9 +123,8 @@ func TestBriefAssembly(t *testing.T) {
 
 	item := scraper.RawItem{Title: "Test Threat", Content: "A new campaign...", Source: "cisa"}
 	extraction := &ExtractionResult{Tactics: []string{"execution"}, Techniques: []string{"T1059.003"}, Summary: "Test threat"}
-	sigmaRules := []sigma.Rule{{Title: "Detect cmd.exe", ID: "test-1"}}
 
-	briefContent, err := assembler.Assemble(context.Background(), item, extraction, sigmaRules)
+	briefContent, err := assembler.Assemble(context.Background(), item, extraction)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +173,7 @@ func TestAssemblyPromptAdvertisesEvidenceConfidence(t *testing.T) {
 func TestBriefPromptRequiresGroundedHuntWhenPortableRuleIsUnavailable(t *testing.T) {
 	for _, want := range []string{
 		"MUST emit at least one action_plan.hunt_leads entry",
-		"product-native telemetry",
+		"Product-native telemetry",
 		"scheduled-search activity",
 		"export or result volume",
 		"search count per user",
@@ -226,7 +224,7 @@ func TestBriefAssemblySanitizesCopiedUpdateTitle(t *testing.T) {
 		VulnClass:        "remote code execution",
 	}
 
-	briefContent, err := assembler.Assemble(context.Background(), item, extraction, nil)
+	briefContent, err := assembler.Assemble(context.Background(), item, extraction)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +280,7 @@ func TestBriefAssemblyPassesStructuredAdvisoryFacts(t *testing.T) {
 			"cvss":              "8.8",
 			"cvss_vector":       "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
 		},
-	}, nil, nil)
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +294,7 @@ func TestBriefAssemblyPassesStructuredAdvisoryFacts(t *testing.T) {
 	client = &briefScriptedLLM{replies: []briefLLMReply{{text: validWindowsPathBriefYAML}}}
 	if _, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 		Title: "Blog", Content: "Body.", Source: "rss", Metadata: map[string]string{"cvss": "9.0"},
-	}, nil, nil); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(client.prompts[0], "<structured_advisory_facts>") {
@@ -317,7 +315,7 @@ published_at: "2026-11-01T14:09:00Z"
 		client := &briefScriptedLLM{replies: []briefLLMReply{{text: reply}}}
 		got, err := NewBriefAssembler(client).Assemble(context.Background(), scraper.RawItem{
 			SourceID: id, Title: "IBM API Connect SSRF", Content: "Enough content.", Source: "nvd",
-		}, &ExtractionResult{CVEs: []string{id}}, nil)
+		}, &ExtractionResult{CVEs: []string{id}})
 		if err != nil {
 			t.Fatal(err)
 		}

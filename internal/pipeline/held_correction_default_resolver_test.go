@@ -92,6 +92,7 @@ func TestHeldCorrectionDefaultResolverNativeProductIdentity(t *testing.T) {
 				t.Fatal(err)
 			}
 			doc["affected_products"] = []string{"Easypanel (< 2.32.2)"}
+			doc["action_plan"] = easypanelHunt
 			doc["content"] = "CERT-FR includes CVE-2026-160309 in CERTFR-2026-AVI-1756 and identifies Easypanel versions before 2.32.2 as affected. The CNA description states versions up to 2.32.0; these scope statements are attributed to their respective sources.\n\n## Recommendation\nUpgrade to Easypanel 2.32.2 following the corrective bulletin linked by CERT-FR. The Easypanel July 8 release describes security hardening but does not name CVE-2026-160309."
 			revisedBytes, _ := yaml.Marshal(doc)
 			revised := string(revisedBytes)
@@ -153,7 +154,7 @@ func TestHeldCorrectionDefaultResolverNativeProductIdentity(t *testing.T) {
 			http.DefaultTransport = transport
 			defer func() { http.DefaultTransport = original }()
 			disabled := false
-			p := New(Config{DB: db, LLMClient: llm.NewCachedClient(client, "held-native-script", db), Publisher: &heldCorrectionTestPublisher{}, AutoPublish: true, Build: "native-default-resolver", QualityThreshold: 1, Logger: quietLogger(), RetryBackoff: -time.Second})
+			p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: llm.NewCachedClient(client, "held-native-script", db), Publisher: &heldCorrectionTestPublisher{}, AutoPublish: true, Build: "native-default-resolver", QualityThreshold: 1, Logger: quietLogger(), RetryBackoff: -time.Second})
 			p.EnableHeldCorrections(NewUnbriefedCVEMonitor(db, config.UnbriefedCVEConfig{Enabled: &disabled, MinAge: time.Minute}, quietLogger()))
 			p.cveVerifier.client.Transport = transport
 			p.enricher.client.Transport = transport

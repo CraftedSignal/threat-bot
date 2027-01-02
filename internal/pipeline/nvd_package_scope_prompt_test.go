@@ -16,7 +16,7 @@ func TestNVDAssemblySpecifiesPackageLevelScope(t *testing.T) {
 	const valid = `{"id":"x","slug":"x","title":"Example notice","summary":"Example notice.","severity":"medium","content":"Example notice."}`
 	live := &briefScriptedLLM{replies: []briefLLMReply{{text: valid}}}
 	item := scraper.RawItem{Source: "nvd", Content: "Red Hat OpenShift has affected and unaffected packages."}
-	if _, err := NewBriefAssembler(live).Assemble(context.Background(), item, nil, nil); err != nil {
+	if _, err := NewBriefAssembler(live).Assemble(context.Background(), item, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, phrase := range []string{"PACKAGE-LEVEL APPLICABILITY", "do not list unaffected packages as affected", "do not generalize", "version-specific exceptions", "defaultStatus"} {
@@ -33,7 +33,7 @@ func TestNVDPackageScopeReusesPriorAssemblyCache(t *testing.T) {
 	ctx := llm.WithCallMetadata(context.Background(), llm.CallMetadata{Stage: "assembly"})
 	item := scraper.RawItem{Source: "nvd", Content: "Example notice."}
 	live := &briefScriptedLLM{replies: []briefLLMReply{{text: valid}, {text: valid}}}
-	if _, err := NewBriefAssembler(live).Assemble(ctx, item, nil, nil); err != nil {
+	if _, err := NewBriefAssembler(live).Assemble(ctx, item, nil); err != nil {
 		t.Fatal(err)
 	}
 	cached := llm.NewCachedClient(live, "test-model", db, quietLogger())
@@ -42,7 +42,7 @@ func TestNVDPackageScopeReusesPriorAssemblyCache(t *testing.T) {
 	if err := cached.GenerateStructured(ctx, live.prompts[0], oldSystem, briefResponseSchema, &seed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewBriefAssembler(cached).Assemble(ctx, item, nil, nil); err != nil || len(live.prompts) != 2 {
+	if _, err := NewBriefAssembler(cached).Assemble(ctx, item, nil); err != nil || len(live.prompts) != 2 {
 		t.Fatalf("prior exact cache was not reused: provider calls=%d err=%v", len(live.prompts), err)
 	}
 }
@@ -59,7 +59,7 @@ func TestNVDPackageScopeEvidenceReachesInitialAssembly(t *testing.T) {
 	}
 	p, prompts := evidenceAssemblyPipeline(t, v)
 	item := scraper.RawItem{Source: "nvd", Title: cve, Content: "OpenShift advisory " + cve}
-	if _, err := p.assembleWithVerifiedEvidence(context.Background(), item, nil, nil); err != nil {
+	if err := p.writeBrief(context.Background(), &processingCandidate{Item: item}); err != nil {
 		t.Fatal(err)
 	}
 	for _, fact := range v.cache[cve].CNAFacts {

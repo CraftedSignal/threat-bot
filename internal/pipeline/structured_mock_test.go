@@ -38,6 +38,9 @@ func structuredFromText(text string, out any) error {
 		}
 		return llm.DecodeStructured(string(encoded), out)
 	}
+	if _, isWriter := out.(*writtenRules); isWriter {
+		return llm.DecodeStructured(`{"behaviors": [], "rules": []}`, out) // a brief is no answer about rules; see pathRule
+	}
 	if rules, ok := doc["rules"].([]any); ok {
 		for _, r := range rules {
 			rule, ok := r.(map[string]any)

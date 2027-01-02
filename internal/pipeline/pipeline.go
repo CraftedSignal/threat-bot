@@ -64,6 +64,9 @@ type Pipeline struct {
 	extractor              *ThreatExtractor
 	llmClient              llm.Client
 	assembler              *BriefAssembler
+	reportWriter           *BriefAssembler // writes the briefs of articles
+	rulesWriter            *BriefAssembler
+	deepThinking           bool
 	validator              *BriefValidator
 	iocVerifier            *IOCVerifier
 	cveVerifier            *CVEVerifier
@@ -121,6 +124,9 @@ type Config struct {
 	LLMClient                llm.Client // main model for brief assembly
 	RepairLLMClient          llm.Client // optional dedicated grounding repair model
 	GroundingReviewLLMClient llm.Client // optional independent review of briefs still disputed after their correction
+	ReportLLMClient          llm.Client // optional larger model that writes the briefs of long reports (nil = use main)
+	RulesLLMClient           llm.Client // optional larger model that writes and repairs the detection rules (nil = use main)
+	DeepThinking             bool       // the main model thinks longer about rules and about the check of a long report's brief
 	FastLLMClient            llm.Client // fast model for quality gate (nil = use main)
 	SigmaIdx                 *sigma.Index
 	QualityThreshold         float64
@@ -306,6 +312,15 @@ func New(cfg Config) *Pipeline {
 		qualityFallback = cfg.LLMClient
 	}
 
+	reportWriter, rulesWriter := NewBriefAssembler(cfg.LLMClient), NewBriefAssembler(cfg.LLMClient)
+	rulesWriter.thinkLonger = cfg.DeepThinking
+	if cfg.ReportLLMClient != nil {
+		reportWriter = NewBriefAssembler(cfg.ReportLLMClient)
+	}
+	if cfg.RulesLLMClient != nil {
+		rulesWriter = NewBriefAssembler(cfg.RulesLLMClient)
+	}
+
 	// Build source confidence map: start with defaults, then apply config overrides.
 	confidence := make(map[string]float64)
 	for k, v := range defaultSourceConfidence {
@@ -350,6 +365,9 @@ func New(cfg Config) *Pipeline {
 		extractor:              NewThreatExtractor(cfg.LLMClient),
 		llmClient:              cfg.LLMClient,
 		assembler:              NewBriefAssembler(cfg.LLMClient),
+		reportWriter:           reportWriter,
+		rulesWriter:            rulesWriter,
+		deepThinking:           cfg.DeepThinking,
 		validator:              NewBriefValidator(),
 		iocVerifier:            NewIOCVerifier(),
 		cveVerifier:            cveVerifier,

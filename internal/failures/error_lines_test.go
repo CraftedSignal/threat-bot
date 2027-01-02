@@ -41,6 +41,7 @@ var errorLines = map[string]string{
 	"cmd/threat-bot/service.go: catch-up daily digest failed":                                                    "once per missed day, which nothing tries again",
 	"cmd/threat-bot/service.go: creating batch client":                                                           "stops the service",
 	"cmd/threat-bot/service.go: creating fast batch client":                                                      "stops the service",
+	"cmd/threat-bot/service.go: creating grounding review batch client":                                          "stops the service",
 	"cmd/threat-bot/service.go: failed to build sigma index":                                                     "once per start",
 	"cmd/threat-bot/service.go: failed to load digest state":                                                     "once per start",
 	"cmd/threat-bot/service.go: health server failed":                                                            "stops the service",

@@ -88,7 +88,7 @@ func TestRetainedRecheckFindingGetsOneMoreRepairRound(t *testing.T) {
 	db := mustOpenTestDB(t)
 	defer db.Close()
 	script := &secondRoundScript{t: t, brief: secondRoundBrief, checks: [][]string{{firstCheckFinding}, {recheckFinding}, nil}}
-	pipe := New(Config{DB: db, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
+	pipe := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: script.client(), QualityThreshold: 3, MaxGroundingAttempts: 2, RetryBackoff: -time.Second, Logger: quietLogger()})
 	item := secondRoundItem("kev:second-round")
 
 	if err := pipe.Process(context.Background(), []scraper.RawItem{item}); err != nil {

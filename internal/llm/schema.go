@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -135,6 +136,13 @@ func addStructFields(s *Schema, t reflect.Type) error {
 				return fmt.Errorf("field %s: enum needs a string type", name)
 			}
 			target.Enum = strings.Split(enum, ",")
+			for _, value := range target.Enum {
+				// Batch prediction re-encodes such a value as a number and then
+				// refuses the request, although online prediction takes it.
+				if _, err := strconv.ParseFloat(value, 64); err == nil {
+					return fmt.Errorf("field %s: batch prediction refuses the number %q as an enum value", name, value)
+				}
+			}
 		}
 		if _, dup := s.Properties[name]; dup {
 			return fmt.Errorf("field %s: duplicate property", name)

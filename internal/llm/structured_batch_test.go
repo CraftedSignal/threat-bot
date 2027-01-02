@@ -343,7 +343,7 @@ func TestStructuredBatchDeepSchemaAndUnscopedCallsKeepOnlineSemantics(t *testing
 	for _, tc := range []struct {
 		stage, scope string
 		schema       *Schema
-	}{{"assembly", "stable", MustSchemaOf[structuredBatchReply]()}, {"grounding_repair", "stable", MustSchemaOf[structuredBatchReply]()}, {"grounding", "", MustSchemaOf[structuredBatchReply]()}, {"grounding", "stable", deep}} {
+	}{{"merge_relevance", "stable", MustSchemaOf[structuredBatchReply]()}, {"hunt_lead_repair", "stable", MustSchemaOf[structuredBatchReply]()}, {"grounding", "", MustSchemaOf[structuredBatchReply]()}, {"grounding", "stable", deep}} {
 		callctx := WithBatchScope(WithCallMetadata(ctx, CallMetadata{Stage: tc.stage}), tc.scope)
 		var out structuredBatchReply
 		if err := client.GenerateStructured(callctx, "p", "s", tc.schema, &out); err != nil || out.Answer != "online" {

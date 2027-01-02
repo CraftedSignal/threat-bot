@@ -7,7 +7,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -23,20 +22,16 @@ const (
 	// Excerpts often exceed the thin-content threshold while omitting the
 	// finding itself. Keep full-article fetching bounded to short entries.
 	maxExcerptLength = 3000
-	// Max bytes to read from a page.
+	// Max bytes to read from a page. Vendor blogs carry up to 1 MB of scripts
+	// before, around and after the article.
+	maxPageBytes = 4 * 1024 * 1024
+	// Max bytes of a plain-text advisory.
 	maxFetchBytes = 512 * 1024
 	// Request timeout for enrichment fetches.
 	enrichTimeout            = 15 * time.Second
 	enrichUserAgent          = "threat-bot/1.0"
 	enrichBrowserUserAgent   = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 	maxVendorAdvisoryFetches = 2
-)
-
-var (
-	reScript     = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	reStyle      = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	reTag        = regexp.MustCompile(`<[^>]+>`)
-	reWhitespace = regexp.MustCompile(`\s{3,}`)
 )
 
 // ContentEnricher fetches full article text for thin items and RSS excerpts.
@@ -90,7 +85,7 @@ func (e *ContentEnricher) Enrich(ctx context.Context, item *scraper.RawItem) []e
 		prospective := *item
 		prospective.Content += "\n\n---\n\n" + strings.Join(appended, "\n\n---\n\n")
 		const primaryEvidenceReserve = maxCNAEvidenceBytes + 1024
-		fits := len(prospective.Content) <= 12000 && len(item.Title)+2+primaryEvidenceReserve+len("\nOriginal source:\n")+len(groundingSource(prospective)) <= maxSourceLen
+		fits := len(prospective.Content) <= maxArticleLen && len(item.Title)+2+primaryEvidenceReserve+len("\nOriginal source:\n")+len(groundingSource(prospective)) <= maxSourceLen
 		if !fits {
 			kept := appended[:0]
 			for i, advisory := range appended {
@@ -267,38 +262,10 @@ func (e *ContentEnricher) fetchTextWithUA(ctx context.Context, url, userAgent st
 		return "", resp.StatusCode, false, fmt.Errorf("not HTML: %s", ct)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes))
 	if err != nil {
 		return "", resp.StatusCode, false, err
 	}
 
-	return htmlToText(string(body)), resp.StatusCode, false, nil
-}
-
-func htmlToText(html string) string {
-	// Remove script and style blocks.
-	text := reScript.ReplaceAllString(html, "")
-	text = reStyle.ReplaceAllString(text, "")
-
-	// Convert common block elements to newlines.
-	for _, tag := range []string{"</p>", "</div>", "</li>", "<br>", "<br/>", "<br />"} {
-		text = strings.ReplaceAll(text, tag, "\n")
-	}
-
-	// Strip remaining HTML tags.
-	text = reTag.ReplaceAllString(text, "")
-
-	// Decode common HTML entities.
-	text = strings.ReplaceAll(text, "&amp;", "&")
-	text = strings.ReplaceAll(text, "&lt;", "<")
-	text = strings.ReplaceAll(text, "&gt;", ">")
-	text = strings.ReplaceAll(text, "&quot;", "\"")
-	text = strings.ReplaceAll(text, "&#39;", "'")
-	text = strings.ReplaceAll(text, "&nbsp;", " ")
-
-	// Collapse excessive whitespace.
-	text = reWhitespace.ReplaceAllString(text, "\n\n")
-	text = strings.TrimSpace(text)
-
-	return text
+	return articleText(string(body)), resp.StatusCode, false, nil
 }

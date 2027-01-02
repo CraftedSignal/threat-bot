@@ -2,8 +2,9 @@ package pipeline
 
 import (
 	"regexp"
-	"strings"
 	"unicode/utf8"
+
+	"github.com/craftedsignal/threat-bot/internal/scraper"
 )
 
 // truncateUTF8 returns a prefix of s no longer than maxBytes, without
@@ -24,42 +25,37 @@ func truncateUTF8(s string, maxBytes int) string {
 // iocSectionRe matches common IOC table/section headers in threat reports.
 var iocSectionRe = regexp.MustCompile(`(?im)^#{0,4}\s*(?:indicators?\s*of\s*compromise|iocs?|appendix|hashes|domains|ip\s*addresses|c2\s*infrastructure|network\s*indicators)`)
 
-// smartTruncate truncates content to maxLen while preserving IOC sections.
-// If the content exceeds maxLen and contains an IOC section in the tail,
-// it keeps the head and the IOC tail, truncating the middle narrative.
+// maxArticleLen is how much of a source the models read: whole vendor
+// write-ups, which give commands in the middle and indicators at the end.
+const maxArticleLen = 40000
+
+// maxSourceLen adds room for the title, the verified CVE records and the
+// advisory data that a fact check receives with the article.
+const maxSourceLen = maxArticleLen + maxCNAEvidenceBytes + 4096
+
+// modelArticle is the part of a source that every model step reads. The steps
+// must agree on it: the fact check disputes what only the writer has seen.
+func modelArticle(item scraper.RawItem) string {
+	return smartTruncate(item.ModelContent(), maxArticleLen)
+}
+
+// smartTruncate truncates content to maxLen while preserving IOC sections. If
+// an IOC section begins where the content would be cut off, or later, it keeps
+// the head and that section and leaves out the narrative between them.
 func smartTruncate(content string, maxLen int) string {
 	if len(content) <= maxLen {
 		return content
 	}
-
-	// Look for IOC section header in the latter half of the content.
-	halfPoint := len(content) / 2
-	tail := content[halfPoint:]
-	loc := iocSectionRe.FindStringIndex(tail)
-
-	if loc == nil {
-		// No IOC section found — simple truncation at maxLen.
+	const separator = "\n\n[... content truncated ...]\n\n"
+	tailBudget := max(3000, maxLen/4)
+	headBudget := max(1000, maxLen-tailBudget-50)
+	if headBudget >= len(content) {
 		return truncateUTF8(content, maxLen)
 	}
-
-	// Found an IOC section — keep head + IOC tail.
-	iocStart := halfPoint + loc[0]
-	iocTail := content[iocStart:]
-
-	// Reserve space for the IOC tail (up to 3000 chars) and a separator.
-	tailBudget := len(iocTail)
-	if tailBudget > 3000 {
-		tailBudget = 3000
+	head := truncateUTF8(content, headBudget)
+	loc := iocSectionRe.FindStringIndex(content[len(head):])
+	if loc == nil {
+		return truncateUTF8(content, maxLen)
 	}
-
-	headBudget := maxLen - tailBudget - 50 // 50 chars for separator
-	if headBudget < 1000 {
-		headBudget = 1000
-	}
-
-	var b strings.Builder
-	b.WriteString(truncateUTF8(content, headBudget))
-	b.WriteString("\n\n[... content truncated ...]\n\n")
-	b.WriteString(truncateUTF8(iocTail, tailBudget))
-	return b.String()
+	return head + separator + truncateUTF8(content[len(head)+loc[0]:], tailBudget)
 }

@@ -143,7 +143,7 @@ func wireText(text string) string {
 // *FinishReasonError and one that does not decode an *OutputError; neither is
 // worth retrying unchanged.
 func (c *VertexAIClient) GenerateStructured(ctx context.Context, prompt, system string, schema *Schema, out any) error {
-	resp, err := c.doRequest(ctx, newStructuredVertexRequest(prompt, system, schema))
+	resp, err := c.doRequest(ctx, structuredRequest(ctx, prompt, system, schema).vertexRequest())
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,12 @@ type vertexGenerationConfig struct {
 	// ResponseMIMEType application/json.
 	ResponseSchema *Schema `json:"responseSchema,omitempty"`
 	// MaxOutputTokens caps the answer length; zero leaves the model default.
-	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
+	MaxOutputTokens int                   `json:"maxOutputTokens,omitempty"`
+	ThinkingConfig  *vertexThinkingConfig `json:"thinkingConfig,omitempty"`
+}
+
+type vertexThinkingConfig struct {
+	ThinkingLevel string `json:"thinkingLevel"`
 }
 
 func (r *vertexResponse) UnmarshalJSON(data []byte) error {

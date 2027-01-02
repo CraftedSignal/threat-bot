@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
-	"github.com/craftedsignal/threat-bot/internal/sigma"
 )
 
 // groundingEvidence supplements only the candidate's subject CVEs that the
@@ -16,7 +15,7 @@ import (
 // fields precede long article text so truncation cannot silently discard the
 // affected range or fixed release.
 func (p *Pipeline) groundingEvidence(item scraper.RawItem, extraction *ExtractionResult, briefYAML string) string {
-	source := groundingSource(item)
+	source := checkedSource(item)
 	if p.cveVerifier == nil {
 		return source
 	}
@@ -192,7 +191,8 @@ func groundingTargetCVEs(doc map[string]any) map[string]bool {
 const maxAssemblyEvidenceCVEs = 32
 const assemblyEvidenceIncomplete = "Initial primary evidence coverage incomplete: some source CVEs could not be checked or exceeded the lookup budget. Do not infer their applicability or remediation.\n"
 
-func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult, rules []sigma.Rule, revision ...*editorialCorrectionFeedback) (string, error) {
+// assemblyEvidence reads the primary records that the writer of a brief gets.
+func (p *Pipeline) assemblyEvidence(ctx context.Context, item scraper.RawItem, extraction *ExtractionResult) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -220,7 +220,7 @@ func (p *Pipeline) assembleWithVerifiedEvidence(ctx context.Context, item scrape
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return p.assembler.assemble(ctx, item, extraction, rules, primary, revision...)
+	return primary, nil
 }
 
 // The writer receives the records of the candidate's subject CVEs, the same

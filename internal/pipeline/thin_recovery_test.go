@@ -33,7 +33,7 @@ func TestThinDraftRecoveryRebuildsCanonicalNarrative(t *testing.T) {
 			quality, assemblies, checks := 0, 0, 0
 			reject := stage == "retry"
 			client := recoveryClient(&quality, &assemblies, &checks, &reject)
-			cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			item := scraper.RawItem{SourceID: "research:richer", Source: "research", Title: "WidgetServer security advisory", URL: "https://vendor.example/corrected", Content: strings.Repeat("Acme confirms WidgetServer attachment deletion through an administrator rename operation. Restrict attachment renaming to trusted administrators until the vendor provides remediation. ", 3), Enriched: true}
 			if stage == "post" {
 				item.Title = "Administrator rename operation permits attachment deletion"
@@ -148,7 +148,7 @@ func TestRebuildAsksForAMissingExtraction(t *testing.T) {
 			if name == "sigma rule" {
 				item.SigmaRule = &scraper.SigmaRule{ID: "1", Title: "WidgetServer attachment rename", Level: "high", LogSource: scraper.SigmaLogSource{Product: "widgetserver"}, Detection: map[string]any{"selection": map[string]any{"action": "rename"}, "condition": "selection"}}
 			}
-			p := New(Config{DB: db, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			p := New(Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, MaxGroundingAttempts: 3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			err := p.processItem(context.Background(), item)
 			if extractionDown {
 				if err == nil {

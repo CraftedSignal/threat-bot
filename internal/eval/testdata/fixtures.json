@@ -1,6 +1,6 @@
 {
-  "6c6ce571dc7b7e149ae1865d64fce386c972582b0967c02ae3a9b87e3e11c629": "{\"techniques\":[\"T1003.001\",\"T1078\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
-  "985af81ed1811ba441fd304945f7e200e46317beb4586e3d50316c125f0f7b0d": "{\"techniques\":[\"T1059.001\",\"T1566.001\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
-  "a7ccb438c8e1397df6c53e0d451238bae26934d4a7501f52f2dbabbd08b5fc1e": "{\"techniques\":[\"T1053.005\",\"T1059.003\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
-  "ea31023e7e279827e5346929aa97aa2482317949180d6c38784f4a700840d1b3": "{\"techniques\":[\"T1057\",\"T1082\",\"T1083\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}"
+  "866268b156b913cf9d077e6b468dae654faad82877c590c594bd362e767768ed": "{\"techniques\":[\"T1053.005\",\"T1059.003\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
+  "c02e6d4ea69ee692e16110a1da7be6e0dfc035e4178972f2e2959b3552d25a71": "{\"techniques\":[\"T1059.001\",\"T1566.001\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
+  "d9474f5595670e0a341144b3d47cf45757838e295930ce78d0fda1d25b68b1ab": "{\"techniques\":[\"T1057\",\"T1082\",\"T1083\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}",
+  "f0b206c156d554bd159ea8d8107085e500c428862daef5832554d2448d35e5da": "{\"techniques\":[\"T1003.001\",\"T1078\"],\"summary\":\"Manually authored deterministic response for a fictional exercise.\"}"
 }

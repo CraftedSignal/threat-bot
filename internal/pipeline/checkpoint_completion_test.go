@@ -41,7 +41,7 @@ func TestCheckpointCompletionFailureRetriesWithoutDuplicateDraft(t *testing.T) {
 				return nil
 			}}
 			pub := &recoveryPublisher{fail: mode == "queue-outage"}
-			cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, Logger: quietLogger()}
+			cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 1, RetryBackoff: -time.Second, Logger: quietLogger()}
 			if mode != "manual" {
 				cfg.AutoPublish = true
 				cfg.Publisher = pub
@@ -183,7 +183,7 @@ func TestGroundedCandidateSaveFailureRemainsRetryable(t *testing.T) {
 					return nil
 				},
 			}
-			cfg := Config{DB: db, LLMClient: client, QualityThreshold: 1, MaxGroundingAttempts: 1, RetryBackoff: -time.Second, Logger: quietLogger()}
+			cfg := Config{DB: db, RulesLLMClient: pathRule{}, LLMClient: client, QualityThreshold: 1, MaxGroundingAttempts: 1, RetryBackoff: -time.Second, Logger: quietLogger()}
 			item := scraper.RawItem{SourceID: "grounded:save", Source: "cisa-kev", Title: "Windows telemetry advisory", Content: strings.Repeat("Confirmed Windows process creation detection evidence. ", 30), SigmaRule: &scraper.SigmaRule{Title: "Rule"}}
 			if err := New(cfg).processItem(context.Background(), item); err == nil || !strings.Contains(err.Error(), "injected storage failure") {
 				t.Errorf("grounded candidate storage failure was swallowed: %v", err)

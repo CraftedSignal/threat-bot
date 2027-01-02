@@ -23,8 +23,8 @@ func CanonicalCallIdentity(ctx context.Context, client Client, kind CallKind, pr
 	if err != nil {
 		return "", err
 	}
-	scope, _ := ctx.Value(batchScopeContextKey{}).(string)
-	req := Request{Prompt: prompt, System: system, JSON: kind != CallText, Structured: kind == CallStructured, Schema: schema, Scope: scope, Metadata: callMetadata(ctx)}
+	req := structuredRequest(ctx, prompt, system, schema)
+	req.JSON, req.Structured = kind != CallText, kind == CallStructured
 	switch kind {
 	case CallText:
 		req.Schema = nil
@@ -38,7 +38,7 @@ func CanonicalCallIdentity(ctx context.Context, client Client, kind CallKind, pr
 		return "", fmt.Errorf("unknown owned call kind")
 	}
 	round, _ := ctx.Value(groundingRecoveryCacheKey{}).(string)
-	raw, err := json.Marshal([]any{kind, backend, persistentRequestKey(model, req), req.vertexRequest(), scope, req.Metadata, round})
+	raw, err := json.Marshal([]any{kind, backend, persistentRequestKey(model, req), req.vertexRequest(), req.Scope, req.Metadata, round})
 	if err != nil {
 		return "", err
 	}

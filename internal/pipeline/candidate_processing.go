@@ -346,11 +346,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if err != nil {
 		return fmt.Errorf("reserving grounding attempt: %w", err)
 	}
-	if staleRecheck {
-		state.Accepted = nil // accepted for what the source said before
-	}
 	if attempts > p.maxGroundingAttempts {
-		if state.Accepted != nil {
+		if p.acceptedStands(&state, nil) {
 			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "its attempts are used up")
 		}
 		if staleRecheck && len(state.Issues) == 0 {
@@ -463,7 +460,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {
 			return ctxErr
 		}
-		if requestedCorrection && p.uncheckable(groundingErr, attempts) {
+		if requestedCorrection && p.uncheckable(groundingErr, attempts) && p.acceptedStands(&state, nil) {
 			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the corrected brief could not be checked: "+groundingErr.Error())
 		}
 		consumeDeferredGrounding()
@@ -514,7 +511,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
 		groundingResult = &GroundingResult{Grounded: true, Unproven: groundingResult.Unproven}
 	}
-	if requestedCorrection && !groundingResult.Grounded {
+	if requestedCorrection && !groundingResult.Grounded && p.acceptedStands(&state, groundingResult) {
 		return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the fact check refused the corrected brief: "+strings.Join(groundingResult.Issues, "; "))
 	}
 	// A held correction was admitted for its finding, with a budget of its own.
@@ -522,7 +519,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		accepted := groundingResult.Grounded
 		groundingResult = withCorrectionRequests(groundingResult, cleanedYAML, state.GroundingRepairedIssues)
 		if accepted && !groundingResult.Grounded {
-			state.Accepted = &acceptedBrief{BriefYAML: cleanedYAML, DoSSeverityWitness: state.DoSSeverityWitness}
+			p.rememberAccepted(&state)
 		}
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded {
@@ -578,7 +575,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		review := ""
 		switch {
 		case err == nil:
-		case state.Accepted != nil && (!unavailable || attempts >= p.maxGroundingAttempts):
+		case (!unavailable || attempts >= p.maxGroundingAttempts) && p.acceptedStands(&state, nil):
 			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the correction failed: "+err.Error())
 		case undecided && (!unavailable || attempts >= p.maxGroundingAttempts):
 			p.logger.Warn("correction failed; asking for a second opinion", "source_id", item.SourceID, "attempt", attempts, "error", err)
@@ -654,7 +651,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
-			if state.Accepted != nil && p.uncheckable(err, attempts) {
+			if p.uncheckable(err, attempts) && p.acceptedStands(&state, nil) {
 				return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the corrected brief could not be checked: "+err.Error())
 			}
 			consumeDeferredGrounding()
@@ -665,7 +662,7 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		if !groundingResult.Grounded && settledInCode(groundingResult) {
 			groundingResult = &GroundingResult{Grounded: true}
 		}
-		if !groundingResult.Grounded && state.Accepted != nil {
+		if !groundingResult.Grounded && p.acceptedStands(&state, groundingResult) {
 			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the fact check refused the corrected brief: "+strings.Join(groundingResult.Issues, "; "))
 		}
 		if !groundingResult.Grounded {

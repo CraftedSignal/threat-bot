@@ -31,6 +31,8 @@ type correctionScript struct {
 	check  func(check int) (groundingReport, error)
 	repair func(repair int) (string, error)
 	review func() groundingReport // the second opinion, if there is one
+	// between is what happens before the candidate is visited again.
+	between func(state *processingCandidate)
 }
 
 func runCorrection(t *testing.T, before, after string, report func(check int) groundingReport) correctionRun {
@@ -105,6 +107,9 @@ func runCorrectionScript(t *testing.T, before string, script correctionScript) c
 		state = processingCandidate{}
 		if err := yaml.Unmarshal([]byte(cp.Payload), &state); err != nil {
 			t.Fatal(err)
+		}
+		if script.between != nil {
+			script.between(&state)
 		}
 	}
 	reason, _, err := db.PipelineQuarantineReason(item.SourceID)
@@ -239,16 +244,11 @@ func TestAcceptedBriefSurvivesACorrectionThatComesToNothing(t *testing.T) {
 	unavailable := errors.New("503 service unavailable")
 	nothing := groundingReport{}
 	for name, script := range map[string]correctionScript{
-		"the corrected brief is malformed": {answers(nothing), func(int) (string, error) { return noSummary, nil }, nil},
-		"nobody makes the correction":      {answers(nothing), func(int) (string, error) { return "", unavailable }, nil},
-		"the correction invents a fix":     {answers(nothing, invented), func(int) (string, error) { return after, nil }, nil},
-		"the second opinion refuses it":    {answers(nothing, invented), func(int) (string, error) { return after, nil }, func() groundingReport { return invented }},
-		"nobody checks the correction": {func(check int) (groundingReport, error) {
-			if check == 1 {
-				return nothing, nil
-			}
-			return nothing, unavailable
-		}, func(int) (string, error) { return after, nil }, nil},
+		"the corrected brief is malformed": {check: answers(nothing), repair: func(int) (string, error) { return noSummary, nil }},
+		"nobody makes the correction":      {check: answers(nothing), repair: func(int) (string, error) { return "", unavailable }},
+		"the correction invents a fix":     {check: answers(nothing, invented), repair: func(int) (string, error) { return after, nil }},
+		"the second opinion refuses it":    {check: answers(nothing, invented), repair: func(int) (string, error) { return after, nil }, review: func() groundingReport { return invented }},
+		"nobody checks the correction":     {check: unansweredRecheck(nothing), repair: func(int) (string, error) { return after, nil }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := runCorrectionScript(t, before, script)
@@ -281,12 +281,12 @@ func TestBriefIsPublishedWhenTheHintLeadsNowhere(t *testing.T) {
 func TestSecondOpinionReadsABriefWithAnUnprovenOmission(t *testing.T) {
 	_, brief := shelvedBrief(t)
 	same := func(int) (string, error) { return brief, nil }
-	run := runCorrectionScript(t, brief, correctionScript{answers(unprovenOmission), same, noFindingsReview})
+	run := runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission), repair: same, review: noFindingsReview})
 	if run.reviews != 1 || run.repairs != 0 || run.publishes != 1 {
 		t.Fatalf("want one second opinion that clears the brief: %+v", run)
 	}
 	unsupported := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Upgrade to Easypanel 2.32.2.", Reason: "The source names no fixed release."}}}
-	run = runCorrectionScript(t, brief, correctionScript{answers(unprovenOmission), same, func() groundingReport { return unsupported }})
+	run = runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission), repair: same, review: func() groundingReport { return unsupported }})
 	if run.reviews == 0 || run.publishes != 0 {
 		t.Fatalf("a claim that only the second opinion refused was published: %+v", run)
 	}
@@ -312,5 +312,54 @@ func TestMalformedCorrectionIsNotChecked(t *testing.T) {
 	}})
 	if run.checks != 1 || run.publishes != 0 || !strings.Contains(run.quarantined, "summary") {
 		t.Fatalf("want it refused before the recheck: %+v", run)
+	}
+}
+
+// unansweredRecheck accepts the written brief. The checks after that fail until
+// one answers with the last report, if there is one.
+func unansweredRecheck(accepted groundingReport, later ...groundingReport) func(int) (groundingReport, error) {
+	return func(check int) (groundingReport, error) {
+		switch {
+		case check == 1:
+			return accepted, nil
+		case check == 2 || len(later) == 0:
+			return groundingReport{}, errors.New("503 service unavailable")
+		}
+		return later[0], nil
+	}
+}
+
+var unsupportedFix = groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Upgrade to Easypanel 2.32.2.", Reason: "The source names no fixed release."}}}
+
+// The latest check counts. What it refuses does not become right because an
+// earlier check had let it pass.
+func TestBriefIsNotKeptWhenTheLatestCheckRefusesWhatItSays(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	same := func(int) (string, error) { return brief, nil }
+	missing := groundingReport{Issues: []groundingIssue{{Kind: groundingKindMaterialOmission, Field: "content", Subject: "Easypanel",
+		SourceQuote: "Easypanel up to 2.32.0 has an OS command injection in /ws/serviceLogs through composeInternalService.", Reason: "The brief does not name the vulnerable endpoint."}}}
+	for name, script := range map[string]correctionScript{
+		"a claim of the accepted brief":                      {check: answers(unprovenOmission, unsupportedFix), repair: same},
+		"the same, by the check after an unanswered recheck": {check: unansweredRecheck(unprovenOmission, unsupportedFix), repair: same},
+		"a fact that it leaves out, too":                     {check: answers(unprovenOmission, missing), repair: same},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if run := runCorrectionScript(t, brief, script); run.publishes != 0 || run.draft != nil {
+				t.Fatalf("a brief that the latest check refused was kept: %+v", run)
+			}
+		})
+	}
+}
+
+// The accepted brief was checked against what the source said then.
+func TestBriefIsNotKeptWhenItsEvidenceHasChanged(t *testing.T) {
+	before, after := shelvedBrief(t)
+	run := runCorrectionScript(t, before, correctionScript{
+		check:   unansweredRecheck(groundingReport{}, unsupportedFix),
+		repair:  func(int) (string, error) { return after, nil },
+		between: func(state *processingCandidate) { state.Item.Content += " Only administrators can reach it." },
+	})
+	if run.draft != nil {
+		t.Fatalf("a brief was kept that nobody checked against the new evidence: %+v", run)
 	}
 }

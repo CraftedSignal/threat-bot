@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/craftedsignal/threat-bot/pkg/publicfeed"
@@ -52,12 +53,51 @@ func withCorrectionRequests(checked *GroundingResult, briefYAML string, asked []
 type acceptedBrief struct {
 	BriefYAML          string
 	DoSSeverityWitness *dosSeverityWitness `yaml:",omitempty"`
+	InputDigest        string              // of everything the check read
+}
+
+// rememberAccepted keeps the brief of the state as the one its check accepted.
+func (p *Pipeline) rememberAccepted(state *processingCandidate) {
+	state.Accepted = &acceptedBrief{BriefYAML: state.BriefYAML, DoSSeverityWitness: state.DoSSeverityWitness, InputDigest: p.groundingInputDigest(*state)}
+}
+
+// withAccepted is the candidate as it was when its check accepted the brief.
+func (s processingCandidate) withAccepted() processingCandidate {
+	s.BriefYAML, s.DoSSeverityWitness = s.Accepted.BriefYAML, s.Accepted.DoSSeverityWitness
+	return s
+}
+
+// acceptedStands reports whether the accepted brief may take the place of its
+// correction, and forgets it if not. It may while the evidence is what it was
+// checked against and the check of the correction, if there was one, refused
+// only what the correction had added.
+func (p *Pipeline) acceptedStands(state *processingCandidate, refused *GroundingResult) bool {
+	if state.Accepted == nil {
+		return false
+	}
+	stands := p.groundingInputDigest(state.withAccepted()) == state.Accepted.InputDigest
+	if stands && refused != nil {
+		said := normalizeForQuote(state.Accepted.BriefYAML)
+		for _, issue := range refused.Issues {
+			added := slices.ContainsFunc(refused.Findings, func(f GroundingFinding) bool {
+				quote := normalizeForQuote(f.BriefQuote)
+				return f.Issue == issue && f.Kind == groundingKindUnsupported && len([]rune(quote)) >= minKeptClaimQuote && !strings.Contains(said, quote) &&
+					len(keptFlaggedClaims(state.BriefYAML, state.Accepted.BriefYAML, state.Item.URL, []GroundingFinding{f}, nil)) == 0
+			})
+			stands = stands && added
+		}
+	}
+	if !stands {
+		state.Accepted = nil
+	}
+	return stands
 }
 
 // keepAcceptedBrief ends a requested correction that came to nothing with the
-// brief its fact check accepted: a request is no reason to lose the brief.
+// brief its fact check accepted: a request is no reason to lose the brief. The
+// caller has asked acceptedStands.
 func (p *Pipeline) keepAcceptedBrief(ctx context.Context, key string, state *processingCandidate, validationNotes []string, why string) error {
-	state.BriefYAML, state.DoSSeverityWitness = state.Accepted.BriefYAML, state.Accepted.DoSSeverityWitness
+	*state = state.withAccepted()
 	p.logger.Info("requested correction came to nothing; keeping the accepted brief", "source_id", state.Item.SourceID, "why", why)
 	return p.acceptCandidate(ctx, key, state, validationNotes)
 }

@@ -88,9 +88,11 @@ fact check could not be completed. Their sources have not changed, so a build
 does this once per source item, the latest first and at most five every five
 minutes. Items come from the copy kept with their quarantine or from a source
 that answers by ID, and again only if the vulnerability was published within
-seven days. A report whose draft an operator rejected is never started again, and
-with `auto_publish` off none is. `report set aside starts again` logs each, and `reports set aside in
-the last seven days` counts them once a day.
+seven days. An older one is noted as such and never looked up again. The limit
+of five counts the reports that take a request to their source or start again. A
+report whose draft an operator rejected is never started again, and with
+`auto_publish` off none is. `report set aside starts again` logs each, and
+`reports set aside in the last seven days` counts them once a day.
 
 A separate bounded correction path can revisit an untouched, never-published
 CVE draft of any age whose sole editorial hold is missing substantive

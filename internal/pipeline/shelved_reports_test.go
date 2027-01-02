@@ -502,6 +502,36 @@ func TestFewReportsStartAgainAtATimeNewestFirst(t *testing.T) {
 	f.wantCheck("build-1", nvd, now.Add(6*time.Minute), ids[shelvedRestartsPerCheck], shelvedSourceID)
 }
 
+// Each costs model calls, also when its source is not asked for it.
+func TestFewGivenUpReportsStartAgainAtATime(t *testing.T) {
+	f := newShelvedFixture(t)
+	f.discarded()
+	for i := range shelvedRestartsPerCheck + 1 {
+		item := f.source
+		item.SourceID = fmt.Sprintf("nvd:CVE-2026-500%d", i)
+		f.giveUp(item, "build-0")
+	}
+	now := time.Now()
+	for i, want := range []int{shelvedRestartsPerCheck, 1, 0} {
+		if got, failed := f.check("build-1", f.nvd(), now.Add(time.Duration(i)*6*time.Minute)); failed || len(got) != want {
+			t.Fatalf("check %d started %v again, failed=%v, want %d", i+1, got, failed, want)
+		}
+	}
+}
+
+// NVD answers few requests in a row, also about records it no longer has.
+func TestFewSourcesAreAskedAtATime(t *testing.T) {
+	f := newShelvedFixture(t)
+	nvd := f.nvd()
+	for i := range shelvedRestartsPerCheck {
+		delete(nvd.items, f.shelve(nvd, fmt.Sprintf("CVE-2026-500%d", i), i+1))
+	}
+	f.wantCheck("build-1", nvd, time.Now())
+	if len(nvd.asked) != shelvedRestartsPerCheck {
+		t.Fatalf("one check asked NVD for %v, want %d requests", nvd.asked, shelvedRestartsPerCheck)
+	}
+}
+
 // A report about an old vulnerability would reach subscribers as news.
 func TestOldOrWithdrawnVulnerabilityDoesNotStartAgain(t *testing.T) {
 	f := newShelvedFixture(t)
@@ -516,6 +546,26 @@ func TestOldOrWithdrawnVulnerabilityDoesNotStartAgain(t *testing.T) {
 	if len(nvd.asked) != 2 {
 		t.Fatalf("want each asked about once, got %v", nvd.asked)
 	}
+	// The old one only gets older. The other may be back.
+	f.wantCheck("build-2", nvd, now.Add(12*time.Minute))
+	if !slices.Equal(nvd.asked[2:], []string{withdrawn}) {
+		t.Fatalf("want the next build to ask only about %s, got %v", withdrawn, nvd.asked[2:])
+	}
+}
+
+// The places of a check are for requests and model calls. On 2 January 2027 old
+// reports that were set aside last took them, while a fresh one with the highest
+// score waited behind them.
+func TestReportThatCostsNothingTakesNoPlace(t *testing.T) {
+	f := newShelvedFixture(t) // set aside 47 hours ago
+	now := time.Now()
+	for i := range shelvedRestartsPerCheck {
+		old := f.source
+		old.SourceID = fmt.Sprintf("nvd:CVE-2026-500%d", i)
+		old.PublishedAt = now.Add(-editorialHoldReleaseWindow - time.Hour)
+		f.giveUp(old, "build-0")
+	}
+	f.wantCheck("build-1", f.nvd(), now, shelvedSourceID)
 }
 
 func TestUnreachableSourceDoesNotStopTheOtherRestarts(t *testing.T) {
@@ -577,7 +627,7 @@ func TestVersionThatArrivesWhileItsSourceIsReadIsNotReplaced(t *testing.T) {
 func TestReportAPersonRejectedDoesNotStartAgain(t *testing.T) {
 	for name, prepare := range map[string]func(f *shelvedFixture){
 		"its check could not be completed": func(f *shelvedFixture) { f.openReview() },
-		"its check gave up":                func(f *shelvedFixture) { f.giveUp("build-0") },
+		"its check gave up":                func(f *shelvedFixture) { f.giveUp(f.source, "build-0") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newShelvedFixture(t)
@@ -595,7 +645,7 @@ func TestReportAPersonRejectedDoesNotStartAgain(t *testing.T) {
 func TestGivenUpItemStartsAgainWithAnotherBuild(t *testing.T) {
 	f := newShelvedFixture(t)
 	f.discarded()
-	f.giveUp("build-1")
+	f.giveUp(f.source, "build-1")
 	f.wantCheck("build-1", f.nvd(), time.Now())
 	f.wantCheck("build-2", f.nvd(), time.Now(), shelvedSourceID)
 }
@@ -608,15 +658,15 @@ func (f *shelvedFixture) discarded() {
 	}
 }
 
-// giveUp ends the source as the fact check of a build does that refuses every
+// giveUp ends a source as the fact check of a build does that refuses every
 // brief of it.
-func (f *shelvedFixture) giveUp(build string) {
+func (f *shelvedFixture) giveUp(item scraper.RawItem, build string) {
 	f.t.Helper()
-	f.arrives(f.source)
-	if err := f.db.QuarantineGivenUpItem(shelvedSourceID, "nvd", f.source.Title, "", "held by grounding", build); err != nil {
+	f.arrives(item)
+	if err := f.db.QuarantineGivenUpItem(item.SourceID, "nvd", item.Title, "", "held by grounding", build); err != nil {
 		f.t.Fatal(err)
 	}
-	if err := f.db.MarkSeenRevision(shelvedSourceID, "nvd", f.source.Title, f.source.ContentRevision()); err != nil {
+	if err := f.db.MarkSeenRevision(item.SourceID, "nvd", item.Title, item.ContentRevision()); err != nil {
 		f.t.Fatal(err)
 	}
 }

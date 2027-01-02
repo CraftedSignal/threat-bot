@@ -20,8 +20,11 @@ const (
 	// read, which is tried again after shelvedUnreadPause.
 	shelvedUnreadPeriod = "source unavailable"
 	shelvedUnreadPause  = time.Hour
-	// shelvedRestartsPerCheck bounds the reports one check looks up: NVD allows
-	// few requests, and a restart costs model calls.
+	// shelvedOldPeriod stands there for good once the vulnerability is too old
+	// to be news: no later build needs to ask about it.
+	shelvedOldPeriod = "too old"
+	// shelvedRestartsPerCheck bounds the reports one check asks a source about
+	// or starts: NVD allows few requests, and a restart costs model calls.
 	shelvedRestartsPerCheck = 5
 	shelvedCountInterval    = 24 * time.Hour
 )
@@ -53,7 +56,7 @@ func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time)
 	if !m.restarts || m.runner == nil || m.build == "" {
 		return nil
 	}
-	news := now.Add(-editorialHoldReleaseWindow)
+	news, cutoff := now.Add(-editorialHoldReleaseWindow), now.Add(m.pickup-m.runner.Lookback())
 	reports, err := m.shelvedReports(news)
 	if err != nil {
 		return fmt.Errorf("listing reports set aside: %w", err)
@@ -73,12 +76,22 @@ func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time)
 		if !due {
 			continue
 		}
-		tried++
+		item, asked, err := m.shelvedSource(ctx, r, cutoff)
+		old := item != nil && item.PublishedAt.Before(news)
+		started := false
+		if err == nil && item != nil && !old {
+			started, err = m.restart(r, *item, cutoff, now, drafts)
+		}
+		if asked || started {
+			tried++
+		}
 		period := m.build
-		started, err := m.restart(ctx, r, news, now, drafts)
-		if err != nil {
+		switch {
+		case err != nil:
 			errs = append(errs, fmt.Errorf("starting %s again: %w", r.SourceID, err))
 			period = shelvedUnreadPeriod
+		case old:
+			period = shelvedOldPeriod
 		}
 		if err := m.db.SaveDigestState(shelvedRestartPrefix+r.SourceID, now, period); err != nil {
 			return fmt.Errorf("saving the restart of %s: %w", r.SourceID, err)
@@ -119,8 +132,9 @@ func (m *UnbriefedCVEMonitor) shelvedReports(since time.Time) ([]shelvedReport, 
 }
 
 // restartDue reports whether the running build has still to start the report
-// again and may: a version of its source that is queued is on its way already,
-// and a report that a person rejected is not wanted.
+// again and may: an old vulnerability is no news, a version of its source that
+// is queued is on its way already, and a report that a person rejected is not
+// wanted.
 func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, error) {
 	if r.Build == m.build {
 		return false, nil
@@ -129,7 +143,7 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 	if err != nil {
 		return false, err
 	}
-	if last != nil && (last.Period == m.build || last.Period == shelvedUnreadPeriod && now.Sub(last.LastPublished) < shelvedUnreadPause) {
+	if last != nil && (last.Period == m.build || last.Period == shelvedOldPeriod || last.Period == shelvedUnreadPeriod && now.Sub(last.LastPublished) < shelvedUnreadPause) {
 		return false, nil
 	}
 	if rejected, err := m.db.WasRejectedExcept(r.SourceID, shelvedReason); err != nil || rejected {
@@ -139,47 +153,49 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 	return !queued, err
 }
 
-// restart queues the source item of a report, as `sources replay` does, unless
-// its vulnerability is too old to be news or its source no longer has it. An
-// item that was given up comes from the copy kept of it, any other from a
-// source that answers by ID.
-func (m *UnbriefedCVEMonitor) restart(ctx context.Context, r shelvedReport, news, now time.Time, drafts draftCache) (bool, error) {
+// shelvedSource returns the source item of a report, nil if there is none to
+// start from, and whether its source was asked for it. An item that was given up
+// comes from the copy kept of it, any other from a source that answers by ID.
+func (m *UnbriefedCVEMonitor) shelvedSource(ctx context.Context, r shelvedReport, cutoff time.Time) (item *scraper.RawItem, asked bool, err error) {
 	source, enabled := m.runner.Scraper(r.Source)
 	if !enabled {
-		return false, nil
+		return nil, false, nil
 	}
-	cutoff := now.Add(m.pickup - m.runner.Lookback())
 	if r.why == shelvedGivenUp {
 		kept, ok, err := m.db.KeptQuarantinedItem(r.SourceID)
 		if err != nil || !ok {
-			return false, err
+			return nil, false, err
 		}
 		item, tooOld, unusable := scraper.ReadKeptItem(kept, r.SourceID, cutoff)
-		if unusable != nil || tooOld || item.PublishedAt.Before(news) {
-			return false, nil
+		if unusable != nil || tooOld {
+			return nil, false, nil
 		}
-		_, queued, err := m.queueGivenUp(quarantinedItem{id: r.SourceID, cves: subjectCVEs(item)}, cutoff, now, drafts)
-		return queued, err
+		return &item, false, nil
 	}
 	byID, ok := source.(scraper.ItemFetcher)
 	if !ok {
-		return false, nil
+		return nil, false, nil
 	}
 	items, err := byID.FetchItems(ctx, []string{r.SourceID})
+	for _, item := range items {
+		if item.SourceID == r.SourceID {
+			return &item, true, err
+		}
+	}
+	return nil, true, err
+}
+
+// restart queues the source item of a report, as `sources replay` does.
+func (m *UnbriefedCVEMonitor) restart(r shelvedReport, item scraper.RawItem, cutoff, now time.Time, drafts draftCache) (bool, error) {
+	if r.why == shelvedGivenUp {
+		_, queued, err := m.queueGivenUp(quarantinedItem{id: r.SourceID, cves: subjectCVEs(item)}, cutoff, now, drafts)
+		return queued, err
+	}
+	itemJSON, err := json.Marshal(item)
 	if err != nil {
 		return false, err
 	}
-	for _, item := range items {
-		if item.SourceID != r.SourceID || item.PublishedAt.Before(news) {
-			continue
-		}
-		itemJSON, err := json.Marshal(item)
-		if err != nil {
-			return false, err
-		}
-		return m.db.QueueRestart(item.Source, item.SourceID, string(itemJSON))
-	}
-	return false, nil
+	return m.db.QueueRestart(item.Source, item.SourceID, string(itemJSON))
 }
 
 // countShelved logs once a day how many reports were set aside. Each is logged

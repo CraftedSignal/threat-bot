@@ -3,6 +3,7 @@ package scraper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/bits"
 	"net/http"
@@ -144,6 +145,64 @@ func TestNVDFetchItemsQueriesEachCVEByID(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(queried, []string{"CVE-2026-999999", "CVE-2026-503503", "CVE-2026-118252"}) {
 		t.Fatalf("queried cveIds %q, want each requested CVE once", queried)
+	}
+}
+
+// NVD counts the requests of an address, whoever makes them: on 2 January 2027
+// it refused two of three lookups in a row.
+func TestNVDRequestsKeepTheirDistance(t *testing.T) {
+	var mu sync.Mutex
+	var at []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		at = append(at, time.Now())
+		json.NewEncoder(w).Encode(nvdResponse{})
+	}))
+	defer srv.Close()
+
+	n := &NVD{client: srv.Client(), pageDelay: 50 * time.Millisecond}
+	var lookups sync.WaitGroup
+	for range 3 {
+		lookups.Go(func() {
+			if _, err := n.fetchItemsFrom(context.Background(), srv.URL, []string{"nvd:CVE-2026-118252"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	lookups.Wait()
+	if len(at) != 3 {
+		t.Fatalf("%d requests, want 3", len(at))
+	}
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap < n.pageDelay {
+			t.Errorf("request %d came %v after the one before, want at least %v", i+1, gap, n.pageDelay)
+		}
+	}
+}
+
+// The pages read before the bot stops are not the whole poll. Taken for it, the
+// next poll would start after the records of the other pages.
+func TestNVDPollThatIsCancelledFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cvssV3Severity") != "CRITICAL" {
+			json.NewEncoder(w).Encode(nvdResponse{})
+			return
+		}
+		var vuln nvdVulnerability
+		if err := json.Unmarshal([]byte(`{"cve":{"id":"CVE-2026-1","published":"2026-12-31T10:00:00.000","metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8}}]}}}`), &vuln); err != nil {
+			t.Error(err)
+		}
+		json.NewEncoder(w).Encode(nvdResponse{TotalResults: 2 * nvdResultsPerPage, Vulnerabilities: []nvdVulnerability{vuln}})
+		time.AfterFunc(20*time.Millisecond, cancel)
+	}))
+	defer srv.Close()
+
+	n := &NVD{client: srv.Client(), pageDelay: 200 * time.Millisecond}
+	if items, err := n.pollFrom(ctx, time.Now().Add(-time.Hour), srv.URL); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v with %d items, want the poll to fail", err, len(items))
 	}
 }
 

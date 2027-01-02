@@ -148,9 +148,10 @@ func (p *Pipeline) writeRules(ctx context.Context, key string, state *processing
 			state.RuleRepairReservation = ""
 			return briefYAML, errors.Join(err, p.saveCandidate(key, *state, time.Now().UTC().Add(p.groundingRetryDelay(failures))))
 		}
-		p.logger.Warn("brief continues without rules", "source_id", state.Item.SourceID, "attempts", state.Writing.RuleFailures, "error", err)
+		p.failures.Log(ruleWriting, "brief continues without rules", err, "source_id", state.Item.SourceID, "attempts", state.Writing.RuleFailures)
 		return briefYAML, nil
 	}
+	p.failures.Succeeded(ruleWriting)
 	if len(leftOut) > 0 {
 		p.logger.Info("left out written rules", "source_id", state.Item.SourceID, "reasons", leftOut)
 	}

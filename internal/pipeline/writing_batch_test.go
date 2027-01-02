@@ -1,15 +1,18 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/craftedsignal/threat-bot/internal/failures"
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -562,4 +565,49 @@ func TestFailedWritingRequestsAreAskedAgain(t *testing.T) {
 			t.Errorf("%d requests for the brief, want 1", got)
 		}
 	})
+}
+
+// rulesModel fails every request for rules while it is down.
+type rulesModel struct {
+	noopLLM
+	down bool
+}
+
+func (m *rulesModel) GenerateStructured(_ context.Context, _, _ string, _ *llm.Schema, out any) error {
+	if m.down {
+		return errors.New("constraint is too tall")
+	}
+	return json.Unmarshal([]byte(`{"behaviors":[],"rules":[]}`), out)
+}
+
+// A brief goes out without rules when they cannot be had. Failure cases: no
+// brief gets rules any more and nobody hears of it; a single report whose rules
+// the model refuses sends a person a message.
+func TestMissingRulesAreReportedWhenNoBriefGetsAny(t *testing.T) {
+	for name, tc := range map[string]struct {
+		down   []bool // one brief every half an hour
+		errors int
+	}{
+		"no brief gets rules": {[]bool{true, true, true, true}, 1},
+		"some briefs do":      {[]bool{true, true, false, true}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			now := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			model := &rulesModel{}
+			p := New(Config{LLMClient: model, Logger: logger, Failures: failures.New(failures.Config{Logger: logger, Now: func() time.Time { return now }})})
+			for i, down := range tc.down {
+				model.down = down
+				state := &processingCandidate{Item: scraper.RawItem{SourceID: fmt.Sprint("report-", i)}, Writing: &briefWriting{Rules: true, RuleFailures: maxRuleFailures - 1}}
+				if _, err := p.writeRules(context.Background(), "key", state, "severity: high\n"); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(30 * time.Minute)
+			}
+			if got := strings.Count(logs.String(), "level=ERROR"); got != tc.errors {
+				t.Errorf("%d error lines, want %d:\n%s", got, tc.errors, logs.String())
+			}
+		})
+	}
 }

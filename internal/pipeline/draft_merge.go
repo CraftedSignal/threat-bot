@@ -25,30 +25,30 @@ func (p *Pipeline) mergeSameWeekAssembledProductBrief(briefYAML string, item scr
 	if briefType(briefYAML) != "product" {
 		return false, nil
 	}
-	incoming := parseBriefFrontmatter(briefYAML)
-	var chains [][]string
+	incoming := sortedCVEIDs(briefCVEIDs(parseBriefFrontmatter(briefYAML)))
+	var chains cveChainSet
 	if extraction != nil {
-		chains = extraction.ChainedCVEs
+		chains = cveChains(extraction.ChainedCVEs)
+	}
+	accepts := func(draft *storage.Draft) bool {
+		facts := p.dedup.facts.of(draft)
+		return facts.kind == "product" && cvesAccepted(facts.cves, incoming, chains)
 	}
 	entries, err := p.db.FindByProduct(productFP, productMergeWindow)
 	if err != nil {
 		return false, err
 	}
+	refused := map[string]bool{}
 	for _, e := range entries {
-		if e.DraftID == "" || e.SourceID == item.SourceID {
+		if e.DraftID == "" || e.SourceID == item.SourceID || refused[e.DraftID] {
 			continue
 		}
 		draft, err := p.db.GetDraft(e.DraftID)
 		if err != nil || draft == nil {
 			continue
 		}
-		if draft.Status == storage.StatusRejected {
-			continue
-		}
-		if briefType(draft.BriefYAML) != "product" {
-			continue
-		}
-		if !briefAcceptsBrief(parseBriefFrontmatter(draft.BriefYAML), incoming, chains) {
+		if draft.Status == storage.StatusRejected || !accepts(draft) {
+			refused[e.DraftID] = true
 			continue
 		}
 		if err := p.mergeAssembledBriefIntoDraft(e.DraftID, briefYAML, item); err != nil {
@@ -73,13 +73,7 @@ func (p *Pipeline) mergeSameWeekAssembledProductBrief(briefYAML string, item scr
 		if time.Since(d.CreatedAt) > productMergeWindow {
 			continue
 		}
-		if briefProductFingerprint(d.BriefYAML) != productFP {
-			continue
-		}
-		if briefType(d.BriefYAML) != "product" {
-			continue
-		}
-		if !briefAcceptsBrief(parseBriefFrontmatter(d.BriefYAML), incoming, chains) {
+		if p.dedup.facts.of(d).product != productFP || !accepts(d) {
 			continue
 		}
 		match = d.ID

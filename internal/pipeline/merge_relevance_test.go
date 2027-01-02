@@ -504,7 +504,7 @@ func TestHandlePostExtractionDedupRefusedMerge(t *testing.T) {
 				AffectedProducts: []string{"PAN-OS"},
 			}
 
-			handled := p.handlePostExtractionDedup(context.Background(), item, extraction, nil)
+			handled := checkPostExtraction(p, item, extraction)
 			seen, err := db.HasSeen(item.SourceID)
 			if err != nil {
 				t.Fatal(err)

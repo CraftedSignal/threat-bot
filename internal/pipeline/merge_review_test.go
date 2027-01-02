@@ -158,7 +158,7 @@ func TestPostExtractionMergeRejectionDoesNotFallThrough(t *testing.T) {
 	checks, extractions := 0, 0
 	p := mergeReviewPipeline(t, db, &checks, &extractions, nil)
 	extraction := &ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedProducts: []string{"SMB"}, AffectedOS: []string{"Windows Server 2022"}}
-	if !p.handlePostExtractionDedup(context.Background(), item, extraction, nil) {
+	if !checkPostExtraction(p, item, extraction) {
 		t.Fatal("completed claims rejection fell through to standalone assembly")
 	}
 	assertDeferredSourceState(t, db, item, before)

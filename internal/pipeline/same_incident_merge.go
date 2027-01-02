@@ -77,9 +77,10 @@ func (p *Pipeline) mergeSameIncidentAssembledProductBrief(ctx context.Context, b
 	if len(incomingVendors) == 0 {
 		return false, nil
 	}
-	var chains [][]string
+	incomingCVEs := sortedCVEIDs(briefCVEIDs(incoming))
+	var chains cveChainSet
 	if extraction != nil {
-		chains = extraction.ChainedCVEs
+		chains = cveChains(extraction.ChainedCVEs)
 	}
 	var candidates []sameIncidentCandidate
 	var matches []sameIncidentMatch
@@ -92,20 +93,12 @@ func (p *Pipeline) mergeSameIncidentAssembledProductBrief(ctx context.Context, b
 		if draft.ID == "" {
 			continue
 		}
-		if briefType(draft.BriefYAML) != "product" {
+		facts := p.dedup.facts.of(draft)
+		if facts.kind != "product" || !cvesAccepted(facts.cves, incomingCVEs, chains) || !vendorSetsOverlap(incomingVendors, facts.vendors) {
 			continue
 		}
-		var existing map[string]any
-		if err := yaml.Unmarshal([]byte(draft.BriefYAML), &existing); err != nil {
-			continue
-		}
-		if !briefAcceptsBrief(existing, incoming, chains) {
-			continue
-		}
+		existing := parseBriefFrontmatter(draft.BriefYAML)
 		existingVendorNames := yamlStringList(existing["affected_vendors"])
-		if !vendorSetsOverlap(incomingVendors, normalizedVendorSet(existingVendorNames)) {
-			continue
-		}
 		vendorNames := append(append([]string(nil), incomingVendorNames...), existingVendorNames...)
 		score := sharedIncidentTokenCount(
 			briefIncidentTokens(existing, vendorNames),

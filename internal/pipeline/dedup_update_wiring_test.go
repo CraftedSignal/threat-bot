@@ -18,6 +18,13 @@ import (
 // noopLLM satisfies llm.Client for test paths that never call the model.
 type noopLLM struct{}
 
+// checkPostExtraction makes the duplicate decision after the reading step and
+// follows it, as routeExtractedDuplicate does.
+func checkPostExtraction(p *Pipeline, item scraper.RawItem, extraction *ExtractionResult) bool {
+	decision, entries := p.dedup.CheckPostExtraction(item, extraction)
+	return p.handlePostExtractionDedup(context.Background(), item, extraction, nil, decision, entries)
+}
+
 func (noopLLM) Generate(ctx context.Context, prompt, system string) (string, error) {
 	return "", nil
 }
@@ -121,7 +128,7 @@ func TestHandlePostExtractionDedup_UpdateMergesInPlace(t *testing.T) {
 	}
 	extraction := &ExtractionResult{CVEs: []string{"CVE-2026-9999"}, AffectedProducts: []string{"WidgetServer"}}
 
-	handled := p.handlePostExtractionDedup(context.Background(), item, extraction, nil)
+	handled := checkPostExtraction(p, item, extraction)
 	if !handled {
 		t.Fatal("want post-extraction DedupUpdate handled (merged in place), got fall-through to a new brief")
 	}

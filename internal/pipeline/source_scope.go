@@ -3,6 +3,7 @@ package pipeline
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Sentences and list rows are attribution boundaries; a byte-distance window
@@ -14,18 +15,48 @@ var scopeIntroducer = regexp.MustCompile(`(?i)\b(?:before|prior to|earlier than|
 var otherProductConnector = regexp.MustCompile(`(?i)\b(?:uses|includes|depends on|bundles|alongside|and)\b|,`)
 
 func productNameLocation(text, product string) []int {
-	name := strings.TrimSpace(productScopeSuffix.ReplaceAllString(product, ""))
-	parts := productNameSeparator.Split(name, -1)
+	return newProductNamePattern(product).find(text)
+}
+
+// productNamePattern finds a product name in a text, whatever separates its
+// words there.
+type productNamePattern struct {
+	words   func() *regexp.Regexp // nil for a name without words
+	numbers []string              // the words that are plain numbers
+}
+
+func newProductNamePattern(product string) productNamePattern {
+	var pattern productNamePattern
 	var quoted []string
-	for _, part := range parts {
-		if part != "" {
-			quoted = append(quoted, regexp.QuoteMeta(part))
+	name := strings.TrimSpace(productScopeSuffix.ReplaceAllString(product, ""))
+	for _, word := range productNameSeparator.Split(name, -1) {
+		if word == "" {
+			continue
+		}
+		quoted = append(quoted, regexp.QuoteMeta(word))
+		if strings.Trim(word, "0123456789") == "" {
+			pattern.numbers = append(pattern.numbers, word)
 		}
 	}
-	if len(quoted) == 0 {
+	if len(quoted) > 0 {
+		pattern.words = sync.OnceValue(func() *regexp.Regexp {
+			return regexp.MustCompile(`(?i)\b` + strings.Join(quoted, `[^\pL\pN]+`) + `\b`)
+		})
+	}
+	return pattern
+}
+
+func (p productNamePattern) find(text string) []int {
+	if p.words == nil {
 		return nil
 	}
-	return regexp.MustCompile(`(?i)\b` + strings.Join(quoted, `[^\pL\pN]+`) + `\b`).FindStringIndex(text)
+	// Most texts lack the number of a CVE. Looking for that is far quicker.
+	for _, number := range p.numbers {
+		if !strings.Contains(text, number) {
+			return nil
+		}
+	}
+	return p.words().FindStringIndex(text)
 }
 
 func scopeProductKey(product string) string {

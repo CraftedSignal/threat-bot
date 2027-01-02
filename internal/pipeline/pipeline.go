@@ -478,6 +478,11 @@ func (p *Pipeline) ProcessWithPriority(ctx context.Context, items []scraper.RawI
 	urgent, ordinary := scraper.SplitIngestionPriority(items, priorities)
 	urgent, ordinary = p.withoutResting(urgent, urgentRest), p.withoutResting(ordinary, itemRests[len(itemRests)-1])
 	items = append(urgent, ordinary...)
+	if err := p.discardShelvedDrafts(items, time.Now()); err != nil {
+		p.failures.Log(shelvedReports, "starting reports over that were set aside failed", err)
+	} else {
+		p.failures.SucceededOrIdle(shelvedReports)
+	}
 	priorityEnd := len(urgent)
 	var priorityBlocks map[string]bool
 	for start := 0; start < len(items); {

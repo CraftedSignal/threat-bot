@@ -501,7 +501,11 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		return true
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
-		groundingResult = &GroundingResult{Grounded: true}
+		groundingResult = &GroundingResult{Grounded: true, Unproven: groundingResult.Unproven}
+	}
+	// A held correction was admitted for its finding, with a budget of its own.
+	if !resumeGroundingRecheck && state.owner == nil {
+		groundingResult = withCorrectionRequests(groundingResult, cleanedYAML, state.GroundingRepairedIssues)
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded {
 		for _, issue := range groundingResult.Issues {

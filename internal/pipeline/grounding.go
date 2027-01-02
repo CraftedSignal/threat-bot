@@ -80,6 +80,9 @@ type GroundingResult struct {
 	// for letter, which it does not for a value YAML escapes. A caller that
 	// looks for a quote in the values themselves reads it here.
 	Quotes []string `json:"-"`
+	// Unproven are omissions the checker could not show in the source, also
+	// when asked again, as hints for the writer. They do not block.
+	Unproven []string `json:"-"`
 }
 
 // GroundingFinding is one blocking checker finding. SourceQuote is the
@@ -339,8 +342,10 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var unproven []string
 	if completeness {
-		if err := g.repairMaterialOmissionEvidence(ctx, source, briefYAML, &report, refs); err != nil {
+		var err error
+		if unproven, err = g.repairMaterialOmissionEvidence(ctx, source, briefYAML, &report, refs); err != nil {
 			var contract *omissionEvidenceContractError
 			if errors.As(err, &contract) {
 				contract.Digest = groundingRequestDigest(sourceTitle, sourceContent, briefYAML, prompt, system, schema)
@@ -350,7 +355,7 @@ Assess the supplied YAML according to the system instructions, with verbatim quo
 	}
 
 	normalizedBrief := normalizeForQuote(briefYAML)
-	result := &GroundingResult{Issues: identityGroundingIssues(sourceTitle+"\n"+sourceContent, briefYAML)}
+	result := &GroundingResult{Issues: identityGroundingIssues(sourceTitle+"\n"+sourceContent, briefYAML), Unproven: unproven}
 	for _, issue := range report.Issues {
 		if !completeness && issue.Kind != groundingKindUnsupported {
 			return nil, fmt.Errorf("partial grounding returned an invalid issue kind %q", issue.Kind)

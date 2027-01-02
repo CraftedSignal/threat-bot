@@ -3,7 +3,6 @@ package llm_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,8 +32,8 @@ func TestGroundingSchemasThroughVertexRequestBoundary(t *testing.T) {
 	const brief = "title: Example Harbor security notice\naffected_products: [Example Harbor, OtherPlugin]\ncontent: Example Harbor needs an update.\n"
 	for _, tc := range []struct {
 		name, source, brief, answer string
-		wantGrounded, wantError     bool
-		wantCalls                   int
+		wantGrounded                bool
+		wantHints, wantCalls        int
 	}{
 		{name: "no targets", source: "A vendor notice.", brief: "title: Vendor notice\ncontent: A vendor notice.\n", answer: `{"issues":[]}`, wantGrounded: true, wantCalls: 1},
 		{name: "targets without eligible source evidence", source: "A vendor notice.", brief: brief, answer: `{"issues":[]}`, wantGrounded: true, wantCalls: 1},
@@ -42,11 +41,11 @@ func TestGroundingSchemasThroughVertexRequestBoundary(t *testing.T) {
 		{name: "unsupported claim empty metadata", source: source, brief: brief, answer: `{"issues":[{"kind":"unsupported_claim","field":"content","brief_quote":"Example Harbor needs an update.","reason":"Source does not support this claim.","subject":"","source_evidence_id":"","source_quote":""}]}`, wantCalls: 1},
 		{name: "minor omission empty metadata", source: source, brief: brief, answer: `{"issues":[{"kind":"omission","field":"content","brief_quote":"","reason":"Incidental background omitted.","subject":"","source_evidence_id":"","source_quote":""}]}`, wantGrounded: true, wantCalls: 1},
 		{name: "material omission empty quote fallback", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"Example Harbor","source_evidence_id":"","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantCalls: 1},
-		{name: "material omission empty reference without quote fails closed", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"Example Harbor","source_evidence_id":"","source_quote":"","reason":"Missing fixed release."}]}`, wantError: true, wantCalls: 2},
-		{name: "material omission empty target fails closed", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"","source_evidence_id":"","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantError: true, wantCalls: 2},
-		{name: "material omission missing metadata fails closed", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","reason":"Missing fixed release."}]}`, wantError: true, wantCalls: 2},
-		{name: "unknown source ID fails closed", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"Example Harbor","source_evidence_id":"unknown","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantError: true, wantCalls: 2},
-		{name: "wrong target fails closed", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"UnrelatedPlugin","source_evidence_id":"","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantError: true, wantCalls: 2},
+		{name: "material omission empty reference without quote is a hint", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"Example Harbor","source_evidence_id":"","source_quote":"","reason":"Missing fixed release."}]}`, wantGrounded: true, wantHints: 1, wantCalls: 2},
+		{name: "material omission empty target is a hint", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"","source_evidence_id":"","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantGrounded: true, wantHints: 1, wantCalls: 2},
+		{name: "material omission missing metadata is a hint", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","reason":"Missing fixed release."}]}`, wantGrounded: true, wantHints: 1, wantCalls: 2},
+		{name: "unknown source ID is a hint", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"Example Harbor","source_evidence_id":"unknown","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantGrounded: true, wantHints: 1, wantCalls: 2},
+		{name: "wrong target is a hint", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"UnrelatedPlugin","source_evidence_id":"","source_quote":"Example Harbor is fixed in 2.4.","reason":"Missing fixed release."}]}`, wantGrounded: true, wantHints: 1, wantCalls: 2},
 		{name: "finding-only correction quote fallback", source: source, brief: brief, answer: `{"issues":[{"kind":"material_omission","field":"content","subject":"UnrelatedPlugin","source_evidence_id":"","source_quote":"","reason":"Missing fixed release."}]}`, wantCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,13 +134,8 @@ func TestGroundingSchemasThroughVertexRequestBoundary(t *testing.T) {
 			target, _ := url.Parse(srv.URL)
 			client := llm.NewVertexAIClientForTest(&http.Client{Transport: groundingVertexTransport{target: target, base: srv.Client().Transport}})
 			result, err := pipeline.NewGroundingChecker(client).Check(context.Background(), "Vendor security notice", tc.source, tc.brief)
-			if tc.wantError {
-				var contract interface{ FailureKind() string }
-				if err == nil || result != nil || !errors.As(err, &contract) || contract.FailureKind() != "omission_evidence_contract" {
-					t.Fatalf("invalid finding must remain held, result=%+v error=%v", result, err)
-				}
-			} else if err != nil || result == nil || result.Grounded != tc.wantGrounded {
-				t.Fatalf("result=%+v error=%v grounded want=%v", result, err, tc.wantGrounded)
+			if err != nil || result == nil || result.Grounded != tc.wantGrounded || len(result.Unproven) != tc.wantHints {
+				t.Fatalf("result=%+v error=%v, want grounded=%v hints=%d", result, err, tc.wantGrounded, tc.wantHints)
 			}
 			if calls != tc.wantCalls {
 				t.Fatalf("HTTP calls=%d want=%d", calls, tc.wantCalls)

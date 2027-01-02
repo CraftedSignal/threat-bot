@@ -19,11 +19,6 @@ func TestEvidenceContractFailureReasonCodes(t *testing.T) {
 	}{
 		{"no target", "title: unrelated\n", "", "no_eligible_target", 1},
 		{"wrong count", syntheticIncompleteBrief, `{"evidence":[]}`, "correction_count_mismatch", 2},
-		{"changed target", strings.Replace(syntheticIncompleteBrief, "affected_products: [Example Harbor]", "affected_products: [Example Harbor, OtherPlugin]", 1), `{"evidence":[{"subject":"OtherPlugin","binding":"__quote__","source_quote":"` + sentinel + `"}]}`, "target_changed", 2},
-		{"legacy changed target", strings.Replace(syntheticIncompleteBrief, "affected_products: [Example Harbor]", "affected_products: [Example Harbor, OtherPlugin]", 1), `{"evidence":[{"subject":"OtherPlugin","source_quote":"` + sentinel + `"}]}`, "target_changed", 2},
-		{"invalid binding", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"not-json-` + sentinel + `"}]}`, "invalid_binding", 2},
-		{"unscoped binding", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"[\"Example Harbor\",\"src-invented\"]"}]}`, "reference_outside_target", 2},
-		{"invalid quote", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"__quote__","source_quote":"` + sentinel + `"}]}`, "invalid_corrected_evidence", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,6 +48,33 @@ func TestEvidenceContractFailureReasonCodes(t *testing.T) {
 			}
 			if seen, err := db.HasSeen(state.Item.SourceID); err != nil || seen {
 				t.Fatalf("held item was consumed: seen=%v err=%v", seen, err)
+			}
+		})
+	}
+}
+
+// The log says why an omission counts as unproven.
+func TestOmissionWithoutEvidenceLogsItsReasonCode(t *testing.T) {
+	const quoted = "not in the source"
+	for _, tc := range []struct {
+		name, brief, answer, reason string
+		calls                       int
+	}{
+		{"changed target", strings.Replace(syntheticIncompleteBrief, "affected_products: [Example Harbor]", "affected_products: [Example Harbor, OtherPlugin]", 1), `{"evidence":[{"subject":"OtherPlugin","binding":"__quote__","source_quote":"` + quoted + `"}]}`, "target_changed", 2},
+		{"legacy changed target", strings.Replace(syntheticIncompleteBrief, "affected_products: [Example Harbor]", "affected_products: [Example Harbor, OtherPlugin]", 1), `{"evidence":[{"subject":"OtherPlugin","source_quote":"` + quoted + `"}]}`, "target_changed", 2},
+		{"invalid binding", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"not-json-` + quoted + `"}]}`, "invalid_binding", 2},
+		{"unscoped binding", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"[\"Example Harbor\",\"src-invented\"]"}]}`, "reference_outside_target", 2},
+		{"invalid quote", syntheticIncompleteBrief, `{"evidence":[{"subject":"Example Harbor","binding":"__quote__","source_quote":"` + quoted + `"}]}`, "invalid_corrected_evidence", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &evidenceRepairLLM{report: groundingReport{Issues: []groundingIssue{{Kind: groundingKindMaterialOmission, Field: "content", Subject: "Example Harbor", SourceQuote: quoted, Reason: "Missing the fixed release."}}}, answer: tc.answer}
+			var logs bytes.Buffer
+			result, err := NewGroundingChecker(client).WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))).Check(context.Background(), "Example Harbor", syntheticCompletenessSource, tc.brief)
+			if err != nil || len(result.Issues) != 0 || len(result.Unproven) != 1 || client.calls != tc.calls {
+				t.Fatalf("unexpected result=%+v err=%v calls=%d", result, err, client.calls)
+			}
+			if !strings.Contains(logs.String(), `"failure":"`+tc.reason+`"`) {
+				t.Fatalf("missing reason %q in the log: %s", tc.reason, logs.String())
 			}
 		})
 	}

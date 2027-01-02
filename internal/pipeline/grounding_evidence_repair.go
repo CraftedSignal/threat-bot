@@ -45,9 +45,11 @@ func materialOmissionSubjects(brief string) []string {
 
 // A malformed checker response is not evidence against the brief. Give the
 // checker one chance to supply verifiable metadata for every rejected finding,
-// without allowing it to discard any blockers. The existing pipeline budget
-// still bounds retries, and an unresolved finding remains a check failure.
-func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, source, brief string, report *groundingReport, refs []scopedGroundingEvidence) error {
+// without allowing it to discard any blockers. An omission it still cannot show
+// in the source does not block: it leaves the report and is returned as a hint
+// for the writer. Only a reply that cannot be matched to the omissions, or a
+// brief that has nothing an omission could be about, remains a check failure.
+func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, source, brief string, report *groundingReport, refs []scopedGroundingEvidence) ([]string, error) {
 	type rejectedOmission struct {
 		groundingIssue
 		ValidationError string `json:"validation_error"`
@@ -67,14 +69,14 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 		}
 	}
 	if len(rejected) == 0 {
-		return nil
+		return nil, nil
 	}
 	subjects := materialOmissionSubjects(brief)
 	if len(subjects) == 0 {
-		return &omissionEvidenceContractError{Reason: "no_eligible_target", Detail: "material omission has no eligible brief target"}
+		return nil, &omissionEvidenceContractError{Reason: "no_eligible_target", Detail: "material omission has no eligible brief target"}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	rejectedJSON, _ := json.Marshal(rejected)
 	subjectJSON, _ := json.Marshal(subjects)
@@ -104,54 +106,76 @@ func (g *GroundingChecker) repairMaterialOmissionEvidence(ctx context.Context, s
 	g.logger.Info("correcting grounding omission evidence", "findings", len(rejected))
 	ctx = llm.WithCallMetadata(ctx, llm.CallMetadata{Stage: "grounding_evidence_repair"})
 	if err := g.llm.GenerateStructured(ctx, prompt, materialOmissionEvidenceSystem, schema, &corrected); err != nil {
-		return fmt.Errorf("evidence correction LLM call: %w", err)
+		return nil, fmt.Errorf("evidence correction LLM call: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(corrected.Evidence) != len(rejected) {
-		return &omissionEvidenceContractError{Reason: "correction_count_mismatch", Detail: fmt.Sprintf("evidence correction returned %d entries for %d rejected omissions", len(corrected.Evidence), len(rejected))}
+		return nil, &omissionEvidenceContractError{Reason: "correction_count_mismatch", Detail: fmt.Sprintf("evidence correction returned %d entries for %d rejected omissions", len(corrected.Evidence), len(rejected))}
 	}
-	for i, evidence := range corrected.Evidence {
-		issue := rejected[i].groundingIssue
-		originalTarget, targetWasEligible := canonicalOmissionSubject(issue.Subject, subjects)
-		if evidence.Binding != "" {
-			if evidence.Binding == omissionQuoteBinding {
-				if !containsString(subjects, evidence.Subject) || (targetWasEligible && evidence.Subject != originalTarget) {
-					return &omissionEvidenceContractError{Reason: "target_changed", Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
-				}
-				issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, ""
-			} else {
-				var pair []string
-				if err := json.Unmarshal([]byte(evidence.Binding), &pair); err != nil || len(pair) != 2 || !containsString(subjects, pair[0]) || (targetWasEligible && pair[0] != originalTarget) {
-					return &omissionEvidenceContractError{Reason: "invalid_binding", Detail: fmt.Sprintf("material omission %d has an invalid target/reference selection", i+1)}
-				}
-				if !containsString(omissionEvidenceBindings([]string{issue.Subject}, subjects, refs), evidence.Binding) {
-					return &omissionEvidenceContractError{Reason: "reference_outside_target", Detail: fmt.Sprintf("material omission %d selected a reference outside its target", i+1)}
-				}
-				issue.Subject, issue.SourceEvidenceID, issue.SourceQuote = pair[0], pair[1], ""
+	proven := slices.Clone(report.Issues)
+	var hints []string
+	for i, evidence := range slices.Backward(corrected.Evidence) {
+		issue, err := correctedOmission(rejected[i].groundingIssue, evidence, subjects, source, brief, refs)
+		if err == nil {
+			proven[indices[i]] = issue
+			continue
+		}
+		rejectedIssue := rejected[i].groundingIssue
+		g.logger.Info("material omission does not block: no evidence in the source", "field", rejectedIssue.Field, "subject", rejectedIssue.Subject, "reason", rejectedIssue.Reason, "failure", err.ReasonCode(), "failure_detail", err.EvidenceDetailCode())
+		proven = slices.Delete(proven, indices[i], indices[i]+1)
+		hints = append(hints, omissionHint(rejectedIssue))
+	}
+	slices.Reverse(hints)
+	report.Issues = proven
+	return hints, nil
+}
+
+// omissionHint puts an omission without evidence to the writer. It does not
+// start with the field: that would mark the field as disputed.
+func omissionHint(issue groundingIssue) string {
+	return fmt.Sprintf("hint without evidence (%s, %s): %s Add this only if the source states it; otherwise leave the brief as it is.", issue.Field, issue.Subject, strings.TrimSpace(issue.Reason))
+}
+
+// correctedOmission applies corrected evidence to an omission and checks it
+// against the source.
+func correctedOmission(issue groundingIssue, evidence materialOmissionEvidence, subjects []string, source, brief string, refs []scopedGroundingEvidence) (groundingIssue, *omissionEvidenceContractError) {
+	originalTarget, targetWasEligible := canonicalOmissionSubject(issue.Subject, subjects)
+	if evidence.Binding != "" {
+		if evidence.Binding == omissionQuoteBinding {
+			if !containsString(subjects, evidence.Subject) || (targetWasEligible && evidence.Subject != originalTarget) {
+				return issue, &omissionEvidenceContractError{Reason: "target_changed", Detail: "material omission changed its eligible target"}
 			}
+			issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, ""
 		} else {
-			// Preserve compatibility with providers that return the older quote/ID
-			// fields, but do not let compatibility bypass target preservation. The
-			// schema also offers an atomic target/reference binding.
-			correctedTarget, correctedTargetEligible := canonicalOmissionSubject(evidence.Subject, subjects)
-			if !correctedTargetEligible || (targetWasEligible && correctedTarget != originalTarget) {
-				return &omissionEvidenceContractError{Reason: "target_changed", Detail: fmt.Sprintf("material omission %d changed its eligible target", i+1)}
+			var pair []string
+			if err := json.Unmarshal([]byte(evidence.Binding), &pair); err != nil || len(pair) != 2 || !containsString(subjects, pair[0]) || (targetWasEligible && pair[0] != originalTarget) {
+				return issue, &omissionEvidenceContractError{Reason: "invalid_binding", Detail: "material omission has an invalid target/reference selection"}
 			}
-			issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, evidence.SourceEvidenceID
-		}
-		resolved, err := resolveMaterialOmission(issue, source, brief, refs)
-		if err != nil {
-			var coded interface{ EvidenceFailureCode() string }
-			subcode := ""
-			if errors.As(err, &coded) {
-				subcode = coded.EvidenceFailureCode()
+			if !containsString(omissionEvidenceBindings([]string{issue.Subject}, subjects, refs), evidence.Binding) {
+				return issue, &omissionEvidenceContractError{Reason: "reference_outside_target", Detail: "material omission selected a reference outside its target"}
 			}
-			return &omissionEvidenceContractError{Reason: "invalid_corrected_evidence", Subcode: subcode, Detail: fmt.Sprintf("material omission %d remains invalid after evidence correction: %v", i+1, err)}
+			issue.Subject, issue.SourceEvidenceID, issue.SourceQuote = pair[0], pair[1], ""
 		}
-		issue = resolved
-		report.Issues[indices[i]] = issue
+	} else {
+		// Preserve compatibility with providers that return the older quote/ID
+		// fields, but do not let compatibility bypass target preservation. The
+		// schema also offers an atomic target/reference binding.
+		correctedTarget, correctedTargetEligible := canonicalOmissionSubject(evidence.Subject, subjects)
+		if !correctedTargetEligible || (targetWasEligible && correctedTarget != originalTarget) {
+			return issue, &omissionEvidenceContractError{Reason: "target_changed", Detail: "material omission changed its eligible target"}
+		}
+		issue.Subject, issue.SourceQuote, issue.SourceEvidenceID = evidence.Subject, evidence.SourceQuote, evidence.SourceEvidenceID
 	}
-	return nil
+	resolved, err := resolveMaterialOmission(issue, source, brief, refs)
+	if err != nil {
+		var coded interface{ EvidenceFailureCode() string }
+		subcode := ""
+		if errors.As(err, &coded) {
+			subcode = coded.EvidenceFailureCode()
+		}
+		return issue, &omissionEvidenceContractError{Reason: "invalid_corrected_evidence", Subcode: subcode, Detail: fmt.Sprintf("material omission remains invalid after evidence correction: %v", err)}
+	}
+	return resolved, nil
 }

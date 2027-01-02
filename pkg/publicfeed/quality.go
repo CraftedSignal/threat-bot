@@ -15,6 +15,12 @@ type ContentQualityInput struct {
 	ActionPlan       map[string]any
 }
 
+// The objections a writer can settle by correcting the text.
+const (
+	MissingResponse = "CVE brief requires a substantive recommendation or evidence-backed action plan beyond inventory or verifying usage; include remediation or a concrete step to confirm it"
+	ScoreOnlyImpact = "impact section only reports a score or severity; explain source-supported consequences or state that impact details are unavailable"
+)
+
 // ContentQualityIssues rejects empty or operationally incomplete text without
 // imposing a length target or demanding details absent from the source.
 func ContentQualityIssues(input ContentQualityInput) []string {
@@ -27,10 +33,10 @@ func ContentQualityIssues(input ContentQualityInput) []string {
 	}
 	if input.HasCVE {
 		if !hasResponse(content, input.ActionPlan) {
-			issues = append(issues, "CVE brief requires a substantive recommendation or evidence-backed action plan beyond inventory or verifying usage; include remediation or a concrete step to confirm it")
+			issues = append(issues, MissingResponse)
 		}
 		if impact := markdownSection(content, map[string]bool{"impact": true, "impact & exploitation status": true}); scoreOnlyImpact(impact) {
-			issues = append(issues, "impact section only reports a score or severity; explain source-supported consequences or state that impact details are unavailable")
+			issues = append(issues, ScoreOnlyImpact)
 		}
 	}
 	return issues

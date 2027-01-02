@@ -16,10 +16,11 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/paidadmission"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"github.com/craftedsignal/threat-bot/pkg/publicfeed"
 	"gopkg.in/yaml.v3"
 )
 
-const heldCorrectionResponseFinding = "CVE brief requires a substantive recommendation or evidence-backed action plan beyond inventory or verifying usage; include remediation or a concrete step to confirm it"
+const heldCorrectionResponseFinding = publicfeed.MissingResponse
 const heldCorrectionLease = 10 * time.Minute
 const heldCorrectionHeartbeat = time.Minute
 const heldCorrectionProbePause = 2 * time.Hour

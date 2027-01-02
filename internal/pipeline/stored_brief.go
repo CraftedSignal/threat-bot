@@ -32,8 +32,8 @@ func readBriefFacts(briefYAML string) briefFacts {
 	}
 }
 
-// maxKnownBriefs bounds briefFactsCache, at about one KiB for each brief. A
-// month has about 7,000 briefs.
+// maxKnownBriefs bounds the briefs a Deduplicator knows, at about one KiB for
+// each. A month has about 7,000.
 const maxKnownBriefs = 50000
 
 // briefFactsCache parses a stored brief once per version. Every finished brief
@@ -41,6 +41,7 @@ const maxKnownBriefs = 50000
 // month, and some of them list a thousand CVEs: parsing them anew took twenty
 // seconds for each finished brief.
 type briefFactsCache struct {
+	limit int
 	mu    sync.Mutex
 	known map[string]knownBrief // by draft ID
 }
@@ -62,8 +63,14 @@ func (c *briefFactsCache) of(draft *storage.Draft) briefFacts {
 	facts := readBriefFacts(draft.BriefYAML)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.known == nil || len(c.known) >= maxKnownBriefs {
+	if c.known == nil {
 		c.known = make(map[string]knownBrief)
+	}
+	if !ok && len(c.known) >= c.limit {
+		for id := range c.known { // any one will do
+			delete(c.known, id)
+			break
+		}
 	}
 	c.known[draft.ID] = knownBrief{text: text, facts: facts}
 	return facts

@@ -220,7 +220,7 @@ type Deduplicator struct {
 
 // NewDeduplicator creates a Deduplicator backed by the given DB.
 func NewDeduplicator(db *storage.DB, logger *slog.Logger) *Deduplicator {
-	return &Deduplicator{db: db, logger: logger, facts: &briefFactsCache{}}
+	return &Deduplicator{db: db, logger: logger, facts: &briefFactsCache{limit: maxKnownBriefs}}
 }
 
 // activeEntries removes index rows that can no longer lead to a live draft.

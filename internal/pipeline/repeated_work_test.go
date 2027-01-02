@@ -113,6 +113,21 @@ func TestComparingFinishedBriefsParsesAStoredBriefOncePerVersion(t *testing.T) {
 	}
 }
 
+// A check can go through more briefs than the cache holds. Emptying it then
+// would parse all of them again at every check.
+func TestFullBriefCacheKeepsWhatItHolds(t *testing.T) {
+	cache := &briefFactsCache{limit: 10}
+	for i := range 25 {
+		draft := &storage.Draft{ID: fmt.Sprintf("draft-%d", i), BriefYAML: fmt.Sprintf("id: brief-%d\n", i)}
+		if facts := cache.of(draft); facts.id != fmt.Sprintf("brief-%d", i) {
+			t.Fatalf("facts of draft %d are those of %q", i, facts.id)
+		}
+		if want := min(i+1, 10); len(cache.known) != want {
+			t.Fatalf("the cache holds %d briefs after %d, want %d", len(cache.known), i+1, want)
+		}
+	}
+}
+
 // A new brief must not take the ID or address of another brief of its month.
 // All seven thousand of them used to be parsed for each new one.
 func TestUniqueIdentityParsesAStoredBriefOncePerVersion(t *testing.T) {

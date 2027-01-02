@@ -38,6 +38,37 @@ func TestUnmarshalJSON_SingleElementArray(t *testing.T) {
 	}
 }
 
+// A model sometimes answers with the list alone when the object it was asked for
+// holds nothing else. Failure cases: only the first entry is read, as if it were
+// the object, so that the answer seems to be empty; the object is taken for an
+// entry when it comes in a list.
+func TestUnmarshalJSONAcceptsABareList(t *testing.T) {
+	type answer struct {
+		Leads []struct {
+			Lead string `json:"lead"`
+		} `json:"hunt_leads"`
+	}
+	for name, tc := range map[string]struct {
+		raw   string
+		leads int
+	}{
+		"bare":    {`[{"lead":"a"},{"lead":"b"}]`, 2},
+		"empty":   {`[]`, 0},
+		"object":  {`{"hunt_leads":[{"lead":"a"},{"lead":"b"}]}`, 2},
+		"wrapped": {`[{"hunt_leads":[{"lead":"a"},{"lead":"b"}]}]`, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got answer
+			if err := unmarshalJSON(tc.raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Leads) != tc.leads || tc.leads == 2 && got.Leads[0].Lead+got.Leads[1].Lead != "ab" {
+				t.Errorf("leads = %+v", got.Leads)
+			}
+		})
+	}
+}
+
 func TestUnmarshalJSON_CodeFencedObject(t *testing.T) {
 	raw := "```json\n{\"credibility\":5,\"actionability\":4,\"novelty\":3,\"summary\":\"fenced\"}\n```"
 	var got quality

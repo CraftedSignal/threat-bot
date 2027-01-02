@@ -4,15 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 )
 
 // unmarshalJSON decodes LLM output into out. It tolerates common Gemini quirks:
-// markdown code fences, single objects wrapped in one-element arrays,
-// unsupported JSON escapes inside strings, trailing commas and a missing last
-// brace. If the raw text cannot be coerced into out, the original text is included in the error
-// for diagnostics.
+// markdown code fences, single objects wrapped in one-element arrays, a bare
+// list in place of an object that holds only this list, unsupported JSON escapes
+// inside strings, trailing commas and a missing last brace. If the raw text
+// cannot be coerced into out, the original text is included in the error for
+// diagnostics.
 func unmarshalJSON(text string, out any) error {
 	cleaned := completeBrackets(removeTrailingCommas(escapeUnsupportedJSONEscapes(stripFences(text))))
 
@@ -29,6 +31,16 @@ func unmarshalJSON(text string, out any) error {
 	if aerr := json.Unmarshal([]byte(cleaned), &arr); aerr != nil {
 		return fmt.Errorf("parsing LLM JSON response: %w (raw: %s)", err, text)
 	}
+	if name := onlyList(out); name != "" {
+		var first map[string]json.RawMessage
+		if len(arr) > 0 {
+			_ = json.Unmarshal(arr[0], &first) // an entry that is no object has no fields
+		}
+		if first[name] == nil {
+			// The answer is the list itself, not the object in a list.
+			arr = []json.RawMessage{[]byte(`{"` + name + `":` + cleaned + `}`)}
+		}
+	}
 	if len(arr) == 0 {
 		return fmt.Errorf("parsing LLM JSON response: empty array (raw: %s)", text)
 	}
@@ -36,6 +48,17 @@ func unmarshalJSON(text string, out any) error {
 		return fmt.Errorf("parsing LLM JSON response: %w (raw: %s)", uerr, text)
 	}
 	return nil
+}
+
+// onlyList returns the JSON name of the list in a pointer to a struct that has
+// no other field, and "" for anything else.
+func onlyList(out any) string {
+	t := reflect.TypeOf(out)
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct || t.Elem().NumField() != 1 || t.Elem().Field(0).Type.Kind() != reflect.Slice {
+		return ""
+	}
+	name, _, _ := strings.Cut(t.Elem().Field(0).Tag.Get("json"), ",")
+	return name
 }
 
 // completeBrackets closes what is still open after the last bracket of an

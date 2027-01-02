@@ -67,18 +67,58 @@ func (p *Publisher) fetchObject(ref ObjectReference) ([]byte, error) {
 	return raw, nil
 }
 
-func (p *Publisher) resolveObjectReference(raw []byte) ([]byte, error) {
+// objectStored reports whether the bucket still has the whole object, without
+// downloading it. Its name is the hash of its bytes and it is never overwritten.
+func (p *Publisher) objectStored(ref ObjectReference) (bool, error) {
+	if err := ref.Validate(); err != nil {
+		return false, err
+	}
+	client, err := p.gcsClient()
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, ref.URL, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("checking feed object: %w", err)
+	}
+	discardClose(resp.Body)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return resp.ContentLength == ref.Size, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("checking feed object: GCS HTTP %d", resp.StatusCode)
+}
+
+// objectReference returns the pointer in raw, or nil if raw is the payload itself.
+func objectReference(raw []byte) (*ObjectReference, error) {
 	var marker struct {
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(raw, &marker) != nil || marker.Type != publicfeed.FeedObjectType {
-		return raw, nil
+		return nil, nil
 	}
 	var ref ObjectReference
 	if err := json.Unmarshal(raw, &ref); err != nil {
 		return nil, fmt.Errorf("decoding feed object reference: %w", err)
 	}
-	return p.fetchObject(ref)
+	return &ref, nil
+}
+
+func (p *Publisher) resolveObjectReference(raw []byte) ([]byte, error) {
+	ref, err := objectReference(raw)
+	if err != nil {
+		return nil, err
+	}
+	if ref == nil {
+		return raw, nil
+	}
+	return p.fetchObject(*ref)
 }
 
 func (p *Publisher) storeObject(raw []byte) (*ObjectReference, error) {

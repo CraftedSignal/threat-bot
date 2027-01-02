@@ -443,3 +443,14 @@ func TestTimestampOnlySourceUpdateDoesNotRegenerateCompletedEvidence(t *testing.
 		t.Fatal("new signal not acknowledged")
 	}
 }
+
+// Every visit of every item compares several keys, so a key must not put all
+// prompts and schemas together again.
+func TestProcessingKeyReusesWhatIsTheSameForEveryItem(t *testing.T) {
+	p := New(Config{LLMClient: noopLLM{}, Logger: quietLogger()})
+	item := scraper.RawItem{SourceID: "nvd:CVE-2026-1", Source: "nvd", Title: "Flaw"}
+	p.processingKey(item)
+	if allocs := testing.AllocsPerRun(100, func() { p.processingKey(item) }); allocs > 30 {
+		t.Fatalf("one key takes %.0f allocations", allocs)
+	}
+}

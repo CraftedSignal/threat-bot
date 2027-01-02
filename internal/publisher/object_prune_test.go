@@ -148,10 +148,15 @@ func (g *fakeGCS) roundTrip(req *http.Request) (*http.Response, error) {
 		g.generation++
 		g.objects[name] = &fakeGCSObject{data: data, generation: strconv.Itoa(1700000000000000 + g.generation), created: time.Now()}
 		return objectResponse(http.StatusOK, []byte(`{}`)), nil
-	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/"+pruneBucket+"/"):
+	case (req.Method == http.MethodGet || req.Method == http.MethodHead) && strings.HasPrefix(req.URL.Path, "/"+pruneBucket+"/"):
 		o, ok := g.objects[strings.TrimPrefix(req.URL.Path, "/"+pruneBucket+"/")]
 		if !ok {
 			return objectResponse(http.StatusNotFound, nil), nil
+		}
+		if req.Method == http.MethodHead {
+			response := objectResponse(http.StatusOK, nil)
+			response.ContentLength = int64(len(o.data))
+			return response, nil
 		}
 		return objectResponse(http.StatusOK, o.data), nil
 	}

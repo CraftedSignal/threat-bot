@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -71,6 +72,7 @@ type Publisher struct {
 	blobDeadlineMax  time.Duration   // cap on a blob download's deadline
 	blobBackoff      []time.Duration // waits between attempts; len+1 attempts
 	blobCache        *blobDiskCache  // optional bounded cache of raw immutable bytes
+	partLimit        int             // largest encrypted part in bytes; zero means feedstore.MaxArtifact
 	// GitHub API rate-limit state. Updated from every response's
 	// X-RateLimit-* headers; consulted before the next request so
 	// long backfill runs back off automatically when the remaining
@@ -88,6 +90,7 @@ type Publisher struct {
 	rejectedIDs        []string          // brief IDs the latest segmented flush rejected
 	manualAt           time.Time         // nonzero only during selected manual staging
 	publication        *gitPublication
+	known              releaseMemory    // what earlier releases learned about published files
 	outbox             OutboxStore      // optional durable copy of pending briefs and digests
 	outboxSeq          map[string]int64 // outbox ID -> seq of the snapshot currently buffered
 	// Retirements restored from the outbox after a restart, by retired brief
@@ -149,7 +152,7 @@ func (p *Publisher) PublishedBriefs() (map[string][]string, error) {
 	}
 	briefs := make(map[string][]string, len(identity.byID))
 	for id, location := range identity.byID {
-		briefs[id] = location.cves
+		briefs[id] = slices.Clone(location.cves)
 	}
 	return briefs, nil
 }

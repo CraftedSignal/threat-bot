@@ -7,8 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"path"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -102,11 +106,22 @@ func (p *Publisher) publishSTIXBundle() error {
 	now := p.publicationTime()
 	generated := now.Format("2006-01-02T15:04:05.000Z")
 	monthEntries := make([]stixIndexEntry, 0, 4)
-	recent30, err := p.forEachSTIXMonth(manifest, now, func(month string, briefs []BundleBrief) error {
-		entry, publishErr := p.publishImmutableSTIXArtifact(month, briefs, generated)
-		if publishErr != nil {
-			return publishErr
+	recent30, err := p.forEachSTIXMonth(manifest, now, func(month stixMonth) error {
+		entry, finished, err := p.finishedSTIX(month)
+		if err != nil {
+			return err
 		}
+		if !finished {
+			briefs, err := month.briefs()
+			if err != nil {
+				return err
+			}
+			if entry, err = p.publishImmutableSTIXArtifact(month.name, briefs, generated); err != nil {
+				return err
+			}
+			p.known.keepSTIX(month, entry)
+		}
+		entry.Generated = generated
 		monthEntries = append(monthEntries, entry)
 		return nil
 	})
@@ -176,12 +191,6 @@ func (p *Publisher) publishImmutableSTIXArtifact(month string, briefs []BundleBr
 		}
 		return stixIndexEntry{}, fmt.Errorf("generating STIX bundle for %s: %w", month, err)
 	}
-	if err := ValidateSTIX(bundleJSON, len(briefs)); err != nil {
-		if month == "" {
-			return stixIndexEntry{}, fmt.Errorf("validating 30-day STIX bundle: %w", err)
-		}
-		return stixIndexEntry{}, fmt.Errorf("validating STIX bundle for %s: %w", month, err)
-	}
 
 	publicPath := immutableSTIXPath(month, bundleJSON)
 	entry, err := newSTIXIndexEntry(month, publicPath, bundleJSON, briefs, generated)
@@ -192,34 +201,32 @@ func (p *Publisher) publishImmutableSTIXArtifact(month string, briefs []BundleBr
 		return stixIndexEntry{}, fmt.Errorf("indexing STIX bundle for %s: %w", month, err)
 	}
 	repoPath := "site/static" + publicPath
-	existing, _, err := p.fetchJSONFile(repoPath)
+	// ExportSTIX validated these bytes. From here on their hash stands for them.
+	exists, same, err := p.holdsSTIX(repoPath, entry)
 	if err != nil {
 		return stixIndexEntry{}, fmt.Errorf("checking immutable STIX artifact %s: %w", repoPath, err)
 	}
-	if existing != nil && !bytes.Equal(existing, bundleJSON) {
+	if exists && !same {
 		return stixIndexEntry{}, fmt.Errorf("immutable STIX path collision at %s", repoPath)
 	}
-	if existing == nil {
+	if !exists {
 		message := fmt.Sprintf("chore: add immutable STIX artifact %s (%d briefs)", entry.Path, len(briefs))
 		if err := p.putSTIXPayload(repoPath, bundleJSON, "", message); err != nil {
-			concurrent, _, concurrentErr := p.fetchJSONFile(repoPath)
+			_, same, concurrentErr := p.holdsSTIX(repoPath, entry)
 			if concurrentErr != nil {
 				return stixIndexEntry{}, fmt.Errorf("checking immutable %s after upload race: %w", repoPath, concurrentErr)
 			}
-			if !bytes.Equal(concurrent, bundleJSON) {
+			if !same {
 				return stixIndexEntry{}, fmt.Errorf("uploading immutable %s: %w", repoPath, err)
 			}
 		}
 	}
-	confirmed, _, err := p.fetchJSONFile(repoPath)
+	_, same, err = p.holdsSTIX(repoPath, entry)
 	if err != nil {
 		return stixIndexEntry{}, fmt.Errorf("confirming immutable STIX artifact %s: %w", repoPath, err)
 	}
-	if !bytes.Equal(confirmed, bundleJSON) {
+	if !same {
 		return stixIndexEntry{}, fmt.Errorf("immutable STIX artifact %s is missing or changed after upload", repoPath)
-	}
-	if err := ValidateSTIX(confirmed, len(briefs)); err != nil {
-		return stixIndexEntry{}, fmt.Errorf("validating stored immutable STIX artifact %s: %w", repoPath, err)
 	}
 	return entry, nil
 }
@@ -233,17 +240,12 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 	if gitData == nil {
 		return fmt.Errorf("immutable STIX artifact %s is missing before compatibility alias publication", repoPath)
 	}
-	data, err := p.resolveObjectReference(gitData)
+	ref, err := objectReference(gitData)
 	if err != nil {
 		return fmt.Errorf("resolving immutable STIX artifact %s: %w", repoPath, err)
 	}
-	sum := sha256.Sum256(data)
-	checksum := "sha256:" + hex.EncodeToString(sum[:])
-	if len(data) != entry.SizeBytes || checksum != entry.Checksum {
+	if !entry.describes(gitData, ref) {
 		return fmt.Errorf("immutable STIX artifact %s changed before compatibility alias publication", repoPath)
-	}
-	if err := ValidateSTIX(data, entry.ReportCount); err != nil {
-		return fmt.Errorf("validating immutable STIX artifact %s for compatibility alias: %w", repoPath, err)
 	}
 
 	aliasRepoPath := "site/static/stix.json"
@@ -251,7 +253,11 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 		aliasRepoPath = "site/static/stix/" + entry.Month + ".json"
 	}
 	if p.backend == "gcs" {
-		_, err := p.stageStorageFile(aliasRepoPath, data)
+		data, err := p.resolveObjectReference(gitData)
+		if err != nil {
+			return fmt.Errorf("resolving immutable STIX artifact %s: %w", repoPath, err)
+		}
+		_, err = p.stageStorageFile(aliasRepoPath, data)
 		return err
 	}
 	if p.publication != nil {
@@ -269,6 +275,10 @@ func (p *Publisher) publishSTIXCompatibilityAliasFromImmutable(entry stixIndexEn
 			p.publication.staged[aliasRepoPath] = stagedGitFile{sha: blobSHA, size: int64(len(gitData))}
 		}
 		return nil
+	}
+	data, err := p.resolveObjectReference(gitData)
+	if err != nil {
+		return fmt.Errorf("resolving immutable STIX artifact %s: %w", repoPath, err)
 	}
 	message := fmt.Sprintf("chore: refresh STIX compatibility alias %s (%d briefs)", aliasRepoPath, entry.ReportCount)
 	if err := p.publishSTIXCompatibilityAlias(aliasRepoPath, data, message); err != nil {
@@ -355,7 +365,18 @@ func (p *Publisher) putSTIXPayload(path string, data []byte, sha, message string
 	return p.putJSONFile(path, ref, sha, message)
 }
 
-func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, visit func(string, []BundleBrief) error) ([]BundleBrief, error) {
+// stixMonth is one month of the 90-day window.
+type stixMonth struct {
+	name    string
+	source  string                        // what its file is built from
+	reports int                           // briefs inside the window
+	briefs  func() ([]BundleBrief, error) // those briefs, sorted by ID; reads what has not been read yet
+}
+
+// forEachSTIXMonth visits the months of the 90-day window, newest first, and
+// returns the briefs of the last 30 days. It finishes one month before it reads
+// the next, and it reads only the parts whose briefs somebody asks for.
+func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, visit func(stixMonth) error) ([]BundleBrief, error) {
 	cutoff90 := now.Add(-90 * 24 * time.Hour)
 	cutoff30 := now.Add(-30 * 24 * time.Hour)
 	firstMonth := SegmentKey(cutoff90)
@@ -379,11 +400,11 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 		}
 		entriesByMonth[month] = append(entriesByMonth[month], segment)
 	}
-	files, err := p.listDir("output/briefs")
+	blobs, err := p.listBlobs(partsDir)
 	if err != nil {
 		return nil, fmt.Errorf("listing STIX source segments: %w", err)
 	}
-	for _, name := range files {
+	for _, name := range slices.Sorted(maps.Keys(blobs)) {
 		path := "briefs/" + name
 		if !monthlySegmentPath.MatchString(path) {
 			continue
@@ -399,48 +420,85 @@ func (p *Publisher) forEachSTIXMonth(manifest *SegmentManifest, now time.Time, v
 
 	recent30 := make([]BundleBrief, 0)
 	seenBriefs := make(map[string]string)
-	for _, month := range segmentMonths {
-		path := "output/" + segmentPath(month)
-		content := &SegmentContent{}
-		for _, entry := range entriesByMonth[month] {
-			part, _, err := p.fetchManifestSegment(entry)
+	for _, name := range segmentMonths {
+		parts := entriesByMonth[name]
+		contents := make([]*SegmentContent, len(parts))
+		month := stixMonth{name: name, source: p.publicationSiteURL()}
+		recent := false
+		for i, entry := range parts {
+			part, content, err := p.learnPart(entry, blobs[path.Base(entry.Path)], false)
 			if err != nil {
 				return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", entry.Path, err)
 			}
-			content.Briefs = append(content.Briefs, part.Briefs...)
-		}
-		briefs := content.Briefs[:0]
-		for _, raw := range content.Briefs {
-			brief := NormalizePublicationMetadata(raw)
-			published, parseErr := time.Parse(time.RFC3339Nano, brief.PublishedAt)
-			if parseErr != nil {
-				return nil, fmt.Errorf("brief %q in %s has invalid published_at: %w", brief.ID, path, parseErr)
-			}
-			if SegmentKey(published) != month {
-				return nil, fmt.Errorf("brief %q published in %s is stored in segment %s", brief.ID, SegmentKey(published), month)
-			}
-			if published.Before(cutoff90) {
-				continue
-			}
-			if previousMonth, duplicate := seenBriefs[brief.ID]; duplicate {
-				return nil, fmt.Errorf("duplicate canonical brief id %q in STIX segments %s and %s", brief.ID, previousMonth, month)
-			}
-			seenBriefs[brief.ID] = month
-			briefs = append(briefs, brief)
-			if !published.Before(cutoff30) {
-				recent30 = append(recent30, brief)
+			contents[i] = content
+			month.source += " " + part.blob
+			for _, brief := range part.briefs {
+				published, err := time.Parse(time.RFC3339Nano, brief.publishedAt)
+				if err != nil {
+					return nil, fmt.Errorf("brief %q in output/%s has invalid published_at: %w", brief.id, entry.Path, err)
+				}
+				if SegmentKey(published) != name {
+					return nil, fmt.Errorf("brief %q published in %s is stored in segment %s", brief.id, SegmentKey(published), name)
+				}
+				if published.Before(cutoff90) {
+					continue
+				}
+				if previousMonth, duplicate := seenBriefs[brief.id]; duplicate {
+					return nil, fmt.Errorf("duplicate canonical brief id %q in STIX segments %s and %s", brief.id, previousMonth, name)
+				}
+				seenBriefs[brief.id] = name
+				month.reports++
+				recent = recent || !published.Before(cutoff30)
 			}
 		}
-		if len(briefs) == 0 {
+		if month.reports == 0 {
 			continue
 		}
-		sort.Slice(briefs, func(i, j int) bool { return briefs[i].ID < briefs[j].ID })
-		if err := visit(month, briefs); err != nil {
+		month.briefs = sync.OnceValues(func() ([]BundleBrief, error) { return p.briefsSince(cutoff90, parts, contents) })
+		if err := visit(month); err != nil {
 			return nil, err
+		}
+		if recent {
+			briefs, err := month.briefs()
+			if err != nil {
+				return nil, err
+			}
+			for _, brief := range briefs {
+				if published, err := time.Parse(time.RFC3339Nano, brief.PublishedAt); err == nil && !published.Before(cutoff30) {
+					recent30 = append(recent30, brief)
+				}
+			}
 		}
 	}
 	sort.Slice(recent30, func(i, j int) bool { return recent30[i].ID < recent30[j].ID })
 	return recent30, nil
+}
+
+// briefsSince returns the briefs of the parts that were published at the cutoff
+// or later, sorted by ID. It reads the parts that contents does not have.
+func (p *Publisher) briefsSince(cutoff time.Time, parts []SegmentEntry, contents []*SegmentContent) ([]BundleBrief, error) {
+	var briefs []BundleBrief
+	for i, entry := range parts {
+		content := contents[i]
+		if content == nil {
+			var err error
+			if content, _, err = p.fetchManifestSegment(entry); err != nil {
+				return nil, fmt.Errorf("fetching eligible STIX segment %s: %w", entry.Path, err)
+			}
+		}
+		for _, raw := range content.Briefs {
+			brief := NormalizePublicationMetadata(raw)
+			published, err := time.Parse(time.RFC3339Nano, brief.PublishedAt)
+			if err != nil {
+				return nil, fmt.Errorf("brief %q in output/%s has invalid published_at: %w", brief.ID, entry.Path, err)
+			}
+			if !published.Before(cutoff) {
+				briefs = append(briefs, brief)
+			}
+		}
+	}
+	sort.Slice(briefs, func(i, j int) bool { return briefs[i].ID < briefs[j].ID })
+	return briefs, nil
 }
 
 func newSTIXIndexEntry(month, path string, data []byte, briefs []BundleBrief, generated string) (stixIndexEntry, error) {

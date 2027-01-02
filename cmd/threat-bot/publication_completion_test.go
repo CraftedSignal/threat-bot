@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -269,5 +270,77 @@ func TestServicePublisherDropsRejectedQueuedDraftBeforeGit(t *testing.T) {
 	}
 	if len(rows) != 0 || draft.Status != storage.StatusRejected || claim.Status == "published" {
 		t.Fatalf("rejection not preserved: rows=%d draft=%s claim=%s", len(rows), draft.Status, claim.Status)
+	}
+}
+
+type publicBriefs struct {
+	ids map[string]bool
+	err error
+}
+
+func (p publicBriefs) PublishedBriefIDs() (map[string]bool, error) { return p.ids, p.err }
+
+// Updates published waiting drafts without finishing them, so their public
+// briefs counted as missing. Ways the repair can go wrong, each checked below:
+//   - a public brief's draft still waits afterwards (the defect);
+//   - a draft that is held and not public gets approved;
+//   - a refused update of a public brief leaves the operator's list;
+//   - a rejected draft comes back;
+//   - an unreadable feed approves anything or hides the failure.
+func TestDraftsOfPublicBriefsAreFinished(t *testing.T) {
+	db, _ := publicationStateDB(t)
+	defer db.Close()
+	add := func(id string) {
+		t.Helper()
+		if err := db.CreateDraft(&storage.Draft{ID: id, Status: storage.StatusPending, BriefYAML: "id: brief-" + id + "\ntitle: " + id, CreatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"public", "held", "refused-update", "rejected"} {
+		add(id)
+	}
+	if err := db.UpdateDraftStatus("rejected", storage.StatusRejected, "duplicate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateDraftStatus("refused-update", storage.StatusApproved, ""); err != nil {
+		t.Fatal(err)
+	}
+	const refused = "id: brief-refused-update\ntitle: changed"
+	if err := db.UpdateDraftYAMLWithPublication("refused-update", refused, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.HoldPublicationIntent("refused-update", refused, "a check refused it"); err != nil {
+		t.Fatal(err)
+	}
+	statuses := func() map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for _, id := range []string{"draft-one", "public", "held", "refused-update", "rejected"} {
+			d, err := db.GetDraft(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[id] = d.Status
+		}
+		return out
+	}
+	before := statuses()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := finishPublishedDrafts(db, publicBriefs{err: errors.New("feed unavailable")}, logger); err == nil {
+		t.Fatal("an unreadable feed was reported as success")
+	}
+	if got := statuses(); !maps.Equal(got, before) {
+		t.Fatalf("an unreadable feed changed drafts: %v", got)
+	}
+	public := publicBriefs{ids: map[string]bool{"brief-public": true, "brief-refused-update": true, "brief-rejected": true}}
+	want := maps.Clone(before)
+	want["public"] = storage.StatusApproved
+	for range 2 {
+		if err := finishPublishedDrafts(db, public, logger); err != nil {
+			t.Fatal(err)
+		}
+		if got := statuses(); !maps.Equal(got, want) {
+			t.Fatalf("drafts after the repair: %v, want %v", got, want)
+		}
 	}
 }

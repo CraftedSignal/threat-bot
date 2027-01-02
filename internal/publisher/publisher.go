@@ -131,16 +131,26 @@ func (p *Publisher) PublishedBriefExists(id string) (bool, error) {
 	if id == "" {
 		return false, fmt.Errorf("published brief ID is required")
 	}
+	ids, err := p.PublishedBriefIDs()
+	return ids[id], err
+}
+
+// PublishedBriefIDs returns the canonical ID of every brief currently listed
+// in the segmented feed.
+func (p *Publisher) PublishedBriefIDs() (map[string]bool, error) {
 	manifest, _, err := p.fetchManifest()
 	if err != nil {
-		return false, fmt.Errorf("fetching manifest: %w", err)
+		return nil, fmt.Errorf("fetching manifest: %w", err)
 	}
 	identity, err := p.loadCanonicalIdentity(manifest, nil)
 	if err != nil {
-		return false, fmt.Errorf("loading canonical brief identity: %w", err)
+		return nil, fmt.Errorf("loading canonical brief identity: %w", err)
 	}
-	_, exists := identity.byID[id]
-	return exists, nil
+	ids := make(map[string]bool, len(identity.byID))
+	for id := range identity.byID {
+		ids[id] = true
+	}
+	return ids, nil
 }
 
 // NewestPublicBrief returns the publish date of the newest brief whose public

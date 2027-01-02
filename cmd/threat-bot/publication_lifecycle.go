@@ -13,6 +13,7 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/publisher"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"gopkg.in/yaml.v3"
 )
 
 // newServicePublisher builds a publisher with durable outbox and idempotent
@@ -127,6 +128,48 @@ func finishCommittedDraft(db draftPublicationStore, draft publisher.DraftPublica
 			return fmt.Errorf("completing committed rumour candidate: %w", err)
 		}
 	}
+	return nil
+}
+
+// finishPublishedDrafts approves the waiting drafts whose brief is public
+// already. Before an update finished the waiting draft it publishes, such
+// drafts waited for good: an alert reported their briefs as missing, and no
+// later exploitation listing reached them. A draft that was approved before
+// and waits again holds a refused update for the operator, so it stays.
+func finishPublishedDrafts(db *storage.DB, pub interface {
+	PublishedBriefIDs() (map[string]bool, error)
+}, logger *slog.Logger) error {
+	// Collect first, write after: updates must not run under an open cursor.
+	waiting := map[string]string{} // draft ID to brief ID
+	for draft, err := range db.DraftsWithStatus(storage.StatusPending) {
+		if err != nil {
+			return err
+		}
+		var brief struct {
+			ID string `yaml:"id"`
+		}
+		if draft.ReviewedAt == nil && yaml.Unmarshal([]byte(draft.BriefYAML), &brief) == nil {
+			waiting[draft.ID] = brief.ID
+		}
+	}
+	if len(waiting) == 0 {
+		return nil
+	}
+	public, err := pub.PublishedBriefIDs()
+	if err != nil {
+		return err
+	}
+	finished := 0
+	for draftID, briefID := range waiting {
+		if !public[briefID] {
+			continue
+		}
+		if err := finishCommittedDraft(db, publisher.DraftPublication{DraftID: draftID}); err != nil {
+			return err
+		}
+		finished++
+	}
+	logger.Info("waiting drafts of public briefs finished", "finished", finished, "still_waiting", len(waiting)-finished)
 	return nil
 }
 

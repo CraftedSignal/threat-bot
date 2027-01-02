@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
@@ -178,5 +179,61 @@ func TestRumourDraftQueuesClaimWithoutMarkingPublished(t *testing.T) {
 	}
 	if queued.Status != storage.StatusPending {
 		t.Fatal("buffered rumour draft approved")
+	}
+}
+
+// Three widely reported CVEs had a public brief, and an error reported each as
+// missing: a merge had published the waiting draft and left it waiting. Ways a
+// merge can go wrong here, each checked below:
+//   - it publishes a waiting draft without finishing it (the defect);
+//   - it finishes the draft before the feed has the brief;
+//   - an update of an approved draft asks for its approval again;
+//   - an update that is queued only in the database loses the draft.
+func TestMergeThatPublishesAWaitingDraftFinishesIt(t *testing.T) {
+	base := recoveryBase + recoveryNarrative
+	item := scraper.RawItem{SourceID: "vendor:two", Source: "vendor", Title: "WidgetServer security advisory", URL: "https://vendor.example/second"}
+	steps := map[string]func(*Pipeline) error{
+		"rebuilt brief": func(p *Pipeline) error {
+			return p.mergeAssembledBriefIntoDraft("draft", strings.Replace(base, "severity: high", "severity: critical", 1), item)
+		},
+		"new signal": func(p *Pipeline) error {
+			return p.mergeIntoDraft(context.Background(), "draft", &ExtractionResult{AffectedOS: []string{"Windows Server 2022"}}, item)
+		},
+		"stored update": func(p *Pipeline) error {
+			if err := p.db.UpdateDraftYAMLWithPublication("draft", strings.Replace(base, "severity: high", "severity: critical", 1), true, false); err != nil {
+				return err
+			}
+			return p.recoverPublicationIntents()
+		},
+	}
+	for name, step := range steps {
+		for _, status := range []string{storage.StatusPending, storage.StatusApproved} {
+			t.Run(name+" "+status, func(t *testing.T) {
+				db := mustOpenTestDB(t)
+				defer db.Close()
+				if err := db.CreateDraft(&storage.Draft{ID: "draft", Status: status, Source: "nvd", BriefYAML: base, CreatedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+				p := newDedupTestPipeline(t, db)
+				pub := &recoveryPublisher{}
+				p.publisher, p.autoPublish, p.logger = pub, true, quietLogger()
+				if err := step(p); err != nil {
+					t.Fatal(err)
+				}
+				finished, updated := 0, 1
+				if status == storage.StatusPending {
+					finished, updated = 1, 0
+				}
+				if pub.drafts != finished || pub.updates != updated {
+					t.Fatalf("publications that finish the draft: %d, want %d; plain updates: %d, want %d", pub.drafts, finished, pub.updates, updated)
+				}
+				if draft, err := db.GetDraft("draft"); err != nil || draft.Status != status {
+					t.Fatalf("status changed before the feed has the brief: %+v %v", draft, err)
+				}
+				if intents, err := db.ListPublicationIntents(); err != nil || len(intents) != 0 {
+					t.Fatalf("accepted publication retained: %+v %v", intents, err)
+				}
+			})
+		}
 	}
 }

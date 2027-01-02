@@ -9,9 +9,13 @@ import (
 // The DB commits this intent alongside the draft. Publisher enqueue persists its
 // own outbox before acknowledgement; a crash between them only replays the same
 // canonical snapshot, never loses an update or creates a second brief.
+// A publication of a waiting draft finishes it, whichever step queued it.
 func (p *Pipeline) enqueuePublicationIntent(intent storage.PublicationIntent) error {
-	var err error
-	if intent.CompleteDraft {
+	draft, err := p.db.GetDraft(intent.DraftID)
+	if err != nil {
+		return err
+	}
+	if intent.CompleteDraft || draft.Status == storage.StatusPending {
 		err = p.queueDraftPublication(intent.BriefYAML, intent.DraftID, intent.ClaimKey)
 	} else {
 		if editorial, ok := p.publisher.(interface{ PublishEditorial(string) error }); ok {

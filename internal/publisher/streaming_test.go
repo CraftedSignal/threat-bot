@@ -496,6 +496,9 @@ func TestPublishedBriefExistsReadsCanonicalSegmentIdentity(t *testing.T) {
 	if exists {
 		t.Fatal("PublishedBriefExists(missing) = true, want false")
 	}
+	if ids, err := p.PublishedBriefIDs(); err != nil || len(ids) != 1 || !ids[brief.ID] {
+		t.Fatalf("PublishedBriefIDs() = %v, %v, want only %q", ids, err, brief.ID)
+	}
 }
 
 // epssCacheServing returns an EPSS cache whose refresh downloads csv.

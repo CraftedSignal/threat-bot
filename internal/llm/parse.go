@@ -12,13 +12,16 @@ import (
 // unmarshalJSON decodes LLM output into out. It tolerates common Gemini quirks:
 // markdown code fences, single objects wrapped in one-element arrays, a bare
 // list in place of an object that holds only this list, unsupported JSON escapes
-// inside strings, trailing commas and a missing last brace. If the raw text
-// cannot be coerced into out, the original text is included in the error for
-// diagnostics.
+// inside strings, trailing commas and a last brace that is missing or has other
+// text in its place. If the raw text cannot be coerced into out, the original
+// text is included in the error for diagnostics.
 func unmarshalJSON(text string, out any) error {
 	cleaned := completeBrackets(removeTrailingCommas(escapeUnsupportedJSONEscapes(stripFences(text))))
 
 	err := json.Unmarshal([]byte(cleaned), out)
+	if answer := upToStrayText(cleaned, err, out); answer != "" {
+		err = json.Unmarshal([]byte(answer), out)
+	}
 	if err == nil {
 		return nil
 	}
@@ -48,6 +51,32 @@ func unmarshalJSON(text string, out any) error {
 		return fmt.Errorf("parsing LLM JSON response: %w (raw: %s)", uerr, text)
 	}
 	return nil
+}
+
+// upToStrayText returns an answer up to the text that err, the error of decoding
+// it, found in place of the last brace, and that brace. It returns nothing when
+// the text stands elsewhere or a field of out is missing before it.
+func upToStrayText(text string, err error, out any) string {
+	var stray *json.SyntaxError
+	if !errors.As(err, &stray) || stray.Offset == 0 {
+		return ""
+	}
+	answer := strings.TrimSpace(text[:stray.Offset-1])
+	if !strings.HasSuffix(answer, "}") && !strings.HasSuffix(answer, "]") {
+		return ""
+	}
+	answer += "}"
+	schema := jsonResponseSchema(out)
+	var fields map[string]json.RawMessage
+	if schema == nil || json.Unmarshal([]byte(answer), &fields) != nil {
+		return ""
+	}
+	for _, name := range schema.Required {
+		if _, ok := fields[name]; !ok {
+			return ""
+		}
+	}
+	return answer
 }
 
 // onlyList returns the JSON name of the list in a pointer to a struct that has

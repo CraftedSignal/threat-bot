@@ -167,6 +167,14 @@ func TestUniqueIdentityParsesAStoredBriefOncePerVersion(t *testing.T) {
 	if brief, _ := identify(); brief == fresh {
 		t.Error("the new brief kept an address that another brief has taken")
 	}
+
+	// The address stays taken when another part of that brief cannot be read.
+	if err := db.UpdateDraftYAML("monthly-7", "id: brief-7\nslug: Harbor-Gateway-Bypass\nrules:\n  - {title: First, title: Second}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if brief, _ := identify(); brief == fresh {
+		t.Error("the new brief kept the address of a brief with a rule that cannot be read")
+	}
 }
 
 // A vendor's bulletin has hundreds of sentences, and the brief on it can name

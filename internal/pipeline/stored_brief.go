@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/craftedsignal/threat-bot/internal/storage"
+	"gopkg.in/yaml.v3"
 )
 
 // briefFacts is what a comparison with a report or another brief needs to know
@@ -20,11 +21,25 @@ type briefFacts struct {
 }
 
 func readBriefFacts(briefYAML string) briefFacts {
-	brief := parseBriefFrontmatter(briefYAML)
+	// Parsed once, decoded twice: a brief keeps its ID and slug even if
+	// another part of it cannot be read.
+	var doc yaml.Node
+	_ = yaml.Unmarshal([]byte(briefYAML), &doc) // doc stays empty on an error
+	var brief map[string]any
+	if doc.Decode(&brief) != nil {
+		brief = nil
+	}
+	var identity struct {
+		ID   string `yaml:"id"`
+		Slug string `yaml:"slug"`
+	}
+	if doc.Decode(&identity) != nil {
+		identity.ID, identity.Slug = "", ""
+	}
 	vendors := yamlStringList(brief["affected_vendors"])
 	return briefFacts{
-		id:      publicationString(brief["id"]),
-		slug:    strings.ToLower(publicationString(brief["slug"])),
+		id:      strings.TrimSpace(identity.ID),
+		slug:    strings.ToLower(strings.TrimSpace(identity.Slug)),
 		kind:    briefKind(brief),
 		product: ProductFingerprint(vendors, yamlStringList(brief["affected_products"])),
 		cves:    briefCVEIDs(brief),

@@ -408,14 +408,39 @@ func TestAcceptedBriefOutlivesAnOutageOfTheCVERecord(t *testing.T) {
 // A correction that words a claim differently does not make it a new one. What
 // the check refuses then is what the accepted brief says, too.
 func TestBriefIsNotKeptWhenTheRefusedClaimWasOnlyReworded(t *testing.T) {
+	const claim = "Upgrade to Easypanel 2.32.2."
 	_, brief := shelvedBrief(t)
-	reworded := strings.ReplaceAll(brief, "Upgrade to Easypanel 2.32.2.", "Update to Easypanel release 2.32.2.")
-	if reworded == brief {
-		t.Fatal("the fixture does not hold the claim")
+	for _, reworded := range []string{"Update to Easypanel release 2.32.2.", "Upgrade to Easypanel 2.32.2 or any later release.", "Upgrade to Easypanel 2.32.21."} {
+		t.Run(reworded, func(t *testing.T) {
+			corrected := strings.ReplaceAll(brief, claim, reworded)
+			if corrected == brief {
+				t.Fatal("the fixture does not hold the claim")
+			}
+			refused := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: reworded, Reason: "The source names no fixed release."}}}
+			run := runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission, refused), repair: func(int) (string, error) { return corrected, nil }})
+			if run.publishes != 0 || run.draft != nil {
+				t.Fatalf("a claim that the latest check refused was published in its older wording: %+v", run)
+			}
+		})
 	}
-	refused := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Update to Easypanel release 2.32.2.", Reason: "The source names no fixed release."}}}
-	run := runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission, refused), repair: func(int) (string, error) { return reworded, nil }})
-	if run.publishes != 0 || run.draft != nil {
-		t.Fatalf("a claim that the latest check refused was published in its older wording: %+v", run)
+}
+
+func TestCorrectionKeepsEveryClaimOnlyIfItAddsText(t *testing.T) {
+	brief := func(product, content string) string {
+		return "title: Easypanel flaw\naffected_products:\n  - " + product + "\ncontent: |\n  ## Impact\n  " + content + "\n"
+	}
+	before := brief("Easypanel", "Attackers can run commands. Easypanel 2.32.0 is affected.")
+	for after, want := range map[string]bool{
+		before: true,
+		brief("Easypanel\n  - Easypanel Agent", "Attackers can run commands. They need an account. Easypanel 2.32.0 is affected."):   true,
+		brief("Easypanel", "Attackers can run commands. Easypanel 2.32.0 is affected.\n\n  ## Recommendation\n  - Restrict access."): true,
+		brief("Easypanel", "Attackers can run commands as root. Easypanel 2.32.0 is affected."):                                      false,
+		brief("Easypanel", "Attackers can run commands. Easypanel 2.32.01 is affected."):                                             false,
+		brief("Easypanel", "Easypanel 2.32.0 is affected."):                                                                          false,
+		brief("Easypanel Agent", "Attackers can run commands. Easypanel 2.32.0 is affected."):                                        false,
+	} {
+		if got := keepsEveryClaim(before, after, ""); got != want {
+			t.Errorf("keepsEveryClaim = %t, want %t for:\n%s", got, want, after)
+		}
 	}
 }

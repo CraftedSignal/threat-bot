@@ -104,18 +104,39 @@ func (p *Pipeline) acceptedStands(ctx context.Context, state *processingCandidat
 	return stands
 }
 
-// keepsEveryClaim reports whether the corrected brief still says every sentence
-// of the earlier one. If not, a claim that looks new can be an earlier one in
-// other words.
+// keepsEveryClaim reports whether the corrected brief still has every sentence
+// and list entry of the earlier one, word for word. If not, a claim that looks
+// new can be an earlier one in other words.
 func keepsEveryClaim(beforeYAML, afterYAML, itemURL string) bool {
 	before, after := parseBriefFrontmatter(groundingView(beforeYAML, itemURL)), parseBriefFrontmatter(groundingView(afterYAML, itemURL))
 	return !slices.ContainsFunc(repairClaimFields, func(field string) bool {
-		return anyText(before[field], func(text string) bool {
-			return slices.ContainsFunc(strings.Split(text, ". "), func(sentence string) bool {
-				return !textValuesContain(after[field], strings.TrimSuffix(sentence, "."))
-			})
-		})
+		kept := sentences(after[field])
+		return slices.ContainsFunc(sentences(before[field]), func(sentence string) bool { return !slices.Contains(kept, sentence) })
 	})
+}
+
+// sentences returns the normalized sentences of all text within v.
+func sentences(v any) []string {
+	var all []string
+	switch value := v.(type) {
+	case string:
+		for line := range strings.Lines(value) {
+			for sentence := range strings.SplitSeq(normalizeForQuote(line), ". ") {
+				if sentence = strings.TrimSuffix(sentence, "."); sentence != "" {
+					all = append(all, sentence)
+				}
+			}
+		}
+	case []any:
+		for _, item := range value {
+			all = append(all, sentences(item)...)
+		}
+	case map[string]any:
+		for _, item := range value {
+			all = append(all, sentences(item)...)
+		}
+	}
+	return all
 }
 
 // keepAcceptedBrief ends a requested correction that came to nothing with the

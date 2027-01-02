@@ -41,10 +41,11 @@ func TestSTIXGroupsAllPhysicalPartsByMonth(t *testing.T) {
 		t.Fatal(e)
 	}
 	calls := 0
-	recent, e := p.forEachSTIXMonth(manifest, now, func(month string, briefs []BundleBrief) error {
+	recent, e := p.forEachSTIXMonth(manifest, now, func(month stixMonth) error {
 		calls++
-		if month != "2026-12" || len(briefs) != 2 {
-			t.Fatalf("month=%s briefs=%d", month, len(briefs))
+		briefs, e := month.briefs()
+		if e != nil || month.name != "2026-12" || month.reports != 2 || len(briefs) != 2 {
+			t.Fatalf("month=%+v briefs=%d err=%v", month, len(briefs), e)
 		}
 		return nil
 	})

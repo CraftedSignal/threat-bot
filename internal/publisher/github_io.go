@@ -9,15 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/craftedsignal/threat-bot/pkg/feedsegment"
 )
 
 // fetchBundle gets the existing bundle from GitHub. Returns empty content on 404.
@@ -200,32 +203,38 @@ type repoDirEntry struct {
 
 // listDir returns the names of files in a GitHub repo directory.
 func (p *Publisher) listDir(dir string) ([]string, error) {
+	blobs, err := p.listBlobs(dir)
+	return slices.Sorted(maps.Keys(blobs)), err
+}
+
+// listBlobs returns the files of a GitHub repo directory with their Git blobs,
+// the way they are once the active publication is committed.
+func (p *Publisher) listBlobs(dir string) (map[string]string, error) {
 	items, err := p.readDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(items))
+	blobs := make(map[string]string, len(items))
 	for _, item := range items {
 		if item.Type == "file" {
-			names = append(names, item.Name)
+			blobs[item.Name] = item.SHA
 		}
 	}
 	if p.publication != nil {
-		seen := make(map[string]bool, len(names))
-		for _, name := range names {
-			seen[name] = true
-		}
 		prefix := strings.TrimSuffix(dir, "/") + "/"
-		for path := range p.publication.staged {
-			rest, ok := strings.CutPrefix(path, prefix)
-			if ok && !strings.Contains(rest, "/") && !seen[rest] {
-				names = append(names, rest)
-				seen[rest] = true
+		for path, staged := range p.publication.staged {
+			name, ok := strings.CutPrefix(path, prefix)
+			if !ok || strings.Contains(name, "/") {
+				continue
+			}
+			if staged.deleted {
+				delete(blobs, name)
+			} else {
+				blobs[name] = staged.sha
 			}
 		}
 	}
-	sort.Strings(names)
-	return names, nil
+	return blobs, nil
 }
 
 // readDir returns the entries of a GitHub repo directory at the publication's

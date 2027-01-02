@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -608,62 +609,56 @@ func (p *Publisher) loadCanonicalIdentity(manifest *SegmentManifest, modified ma
 	identity := &canonicalBriefIdentity{
 		byID: make(map[string]canonicalBriefLocation), byEvent: make(map[string]string), bySlug: make(map[string]string),
 	}
-	register := func(raw BundleBrief, key string) error {
-		brief := NormalizePublicationMetadata(raw)
-		published, err := time.Parse(time.RFC3339Nano, brief.PublishedAt)
+	register := func(brief briefFacts, key string) error {
+		published, err := time.Parse(time.RFC3339Nano, brief.publishedAt)
 		if err != nil {
-			return fmt.Errorf("brief %q in segment %s has invalid published_at: %w", brief.ID, key, err)
+			return fmt.Errorf("brief %q in segment %s has invalid published_at: %w", brief.id, key, err)
 		}
 		if SegmentKey(published) != logicalSegmentMonth(key) {
-			return fmt.Errorf("brief %q published in %s is stored in segment %s", brief.ID, SegmentKey(published), key)
+			return fmt.Errorf("brief %q published in %s is stored in segment %s", brief.id, SegmentKey(published), key)
 		}
-		if previous, exists := identity.byID[brief.ID]; exists {
-			return fmt.Errorf("duplicate canonical brief id %q in segments %s and %s", brief.ID, previous.key, key)
+		if previous, exists := identity.byID[brief.id]; exists {
+			return fmt.Errorf("duplicate canonical brief id %q in segments %s and %s", brief.id, previous.key, key)
 		}
-		if owner, exists := identity.byEvent[brief.EventID]; exists && owner != brief.ID {
-			return fmt.Errorf("event_id %q belongs to both %q and %q", brief.EventID, owner, brief.ID)
+		if owner, exists := identity.byEvent[brief.eventID]; exists && owner != brief.id {
+			return fmt.Errorf("event_id %q belongs to both %q and %q", brief.eventID, owner, brief.id)
 		}
-		slug := strings.ToLower(strings.TrimSpace(brief.Slug))
-		if owner, exists := identity.bySlug[slug]; slug != "" && exists && owner != brief.ID {
-			return fmt.Errorf("slug %q belongs to both %q and %q", brief.Slug, owner, brief.ID)
+		slug := strings.ToLower(strings.TrimSpace(brief.slug))
+		if owner, exists := identity.bySlug[slug]; slug != "" && exists && owner != brief.id {
+			return fmt.Errorf("slug %q belongs to both %q and %q", brief.slug, owner, brief.id)
 		}
-		location := canonicalBriefLocation{key: key, slug: brief.Slug}
-		for _, cve := range brief.CVEs {
-			location.cves = append(location.cves, cve.ID)
-		}
-		identity.byID[brief.ID] = location
-		identity.byEvent[brief.EventID] = brief.ID
+		identity.byID[brief.id] = canonicalBriefLocation{key: key, slug: brief.slug, cves: brief.cves}
+		identity.byEvent[brief.eventID] = brief.id
 		if slug != "" {
-			identity.bySlug[slug] = brief.ID
+			identity.bySlug[slug] = brief.id
 		}
 		return nil
 	}
+	blobs, err := p.listBlobs(partsDir)
+	if err != nil {
+		return nil, fmt.Errorf("listing published parts: %w", err)
+	}
+	p.known.forgetParts(blobs)
 	for _, entry := range manifest.Segments {
 		if !monthlySegmentPath.MatchString(entry.Path) {
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(entry.Path, "briefs/"), ".json")
-		var content *SegmentContent
-		var err error
-		if modified[key] {
-			// Migration or a digest can create a new monthly manifest entry
-			// before its file exists. ensureBriefLocations already rejected a
-			// missing entry that existed at fetch time; here an absent file is a
-			// valid empty starting point for a segment this run will write.
-			content, _, err = p.fetchSegment("output/" + entry.Path)
-		} else {
-			content, _, err = p.fetchManifestSegment(entry)
-		}
+		// Migration or a digest can create a new monthly manifest entry
+		// before its file exists. ensureBriefLocations already rejected a
+		// missing entry that existed at fetch time; here an absent file is a
+		// valid empty starting point for a segment this run will write.
+		part, _, err := p.learnPart(entry, blobs[path.Base(entry.Path)], modified[key])
 		if err != nil {
 			return nil, err
 		}
-		for _, brief := range content.Briefs {
+		for _, brief := range part.briefs {
 			if err := register(brief, key); err != nil {
 				return nil, err
 			}
 		}
 		for _, brief := range manifest.GetSegmentBriefs(key) {
-			if err := register(brief, key); err != nil {
+			if err := register(factsOf(brief), key); err != nil {
 				return nil, err
 			}
 		}

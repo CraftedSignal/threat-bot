@@ -89,9 +89,13 @@ func (p *Publisher) writeSegmentParts(m *SegmentManifest, key string, content *S
 	if err != nil || parsed.Month == "" {
 		return fmt.Errorf("cannot mutate unsupported legacy segment %q", key)
 	}
+	limit := p.partLimit
+	if limit == 0 {
+		limit = feedstore.MaxArtifact
+	}
 	// Precompute how many parts are required without retaining their bodies.
 	count := 0
-	if err = partitionSegmentContent(content, bundleVersion(), now, feedstore.MaxArtifact, func(*SegmentContent) error { count++; return nil }); err != nil {
+	if err = partitionSegmentContent(content, bundleVersion(), now, limit, func(*SegmentContent) error { count++; return nil }); err != nil {
 		return err
 	}
 	maxPart := 0
@@ -113,7 +117,7 @@ func (p *Publisher) writeSegmentParts(m *SegmentManifest, key string, content *S
 	}
 	replacement := make([]SegmentEntry, 0, count)
 	index := 0
-	err = partitionEncryptedSegment(content, bundleVersion(), now, p.publicKey, feedstore.MaxArtifact, func(part *SegmentContent, env *BundleManifest) error {
+	err = partitionEncryptedSegment(content, bundleVersion(), now, p.publicKey, limit, func(part *SegmentContent, env *BundleManifest) error {
 		physical := key
 		if count > 1 && parsed.Part == 0 || index > 0 {
 			maxPart++

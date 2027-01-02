@@ -57,7 +57,7 @@
   "local_files": [
     {
       "path": "pkg/publicfeed/quality.go",
-      "sha256": "c111744d35180cfef8e8044fd973965670ae8fb50debc742574c2b63f028b8aa",
+      "sha256": "a5c65c28ab8b9465e412b47585acccf91961b954e1dc9e48b5881b90f0c90efa",
       "origin": {
         "repository": "CraftedSignal/ti-bot",
         "revision": "5675ba82abbf0c71e9d4388ff59e5f6378db15a9",
@@ -66,7 +66,7 @@
         "license_path": "LICENSE",
         "license_sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
-      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check reads every instruction on its own and also accepts an action after \"recommended to\" or \"advised to\", a sentence without a denial that ties a release to the fix, plural pointer nouns, \"refer to\", watching a named place for updates or patches, and verifying what is installed against vendor guidance. Local change: accept concrete descriptive mitigations only with an affirmative protective effect on the threat; reject negated, speculative, inventory-only and detection-loss statements."
+      "transformation": "Copy the first-party shared narrative/action-plan readiness implementation; replace two fence-state if/else chains with equivalent switch statements for QF1003 lint compliance and apply gofmt. Local change: the response check reads every instruction on its own and also accepts an action after \"recommended to\" or \"advised to\", a sentence without a denial that ties a release to the fix, plural pointer nouns, \"refer to\", watching a named place for updates or patches, and verifying what is installed against vendor guidance. Local change: accept concrete descriptive mitigations only with an affirmative protective effect on the threat; reject negated, speculative, inventory-only and detection-loss statements. Local change: the two objections that a writer can settle by correcting the text are exported constants; their wording is unchanged."
     },
     {
       "path": "pkg/publicfeed/quality_test.go",

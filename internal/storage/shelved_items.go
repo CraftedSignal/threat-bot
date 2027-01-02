@@ -2,7 +2,10 @@ package storage
 
 import (
 	"database/sql"
+	"fmt"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ShelvedItem is a source item whose report ended without being published.
@@ -61,16 +64,49 @@ func (d *DB) WasRejectedExcept(sourceID, reason string) (bool, error) {
 	return n > 0, err
 }
 
+// IsInWork reports whether the pipeline has a revision of the source item to
+// finish by itself: one it has not reached yet, or one it keeps for a retry. One
+// that it holds for a person is not.
+func (d *DB) IsInWork(sourceID string) (bool, error) { return isInWork(d.db, sourceID) }
+
+func isInWork(q rowQueryer, sourceID string) (bool, error) {
+	unfinished, err := hasUnfinishedRevision(q, sourceID)
+	if err != nil || !unfinished {
+		return false, err
+	}
+	var payload string
+	err = q.QueryRow(`SELECT payload FROM processing_checkpoints WHERE source_id = ?`, sourceID).Scan(&payload)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var saved struct {
+		ReviewHold bool
+		Item       struct{ Revision string }
+	}
+	if err := yaml.Unmarshal([]byte(payload), &saved); err != nil {
+		return false, fmt.Errorf("decoding the saved state of %s: %w", sourceID, err)
+	}
+	if !saved.ReviewHold {
+		return true, nil
+	}
+	var later int // revisions than the one held
+	err = q.QueryRow(`SELECT COUNT(*) FROM ingestion_candidates c WHERE c.source_id=? AND c.revision<>? AND `+unfinishedRevisionSQL, sourceID, saved.Item.Revision).Scan(&later)
+	return later > 0, err
+}
+
 // QueueRestart is QueueReplay for an item that nobody asked for. It reports
-// false and writes nothing when a revision of the item is queued that the
-// pipeline has not finished: a replay would throw its work away.
+// false and writes nothing when the pipeline is working on the item: a replay
+// would throw its work away.
 func (d *DB) QueueRestart(source, sourceID, itemJSON string) (bool, error) {
 	tx, err := d.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if unfinished, err := hasUnfinishedRevision(tx, sourceID); err != nil || unfinished {
+	if inWork, err := isInWork(tx, sourceID); err != nil || inWork {
 		return false, err
 	}
 	if err := queueReplay(tx, source, sourceID, itemJSON); err != nil {

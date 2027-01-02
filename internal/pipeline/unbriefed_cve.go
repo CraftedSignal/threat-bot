@@ -61,6 +61,10 @@ type UnbriefedCVEMonitor struct {
 	restarts bool
 	// nextCount is when the reports set aside are counted in the log again.
 	nextCount time.Time
+	// unreported are the records of the last list of NVD that had no brief when
+	// last looked at, nextList is when the list is read again.
+	unreported []scraper.RawItem
+	nextList   time.Time
 }
 
 func NewUnbriefedCVEMonitor(db *storage.DB, cfg config.UnbriefedCVEConfig, logger *slog.Logger) *UnbriefedCVEMonitor {

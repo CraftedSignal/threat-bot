@@ -42,7 +42,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const shelvedSourceID = "nvd:CVE-2026-4242"
+const (
+	shelvedSourceID = "nvd:CVE-2026-4242"
+	shelvedYAML     = recoveryBase + "cves: [CVE-2026-4242]\n"
+)
 
 // shelvedPublisher knows which briefs are public.
 type shelvedPublisher struct {
@@ -121,7 +124,7 @@ func newShelvedFixture(t *testing.T) *shelvedFixture {
 }
 
 func (f *shelvedFixture) draft(id string) *storage.Draft {
-	return &storage.Draft{ID: id, Status: storage.StatusPending, Source: "nvd", SourceIDs: `["` + shelvedSourceID + `"]`, BriefYAML: recoveryBase, Score: 5,
+	return &storage.Draft{ID: id, Status: storage.StatusPending, Source: "nvd", SourceIDs: `["` + shelvedSourceID + `"]`, BriefYAML: shelvedYAML, Score: 5,
 		ValidationNotes: `["` + storage.EditorialHoldNotePrefix + heldCorrectionResponseFinding + `"]`, CreatedAt: time.Now().Add(-47 * time.Hour)}
 }
 
@@ -229,7 +232,7 @@ var briefInUse = map[string]func(f *shelvedFixture, item *scraper.RawItem){
 	},
 	"its publication is queued": func(f *shelvedFixture, _ *scraper.RawItem) {
 		f.pub.fail = true
-		f.sqlite(`INSERT INTO publication_intents (draft_id, brief_yaml, created_at) VALUES ('held', ?, ?)`, recoveryBase, time.Now())
+		f.sqlite(`INSERT INTO publication_intents (draft_id, brief_yaml, created_at) VALUES ('held', ?, ?)`, shelvedYAML, time.Now())
 	},
 	"nothing holds it": func(f *shelvedFixture, _ *scraper.RawItem) {
 		f.sqlite(`UPDATE drafts SET validation_notes = '[]' WHERE id = 'held'`)
@@ -373,12 +376,15 @@ func TestBriefIsKeptWhenAnotherSourceReports(t *testing.T) {
 	}
 }
 
-// shelvedNVD answers by ID, as NVD does, and notes what it is asked.
+// shelvedNVD answers by ID and lists what it published, as NVD does, and notes
+// what it is asked.
 type shelvedNVD struct {
 	replayTestSource
-	items map[string]scraper.RawItem
-	down  map[string]bool
-	asked []string
+	items    map[string]scraper.RawItem
+	down     map[string]bool
+	asked    []string
+	listed   int // how often it was asked for its list
+	listDown bool
 	// onFetch is what happens while the source is read.
 	onFetch func()
 }
@@ -400,20 +406,42 @@ func (s *shelvedNVD) FetchItems(_ context.Context, ids []string) ([]scraper.RawI
 	return found, nil
 }
 
+func (s *shelvedNVD) ItemsSince(_ context.Context, since time.Time) ([]scraper.RawItem, error) {
+	s.listed++
+	if s.listDown {
+		return nil, errors.New("503 no list available")
+	}
+	var found []scraper.RawItem
+	for _, item := range s.items {
+		if !item.PublishedAt.Before(since) {
+			found = append(found, item)
+		}
+	}
+	return found, nil
+}
+
 // nvd knows the source of the fixture and of each further brief set aside.
 func (f *shelvedFixture) nvd() *shelvedNVD {
 	return &shelvedNVD{replayTestSource: replayTestSource{"nvd"}, items: map[string]scraper.RawItem{shelvedSourceID: f.source}, down: map[string]bool{}}
 }
 
+// record adds another NVD record.
+func (f *shelvedFixture) record(nvd *shelvedNVD, cve string) scraper.RawItem {
+	item := f.source
+	item.SourceID, item.Title = "nvd:"+cve, strings.ReplaceAll(item.Title, "CVE-2026-4242", cve)
+	item.Metadata = map[string]string{"cve": cve, "cvss": "8.1"}
+	nvd.items[item.SourceID] = item
+	return item
+}
+
 // shelve adds the brief of another NVD record that was set aside hours ago.
 func (f *shelvedFixture) shelve(nvd *shelvedNVD, cve string, hours int) string {
 	f.t.Helper()
-	id := "nvd:" + cve
-	item := f.source
-	item.SourceID, item.Title = id, strings.ReplaceAll(item.Title, "CVE-2026-4242", cve)
-	nvd.items[id] = item
+	item := f.record(nvd, cve)
+	id := item.SourceID
 	draft := f.draft("held-" + cve)
 	draft.SourceIDs, draft.CreatedAt = `["`+id+`"]`, time.Now().Add(-time.Duration(hours)*time.Hour)
+	draft.BriefYAML = strings.ReplaceAll(draft.BriefYAML, "CVE-2026-4242", cve)
 	if err := f.db.CreateDraft(draft); err != nil {
 		f.t.Fatal(err)
 	}
@@ -426,7 +454,10 @@ func (f *shelvedFixture) shelve(nvd *shelvedNVD, cve string, hours int) string {
 // check lets a build start reports again and returns the replays it queued.
 func (f *shelvedFixture) check(build string, nvd *shelvedNVD, at time.Time) (queued []string, failed bool) {
 	f.t.Helper()
-	f.sqlite(`DELETE FROM replay_items`)
+	return f.run(f.monitor(build, nvd), at)
+}
+
+func (f *shelvedFixture) monitor(build string, nvd *shelvedNVD) *UnbriefedCVEMonitor {
 	runner := scraper.NewRunner(nil, quietLogger(), replayLookback)
 	runner.RegisterWithInterval(nvd, time.Hour)
 	runner.RegisterWithInterval(replayTestSource{"unit42"}, time.Hour)
@@ -435,6 +466,12 @@ func (f *shelvedFixture) check(build string, nvd *shelvedNVD, at time.Time) (que
 	if f.p.autoPublish {
 		m.EnableRestarts()
 	}
+	return m
+}
+
+func (f *shelvedFixture) run(m *UnbriefedCVEMonitor, at time.Time) (queued []string, failed bool) {
+	f.t.Helper()
+	f.sqlite(`DELETE FROM replay_items`)
 	m.nextRun = at
 	m.Run(context.Background(), at)
 	for m.running.Load() {
@@ -497,14 +534,22 @@ func TestReportStartedAgainReplacesItsBrief(t *testing.T) {
 }
 
 func TestFewReportsStartAgainAtATimeNewestFirst(t *testing.T) {
-	f := newShelvedFixture(t) // set aside 47 hours ago
-	nvd, now := f.nvd(), time.Now()
-	var ids []string
-	for i := range shelvedRestartsPerCheck + 1 {
-		ids = append(ids, f.shelve(nvd, fmt.Sprintf("CVE-2026-500%d", i), i+1))
+	for _, listDown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("NVD's list is down=%v", listDown), func(t *testing.T) {
+			f := newShelvedFixture(t) // set aside 47 hours ago
+			nvd, now := f.nvd(), time.Now()
+			nvd.listDown = listDown
+			var ids []string
+			for i := range shelvedRestartsPerCheck + 1 {
+				ids = append(ids, f.shelve(nvd, fmt.Sprintf("CVE-2026-500%d", i), i+1))
+			}
+			for i, want := range [][]string{ids[:shelvedRestartsPerCheck], {shelvedSourceID, ids[shelvedRestartsPerCheck]}} {
+				if got, _ := f.check("build-1", nvd, now.Add(time.Duration(i)*6*time.Minute)); !slices.Equal(got, want) {
+					t.Fatalf("check %d started %v again, want %v", i+1, got, want)
+				}
+			}
+		})
 	}
-	f.wantCheck("build-1", nvd, now, ids[:shelvedRestartsPerCheck]...)
-	f.wantCheck("build-1", nvd, now.Add(6*time.Minute), ids[shelvedRestartsPerCheck], shelvedSourceID)
 }
 
 // Each costs model calls, also when its source is not asked for it.
@@ -516,9 +561,10 @@ func TestFewGivenUpReportsStartAgainAtATime(t *testing.T) {
 		item.SourceID = fmt.Sprintf("nvd:CVE-2026-500%d", i)
 		f.giveUp(item, "build-0")
 	}
-	now := time.Now()
+	nvd, now := f.nvd(), time.Now()
+	delete(nvd.items, shelvedSourceID)
 	for i, want := range []int{shelvedRestartsPerCheck, 1, 0} {
-		if got, failed := f.check("build-1", f.nvd(), now.Add(time.Duration(i)*6*time.Minute)); failed || len(got) != want {
+		if got, failed := f.check("build-1", nvd, now.Add(time.Duration(i)*6*time.Minute)); failed || len(got) != want {
 			t.Fatalf("check %d started %v again, failed=%v, want %d", i+1, got, failed, want)
 		}
 	}
@@ -699,7 +745,7 @@ func TestUncheckedReportStartsAgain(t *testing.T) {
 	nvd := f.nvd()
 	f.wantCheck("build-1", nvd, time.Now(), shelvedSourceID)
 	// It has a brief now.
-	if err := f.db.CreateDraft(&storage.Draft{ID: "new", Status: storage.StatusApproved, Source: "nvd", SourceIDs: `["` + shelvedSourceID + `"]`, BriefYAML: recoveryBase, CreatedAt: time.Now()}); err != nil {
+	if err := f.db.CreateDraft(&storage.Draft{ID: "new", Status: storage.StatusApproved, Source: "nvd", SourceIDs: `["` + shelvedSourceID + `"]`, BriefYAML: shelvedYAML, CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.db.IndexContent(&storage.ContentIndexEntry{CVEID: "CVE-2026-4242", DraftID: "new", SourceID: shelvedSourceID, Source: "nvd", CreatedAt: time.Now()}); err != nil {
@@ -735,15 +781,16 @@ func TestReportOfAFeedStartsAgainFromTheCopyOfItsItem(t *testing.T) {
 			if tc.want {
 				want = []string{item.SourceID}
 			}
-			now := time.Now()
+			nvd, now := f.nvd(), time.Now()
+			delete(nvd.items, shelvedSourceID)
 			for i, build := range []string{"build-1", "build-2"} {
 				f.arrives(item)
 				tc.end(f, item)
 				if _, kept, err := f.db.KeptQuarantinedItem(item.SourceID); err != nil || kept != tc.want {
 					t.Fatalf("a copy is kept: %v (%v), want %v", kept, err, tc.want)
 				}
-				f.wantCheck(build, f.nvd(), now.Add(time.Duration(i)*time.Hour), want...)
-				f.wantCheck(build, f.nvd(), now.Add(time.Duration(i)*time.Hour+6*time.Minute))
+				f.wantCheck(build, nvd, now.Add(time.Duration(i)*time.Hour), want...)
+				f.wantCheck(build, nvd, now.Add(time.Duration(i)*time.Hour+6*time.Minute))
 			}
 		})
 	}

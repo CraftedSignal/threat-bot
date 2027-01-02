@@ -475,6 +475,7 @@ func TestPublishedBriefExistsReadsCanonicalSegmentIdentity(t *testing.T) {
 		EventID:     "event-canonical",
 		Slug:        "canonical-slug",
 		PublishedAt: "2026-10-21T07:47:00Z",
+		CVEs:        []BundleCVE{{ID: "CVE-2026-1001"}},
 	}
 	repo.putSegment(t, "2026-10", brief)
 	repo.putJSON(t, manifestPath, &SegmentManifest{
@@ -496,8 +497,8 @@ func TestPublishedBriefExistsReadsCanonicalSegmentIdentity(t *testing.T) {
 	if exists {
 		t.Fatal("PublishedBriefExists(missing) = true, want false")
 	}
-	if ids, err := p.PublishedBriefIDs(); err != nil || len(ids) != 1 || !ids[brief.ID] {
-		t.Fatalf("PublishedBriefIDs() = %v, %v, want only %q", ids, err, brief.ID)
+	if briefs, err := p.PublishedBriefs(); err != nil || len(briefs) != 1 || !slices.Equal(briefs[brief.ID], []string{"CVE-2026-1001"}) {
+		t.Fatalf("PublishedBriefs() = %v, %v, want only %q with its CVE", briefs, err, brief.ID)
 	}
 }
 

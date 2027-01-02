@@ -13,7 +13,6 @@ import (
 	"github.com/craftedsignal/threat-bot/internal/publisher"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
-	"gopkg.in/yaml.v3"
 )
 
 // newServicePublisher builds a publisher with durable outbox and idempotent
@@ -135,33 +134,40 @@ func finishCommittedDraft(db draftPublicationStore, draft publisher.DraftPublica
 // already. Before an update finished the waiting draft it publishes, such
 // drafts waited for good: an alert reported their briefs as missing, and no
 // later exploitation listing reached them. A draft that was approved before
-// and waits again holds a refused update for the operator, so it stays.
+// and waits again holds a refused update for the operator, so it stays. So
+// does one that names a CVE its public brief lacks: that CVE is missing.
 func finishPublishedDrafts(db *storage.DB, pub interface {
-	PublishedBriefIDs() (map[string]bool, error)
+	PublishedBriefs() (map[string][]string, error)
 }, logger *slog.Logger) error {
+	type waitingBrief struct {
+		id   string
+		cves map[string]bool
+	}
 	// Collect first, write after: updates must not run under an open cursor.
-	waiting := map[string]string{} // draft ID to brief ID
+	waiting := map[string]waitingBrief{}
 	for draft, err := range db.DraftsWithStatus(storage.StatusPending) {
 		if err != nil {
 			return err
 		}
-		var brief struct {
-			ID string `yaml:"id"`
-		}
-		if draft.ReviewedAt == nil && yaml.Unmarshal([]byte(draft.BriefYAML), &brief) == nil {
-			waiting[draft.ID] = brief.ID
+		if draft.ReviewedAt == nil {
+			id, cves := pipeline.BriefIdentity(draft.BriefYAML)
+			waiting[draft.ID] = waitingBrief{id, cves}
 		}
 	}
 	if len(waiting) == 0 {
 		return nil
 	}
-	public, err := pub.PublishedBriefIDs()
+	public, err := pub.PublishedBriefs()
 	if err != nil {
 		return err
 	}
 	finished := 0
-	for draftID, briefID := range waiting {
-		if !public[briefID] {
+	for draftID, brief := range waiting {
+		listed, ok := public[brief.id]
+		for _, cve := range listed {
+			delete(brief.cves, cve)
+		}
+		if !ok || len(brief.cves) > 0 {
 			continue
 		}
 		if err := finishCommittedDraft(db, publisher.DraftPublication{DraftID: draftID}); err != nil {

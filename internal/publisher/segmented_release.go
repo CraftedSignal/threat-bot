@@ -595,6 +595,7 @@ func excludeRetiredBriefs(briefs []BundleBrief, retired map[string]string) []Bun
 type canonicalBriefLocation struct {
 	key  string
 	slug string
+	cves []string
 }
 
 type canonicalBriefIdentity struct {
@@ -626,7 +627,11 @@ func (p *Publisher) loadCanonicalIdentity(manifest *SegmentManifest, modified ma
 		if owner, exists := identity.bySlug[slug]; slug != "" && exists && owner != brief.ID {
 			return fmt.Errorf("slug %q belongs to both %q and %q", brief.Slug, owner, brief.ID)
 		}
-		identity.byID[brief.ID] = canonicalBriefLocation{key: key, slug: brief.Slug}
+		location := canonicalBriefLocation{key: key, slug: brief.Slug}
+		for _, cve := range brief.CVEs {
+			location.cves = append(location.cves, cve.ID)
+		}
+		identity.byID[brief.ID] = location
 		identity.byEvent[brief.EventID] = brief.ID
 		if slug != "" {
 			identity.bySlug[slug] = brief.ID

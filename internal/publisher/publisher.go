@@ -131,13 +131,14 @@ func (p *Publisher) PublishedBriefExists(id string) (bool, error) {
 	if id == "" {
 		return false, fmt.Errorf("published brief ID is required")
 	}
-	ids, err := p.PublishedBriefIDs()
-	return ids[id], err
+	briefs, err := p.PublishedBriefs()
+	_, exists := briefs[id]
+	return exists, err
 }
 
-// PublishedBriefIDs returns the canonical ID of every brief currently listed
-// in the segmented feed.
-func (p *Publisher) PublishedBriefIDs() (map[string]bool, error) {
+// PublishedBriefs returns the CVEs each brief currently listed in the segmented
+// feed names, by the canonical ID of the brief.
+func (p *Publisher) PublishedBriefs() (map[string][]string, error) {
 	manifest, _, err := p.fetchManifest()
 	if err != nil {
 		return nil, fmt.Errorf("fetching manifest: %w", err)
@@ -146,11 +147,11 @@ func (p *Publisher) PublishedBriefIDs() (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading canonical brief identity: %w", err)
 	}
-	ids := make(map[string]bool, len(identity.byID))
-	for id := range identity.byID {
-		ids[id] = true
+	briefs := make(map[string][]string, len(identity.byID))
+	for id, location := range identity.byID {
+		briefs[id] = location.cves
 	}
-	return ids, nil
+	return briefs, nil
 }
 
 // NewestPublicBrief returns the publish date of the newest brief whose public

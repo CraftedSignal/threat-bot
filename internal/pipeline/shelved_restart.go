@@ -154,14 +154,16 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 }
 
 // shelvedSource returns the source item of a report, nil if there is none to
-// start from, and whether its source was asked for it. An item that was given up
-// comes from the copy kept of it, any other from a source that answers by ID.
+// start from, and whether its source was asked for it. A source that answers by
+// ID is asked, because it also says whether the item still stands. An item of
+// any other source, and one that was given up, comes from the copy kept of it.
 func (m *UnbriefedCVEMonitor) shelvedSource(ctx context.Context, r shelvedReport, cutoff time.Time) (item *scraper.RawItem, asked bool, err error) {
 	source, enabled := m.runner.Scraper(r.Source)
 	if !enabled {
 		return nil, false, nil
 	}
-	if r.why == shelvedGivenUp {
+	byID, ok := source.(scraper.ItemFetcher)
+	if !ok || r.why == shelvedGivenUp {
 		kept, ok, err := m.db.KeptQuarantinedItem(r.SourceID)
 		if err != nil || !ok {
 			return nil, false, err
@@ -171,10 +173,6 @@ func (m *UnbriefedCVEMonitor) shelvedSource(ctx context.Context, r shelvedReport
 			return nil, false, nil
 		}
 		return &item, false, nil
-	}
-	byID, ok := source.(scraper.ItemFetcher)
-	if !ok {
-		return nil, false, nil
 	}
 	items, err := byID.FetchItems(ctx, []string{r.SourceID})
 	for _, item := range items {

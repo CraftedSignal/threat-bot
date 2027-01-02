@@ -215,11 +215,11 @@ func completeSeenRevision(tx *sql.Tx, id, source, title, revision string, eviden
 	if _, err := tx.Exec("DELETE FROM processing_checkpoints WHERE source_id=?", id); err != nil {
 		return err
 	}
-	// A copy kept with a quarantine ends with the processing of its item:
-	// another revision makes it stale, and an item that completes without a
-	// quarantine record, as after a replay, may be published. The give-up path
-	// quarantines a revision and then marks that revision seen, so its record
-	// exists and its copy stays.
+	// A kept copy ends with the processing of its item: another revision makes
+	// it stale, and an item that completes without a quarantine record, as after
+	// a replay, may be published. The give-up path quarantines a revision and
+	// then marks that revision seen, so its record exists and its copy stays. A
+	// caller whose item ends without a published brief keeps a new copy.
 	if _, err := tx.Exec(`DELETE FROM quarantined_items WHERE source_id=? AND (revision<>?
 		OR NOT EXISTS (SELECT 1 FROM pipeline_quarantine p WHERE p.source_id=quarantined_items.source_id))`, id, revision); err != nil {
 		return err

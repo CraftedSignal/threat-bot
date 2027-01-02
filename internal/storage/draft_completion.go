@@ -59,6 +59,11 @@ func (d *DB) CompleteDraftProcessing(result DraftProcessingResult) error {
 	if err := completeSeenRevision(tx, result.SourceID, result.Draft.Source, result.SourceTitle, result.Revision, result.EvidenceKey); err != nil {
 		return err
 	}
+	if !result.Publish {
+		if err := keepQuarantinedItem(tx, result.SourceID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

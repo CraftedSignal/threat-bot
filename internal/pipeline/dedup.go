@@ -333,16 +333,30 @@ func (d *Deduplicator) draftMatchesCVEs(draftID string, cves []string, chains []
 	return cvesOverlap(d.factsOf(brief).cves, cves, cveChains(chains))
 }
 
-// reportCVEs returns the CVEs a report names: those the item asserts as its
-// subject and those its extraction found.
+// reportCVEs returns the CVEs a report is about: those the item declares, or
+// else those its extraction found (see declaredOrConfirmedCVEs).
 func reportCVEs(item scraper.RawItem, extraction *ExtractionResult) []string {
 	cves := subjectCVEs(item)
-	if extraction != nil {
-		for _, raw := range extraction.CVEs {
-			cves = appendUniqueString(cves, normalizeCVEID(raw))
-		}
+	if len(cves) > 0 || extraction == nil {
+		return cves
+	}
+	for _, raw := range extraction.CVEs {
+		cves = appendUniqueString(cves, normalizeCVEID(raw))
 	}
 	return cves
+}
+
+// declaredOrConfirmedCVEs returns the CVEs that identify an item. One that
+// names CVEs in its title or feed metadata, or marks its body CVEs as subjects,
+// has declared them. Any other CVE in its text is then a cross-reference,
+// whatever the extraction lists: another flaw of the same vendor advisory, or
+// the one whose fix was incomplete. Only an item that declares none takes those
+// its extraction confirms.
+func declaredOrConfirmedCVEs(item scraper.RawItem, extraction *ExtractionResult) []string {
+	if declared := subjectCVEs(item); len(declared) > 0 {
+		return declared
+	}
+	return confirmedExtractionCVEs(item, extraction)
 }
 
 // ExtractCVEsFromText extracts unique CVE IDs from title and content using regex.
@@ -733,8 +747,8 @@ func (d *Deduplicator) evaluateCVEOverlap(item scraper.RawItem, cve string, entr
 	return DedupSkip
 }
 
-// CheckPostExtraction checks subject CVEs confirmed by extraction, then runs
-// the vendor+product+class and product fallbacks for items that share a
+// CheckPostExtraction checks the CVEs that identify the item, then runs the
+// vendor+product+class and product fallbacks for items that share a
 // vulnerability target with an already-indexed brief. The fallbacks never
 // match a draft about a different CVE (cve_identity.go).
 func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *ExtractionResult) (DedupDecision, []storage.ContentIndexEntry) {
@@ -759,7 +773,7 @@ func (d *Deduplicator) CheckPostExtraction(item scraper.RawItem, extraction *Ext
 		}
 	}
 
-	for _, cve := range confirmedExtractionCVEs(item, extraction) {
+	for _, cve := range declaredOrConfirmedCVEs(item, extraction) {
 		entries, err := d.cveEntries(cve)
 		entries = d.subjectEntries(item, extraction, entries)
 		if err != nil || len(entries) == 0 {

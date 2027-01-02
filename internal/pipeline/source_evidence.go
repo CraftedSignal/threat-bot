@@ -31,25 +31,18 @@ func (p *Pipeline) groundingEvidence(item scraper.RawItem, extraction *Extractio
 // primary evidence: the writer and the checker receive them as verified facts,
 // and their affected products and ranges are written into the brief by code.
 //
-// A feed item that names CVEs in its title or feed metadata, or marks its body
-// CVEs as subjects, has declared them. Any other CVE in its body is then a
-// cross-reference, whatever the extraction model listed: a vendor shipped the
-// mitigation for CVE-2026-145693 under the identifier CVE-2026-42897, so every
-// report of the new flaw named both, and the older record's products entered
-// the new brief and quarantined it. Only an item that declares no CVE takes the
-// extraction's confirmed subjects. A candidate with neither has no primary
-// record: a record of unknown relevance must not scope a brief.
+// Cross-references do not count (see declaredOrConfirmedCVEs): a vendor shipped
+// the mitigation for CVE-2026-145693 under the identifier CVE-2026-42897, so
+// every report of the new flaw named both, and the older record's products
+// entered the new brief and quarantined it. A candidate without a subject has no
+// primary record: a record of unknown relevance must not scope a brief.
 func candidateSubjectCVEs(item scraper.RawItem, extraction *ExtractionResult) map[string]bool {
-	declared := subjectCVEs(item)
-	if len(declared) == 0 {
-		declared = confirmedExtractionCVEs(item, extraction)
-	}
 	asserted := map[string]bool{}
 	for _, id := range sourceCVEPattern.FindAllString(item.Title+"\n"+groundingSource(item), -1) {
 		asserted[strings.ToUpper(id)] = true
 	}
 	subjects := map[string]bool{}
-	for _, raw := range declared {
+	for _, raw := range declaredOrConfirmedCVEs(item, extraction) {
 		if id := strings.ToUpper(raw); asserted[id] {
 			subjects[id] = true
 		}

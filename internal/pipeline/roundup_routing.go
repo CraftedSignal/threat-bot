@@ -24,7 +24,7 @@ func (p *Pipeline) handlePostExtractionDedup(ctx context.Context, item scraper.R
 	switch decision {
 	case DedupSkip:
 		p.logger.Info("skipping cross-source duplicate (post-extraction)",
-			"source_id", item.SourceID, "matched_via", "fingerprint-or-cve")
+			"source_id", item.SourceID, "matched_draft", entries[0].DraftID)
 		p.decisions.record(outcomeMerged)
 		for _, e := range entries {
 			if e.DraftID == "" {

@@ -267,20 +267,31 @@ func TestUnmarshalJSON_Invalid(t *testing.T) {
 }
 
 // Gemini 3.5 Flash-Lite leaves out the last brace now and then, or writes
-// something else in its place. Failure cases: such an answer is lost; an answer
-// that stops in the middle is taken for a complete one.
+// something else in its place, once a whole book. Failure cases: such an answer
+// is lost; an answer that stops in the middle is taken for a complete one.
 func TestUnmarshalJSONCompletesTheLastBrace(t *testing.T) {
 	for text, complete := range map[string]bool{
-		`{"summary": "s", "handoff": {"facts": ["a", "b"]}`:    true,
-		`{"summary": "s", "handoff": {"facts": ["a", "b"]})`:   true,
-		`{"summary": "s", "handoff": {"facts": ["a", "b"]}})`:  true,
-		`{"summary": "s", "handoff": {"facts": ["a", "b`:       false,
-		`{"summary": "s", "handoff": {"facts": ["a"], "gaps":`: false,
-		`{"summary": "s", "handoff": {"facts": ["a", "b"}}`:    false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}`:                                 true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]})`:                                true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}})`:                               true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]})})`:                              true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}5`:                                true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]} abstain}`:                        true,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}GOAL! A "history", {"facts": []}`: true,
+		``: false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b`:                false,
+		`{"summary": "s", "handoff": {"facts": ["a"], "gaps":`:          false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"}}`:             false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"] abstain`:      false,
+		`{"handoff": {"facts": ["a", "b"]} "summary": "s"}`:             false,
+		`{"summary": "s", "handoff": {"facts": ["a", "b"]}, "score": 1`: false,
 	} {
 		var got struct {
-			Summary string
-			Handoff struct{ Facts []string }
+			Summary string `json:"summary"`
+			Handoff struct {
+				Facts []string `json:"facts"`
+			} `json:"handoff"`
+			Score int `json:"score,omitempty"`
 		}
 		err := unmarshalJSON(text, &got)
 		if (err == nil) != complete || complete && (got.Summary != "s" || len(got.Handoff.Facts) != 2) {

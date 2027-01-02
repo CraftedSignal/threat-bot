@@ -48,7 +48,13 @@ Concrete descriptive mitigations count as guidance too, for example "disabling
 the affected feature prevents exploitation". Negated or speculative statements,
 inventory changes and attacker actions do not qualify through this rule.
 
-A new brief these checks object to is stored as a pending draft with an
+The writer hears of an objection it can settle before the brief is finished: a
+missing recommendation, or an impact section that only repeats a score, goes
+into the correction that follows the first fact check, also when that check found
+nothing. The request asks for what the source states and forbids inventing a
+fix. There is one such correction, and the corrected brief is checked again.
+
+A new brief these checks still object to is stored as a pending draft with an
 `editorial review: ...` note. Each processing cycle reads the held drafts of the
 last week again and publishes those the current checks no longer object to,
 oldest first and at most one flush batch per cycle; the note becomes
@@ -58,9 +64,25 @@ an operator corrected with `drafts correct-pending`, a draft that was approved
 before, a draft with a source whose later revision the pipeline has not finished,
 and a draft whose CVE another brief already carries (an approved one, or a
 pending one that is public or about to be) stay with the operator; of two drafts
-about one CVE that are only held, the older is released. A later revision of a
-draft's own source is kept for an editor and never applied to the draft, so the
-draft may state what its source has changed or withdrawn since.
+about one CVE that are only held, the older is released.
+
+A held draft that was never public does not protect its text. When its own source
+comes again, because it changed or is replayed, the draft is rejected and the
+source is processed as new; a source that was downgraded or withdrawn meanwhile
+ends there without a report. The draft stays, and a changed source is kept for an
+editor, when the brief is public or its publication is queued, when an operator
+corrected or decided the draft, while a correction of it is under way, and when
+the vulnerability was published more than seven days ago: a report would reach
+subscribers as news.
+
+Each build also starts recent reports again by itself that ended without being
+published: held drafts as above, items whose fact check gave up, and items whose
+fact check could not be completed. Their sources have not changed, so a build
+does this once per source item, the latest first and at most five every five
+minutes. Items come from the copy kept with their quarantine or from a source
+that answers by ID, and again only if the vulnerability was published within
+seven days. `report set aside starts again` logs each, and `reports set aside in
+the last seven days` counts them once a day.
 
 A separate bounded correction path can revisit an untouched, never-published
 CVE draft of any age whose sole editorial hold is missing substantive
@@ -194,7 +216,10 @@ before grounding, up to 25 entries; the remainder is named in a source gap.
 
 The grounding checker's contract is enforced in code: a material omission that
 demands versions its cited source passage does not state, or a release range the
-brief already records as unmappable, is dropped and logged. A repair that keeps
+brief already records as unmappable, is dropped and logged. An omission whose
+quote is not in the source, also after the checker was asked once to correct it,
+does not block either: it goes to the writer as a hint, to be used only if the
+source states it, and a recheck drops it. A repair that keeps
 a flagged claim verbatim is quarantined without paying for the recheck.
 
 Incoming merge claims are grounded against their own source, with deterministic
@@ -349,8 +374,9 @@ A revision of a source that already backs a canonical brief never replaces its
 narrative automatically. A revision that keeps the title and text the brief
 indexed from that source, such as an NVD status or reference update, completes
 without work. Any other revision is held for editorial review with its evidence
-and the canonical draft reference before any model call; repeating an unchanged
-editorial hold makes no model calls. A richer source from elsewhere still
+and the canonical draft reference before any model call, unless the draft was
+set aside before publication and its source starts over (see above); repeating an
+unchanged editorial hold makes no model calls. A richer source from elsewhere still
 rebuilds a thin brief through full assembly and grounding before updating its
 canonical narrative.
 

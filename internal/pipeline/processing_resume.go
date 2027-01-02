@@ -63,7 +63,9 @@ type processingCandidate struct {
 	// for the first time is. Empty in checkpoints written before this record
 	// existed.
 	GroundingRepairedIssues []string `yaml:",omitempty"`
-	GroundingAttemptCount   int
+	// Accepted is set during a correction that the fact check did not call for.
+	Accepted              *acceptedBrief `yaml:",omitempty"`
+	GroundingAttemptCount int
 	// An admission deferral resumes this exact reserved round, including when
 	// an earlier transport attempt may already have incurred cost. Never refund
 	// an ambiguous request or reserve another round merely to resume it.
@@ -123,6 +125,7 @@ func (s *processingCandidate) groundingPassed(briefYAML string) {
 	s.GroundingIssueHistory = nil
 	s.GroundingReview = ""
 	s.GroundingRepairedIssues = nil
+	s.Accepted = nil
 	s.GroundingAttemptCount = 0
 	s.GroundingContractRecovery = nil
 	s.clearDeferredGrounding()

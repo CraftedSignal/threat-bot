@@ -346,7 +346,13 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if err != nil {
 		return fmt.Errorf("reserving grounding attempt: %w", err)
 	}
+	if staleRecheck {
+		state.Accepted = nil // accepted for what the source said before
+	}
 	if attempts > p.maxGroundingAttempts {
+		if state.Accepted != nil {
+			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "its attempts are used up")
+		}
 		if staleRecheck && len(state.Issues) == 0 {
 			state.GroundingAttemptCount = attempts
 			return holdStaleRecheck()
@@ -451,9 +457,14 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if errors.Is(groundingErr, paidadmission.ErrDeferred) || errors.As(groundingErr, &pending) {
 		return groundingErr
 	}
+	// A corrected brief whose recheck got no answer is checked here.
+	requestedCorrection := !resumeGroundingRecheck && !hadPriorIssues && state.Accepted != nil
 	if groundingErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(groundingErr, ctxErr) {
 			return ctxErr
+		}
+		if requestedCorrection && p.uncheckable(groundingErr, attempts) {
+			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the corrected brief could not be checked: "+groundingErr.Error())
 		}
 		consumeDeferredGrounding()
 		groundingUnavailable = true
@@ -503,9 +514,16 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 	if !resumeGroundingRecheck && !groundingResult.Grounded && settledInCode(groundingResult) {
 		groundingResult = &GroundingResult{Grounded: true, Unproven: groundingResult.Unproven}
 	}
+	if requestedCorrection && !groundingResult.Grounded {
+		return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the fact check refused the corrected brief: "+strings.Join(groundingResult.Issues, "; "))
+	}
 	// A held correction was admitted for its finding, with a budget of its own.
 	if !resumeGroundingRecheck && state.owner == nil {
+		accepted := groundingResult.Grounded
 		groundingResult = withCorrectionRequests(groundingResult, cleanedYAML, state.GroundingRepairedIssues)
+		if accepted && !groundingResult.Grounded {
+			state.Accepted = &acceptedBrief{BriefYAML: cleanedYAML, DoSSeverityWitness: state.DoSSeverityWitness}
+		}
 	}
 	if !resumeGroundingRecheck && !groundingResult.Grounded {
 		for _, issue := range groundingResult.Issues {
@@ -560,6 +578,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		review := ""
 		switch {
 		case err == nil:
+		case state.Accepted != nil && (!unavailable || attempts >= p.maxGroundingAttempts):
+			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the correction failed: "+err.Error())
 		case undecided && (!unavailable || attempts >= p.maxGroundingAttempts):
 			p.logger.Warn("correction failed; asking for a second opinion", "source_id", item.SourceID, "attempt", attempts, "error", err)
 			cleanedYAML, review = flaggedYAML, reviewDue
@@ -634,6 +654,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return ctxErr
 			}
+			if state.Accepted != nil && p.uncheckable(err, attempts) {
+				return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the corrected brief could not be checked: "+err.Error())
+			}
 			consumeDeferredGrounding()
 			groundingUnavailable = true
 			return p.holdGroundingContractFailure(key, &state, fmt.Errorf("grounding recheck: %w", err))
@@ -641,6 +664,9 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		dropDisputedRules()
 		if !groundingResult.Grounded && settledInCode(groundingResult) {
 			groundingResult = &GroundingResult{Grounded: true}
+		}
+		if !groundingResult.Grounded && state.Accepted != nil {
+			return p.keepAcceptedBrief(ctx, key, &state, validationNotes, "the fact check refused the corrected brief: "+strings.Join(groundingResult.Issues, "; "))
 		}
 		if !groundingResult.Grounded {
 			state.clearDeferredGrounding()
@@ -676,22 +702,8 @@ func (p *Pipeline) processCandidate(ctx context.Context, key string, state proce
 		}
 		p.logger.Info("repaired ungrounded brief", "source_id", item.SourceID)
 	}
-	state.groundingPassed(cleanedYAML)
-	state.GroundingAcceptedDigest = p.acceptedGroundingDigest(state)
-	state.GroundingValidationNotes = append([]string(nil), validationNotes...)
-	if err := p.saveCandidate(key, state, time.Time{}); err != nil {
-		return err
-	}
-	if err := p.checkPaidAdmission(); err != nil {
-		return err
-	}
-	if err := p.candidateClearGrounding(state); err != nil {
-		return fmt.Errorf("clearing grounding attempts: %w", err)
-	}
-	if err := p.candidateEvent(state, key, "grounding", "accepted"); err != nil {
-		return err
-	}
-	return p.finishGroundedCandidate(ctx, key, state, validationNotes)
+	state.BriefYAML = cleanedYAML
+	return p.acceptCandidate(ctx, key, &state, validationNotes)
 }
 
 // finishGroundedCandidate repeats only deterministic enrichment and the
@@ -991,7 +1003,15 @@ func (p *Pipeline) prepareCorrection(ctx context.Context, state *processingCandi
 	briefYAML, _ = p.cveVerifier.Verify(ctx, briefYAML)
 	briefYAML = p.injectSourceRanges(briefYAML, item, extraction)
 	briefYAML = p.injectReleaseList(briefYAML, state)
-	return p.normalizeSeverity(briefYAML, item, extraction), capped, nil
+	briefYAML = p.normalizeSeverity(briefYAML, item, extraction)
+	// A brief that lost a field it cannot be stored without is not worth a
+	// recheck.
+	if ValidateBriefContract(state.BriefYAML) == nil {
+		if err := ValidateBriefContract(briefYAML); err != nil {
+			return "", false, &InvalidBriefYAMLError{Err: fmt.Errorf("grounding repair: %w", err), Raw: repaired}
+		}
+	}
+	return briefYAML, capped, nil
 }
 
 // quarantineKeptGroundingClaims ends a candidate whose repair kept a flagged

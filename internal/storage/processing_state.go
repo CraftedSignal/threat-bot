@@ -152,19 +152,8 @@ func (d *DB) DeleteProcessingCheckpoint(id string) error {
 // DeleteProcessingCheckpointIfUnchanged removes only the exact snapshot read
 // by the caller. A replacement can share the same source and input key.
 func (d *DB) DeleteProcessingCheckpointIfUnchanged(cp ProcessingCheckpoint) error {
-	_, err := deleteCheckpointIfUnchanged(d.db, cp)
+	_, err := d.db.Exec("DELETE FROM processing_checkpoints WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?", cp.SourceID, cp.InputKey, cp.Payload, cp.RetryAt.UTC().Format(time.RFC3339Nano))
 	return err
-}
-
-// deleteCheckpointIfUnchanged is DeleteProcessingCheckpointIfUnchanged on the
-// database or a transaction. It reports whether the snapshot was still there.
-func deleteCheckpointIfUnchanged(db sqlExecutor, cp ProcessingCheckpoint) (bool, error) {
-	result, err := db.Exec("DELETE FROM processing_checkpoints WHERE source_id=? AND input_key=? AND payload=? AND retry_at=?", cp.SourceID, cp.InputKey, cp.Payload, cp.RetryAt.UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	return n == 1, err
 }
 func (d *DB) RecordProcessingEvent(id, key, attempt, stage, outcome string) error {
 	_, err := d.db.Exec("INSERT INTO processing_history(source_id,input_key,attempt_id,stage,outcome,created_at) VALUES(?,?,?,?,?,?)", id, key, attempt, stage, outcome, time.Now().UTC().Format(time.RFC3339Nano))

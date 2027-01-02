@@ -2,10 +2,12 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/craftedsignal/threat-bot/internal/llm"
 	"github.com/craftedsignal/threat-bot/internal/scraper"
@@ -16,13 +18,30 @@ import (
 // correctionRun sends one written brief through the fact check, its correction
 // and the publication checks. Only the model is scripted.
 type correctionRun struct {
-	checks, evidence, repairs int
-	repairPrompt              string
-	draft                     *storage.Draft
-	publishes                 int
+	checks, evidence, repairs, reviews int
+	repairPrompt                       string
+	draft                              *storage.Draft
+	publishes                          int
+	quarantined                        string
+}
+
+// correctionScript answers the calls of a run. What is nil answers as a model
+// does that finds nothing wrong.
+type correctionScript struct {
+	check  func(check int) (groundingReport, error)
+	repair func(repair int) (string, error)
+	review func() groundingReport // the second opinion, if there is one
 }
 
 func runCorrection(t *testing.T, before, after string, report func(check int) groundingReport) correctionRun {
+	t.Helper()
+	return runCorrectionScript(t, before, correctionScript{
+		check:  func(check int) (groundingReport, error) { return report(check), nil },
+		repair: func(int) (string, error) { return after, nil },
+	})
+}
+
+func runCorrectionScript(t *testing.T, before string, script correctionScript) correctionRun {
 	t.Helper()
 	db := mustOpenTestDB(t)
 	defer db.Close()
@@ -31,29 +50,68 @@ func runCorrection(t *testing.T, before, after string, report func(check int) gr
 		switch v := out.(type) {
 		case *groundingReport:
 			run.checks++
-			*v = report(run.checks)
-			return nil
+			var err error
+			*v, err = script.check(run.checks)
+			return err
 		case *materialOmissionEvidenceReport:
 			run.evidence++
 			return llm.DecodeStructured(`{"evidence":[{"subject":"CVE-2026-160309","binding":"__quote__","source_quote":"CVE-2026-160309 needs administrator rights."}]}`, out)
 		case *revisedBrief:
 			run.repairs++
 			run.repairPrompt = prompt
+			after, err := script.repair(run.repairs)
+			if err != nil {
+				return err
+			}
 			return structuredFromText(after, out)
 		default:
 			return fmt.Errorf("unexpected model call %T: %s", out, system)
 		}
 	}}
 	pub := &heldCorrectionTestPublisher{}
-	p := New(Config{DB: db, LLMClient: client, Publisher: pub, AutoPublish: true, Logger: quietLogger(), MaxGroundingAttempts: 2})
+	cfg := Config{DB: db, LLMClient: client, Publisher: pub, AutoPublish: true, Logger: quietLogger(), MaxGroundingAttempts: 2, RetryBackoff: -time.Second}
+	if script.review != nil {
+		cfg.GroundingReviewLLMClient = referenceTestLLM{respond: func(_ context.Context, _, _ string, _ *llm.Schema, out any) error {
+			switch v := out.(type) {
+			case *groundingReport:
+				run.reviews++
+				*v = script.review()
+				return nil
+			case *materialOmissionEvidenceReport:
+				return errors.New("the second opinion gave no evidence")
+			}
+			return fmt.Errorf("unexpected review call %T", out)
+		}}
+	}
+	p := New(cfg)
 	offlineCVELookups(p)
 	item := scraper.RawItem{SourceID: "nvd:CVE-2026-160309", Source: "nvd", URL: "https://nvd.nist.gov/vuln/detail/CVE-2026-160309", Title: "Easypanel vulnerability CVE-2026-160309",
 		Content: "Easypanel up to 2.32.0 has an OS command injection in /ws/serviceLogs through composeInternalService. Upgrade to Easypanel 2.32.2.", Enriched: true}
 	state := processingCandidate{Item: item, BriefYAML: before, Score: 5, Confidence: 1,
 		Extraction: &ExtractionResult{CVEs: []string{"CVE-2026-160309"}, AffectedVendors: []string{"Easypanel"}, AffectedProducts: []string{"Easypanel"}}}
-	if err := p.processCandidate(context.Background(), p.processingInputKey(item), state); err != nil {
+	key := p.processingInputKey(item)
+	for visit := 1; ; visit++ {
+		err := p.processCandidate(context.Background(), key, state)
+		cp, cpErr := db.GetProcessingCheckpoint(item.SourceID)
+		if cpErr != nil {
+			t.Fatal(cpErr)
+		}
+		if err == nil || cp == nil || visit == 4 {
+			if err != nil {
+				t.Logf("visit %d: %v", visit, err)
+			}
+			break
+		}
+		state = processingCandidate{}
+		if err := yaml.Unmarshal([]byte(cp.Payload), &state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reason, _, err := db.PipelineQuarantineReason(item.SourceID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	run.quarantined = reason
 	for draft, err := range db.ActiveDraftsSince(storage.Draft{}.CreatedAt) {
 		if err != nil {
 			t.Fatal(err)
@@ -163,5 +221,96 @@ func TestUnprovenOmissionDoesNotClearAnUnsupportedClaim(t *testing.T) {
 	})
 	if run.publishes != 0 {
 		t.Fatalf("a brief with an unsupported claim was published: %+v", run)
+	}
+}
+
+func answers(reports ...groundingReport) func(int) (groundingReport, error) {
+	return func(check int) (groundingReport, error) { return reports[min(check, len(reports))-1], nil }
+}
+
+var unprovenOmission = groundingReport{Issues: []groundingIssue{{Kind: groundingKindMaterialOmission, Field: "content", Subject: "CVE-2026-160309", SourceQuote: "administrators only", Reason: "The brief does not say that administrator rights are needed."}}}
+
+// The fact check had accepted the brief. A correction that it did not call for
+// must not cost the brief when it comes to nothing.
+func TestAcceptedBriefSurvivesACorrectionThatComesToNothing(t *testing.T) {
+	before, after := shelvedBrief(t)
+	noSummary := strings.Replace(after, "summary:", "summarised:", 1)
+	invented := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Upgrade to Easypanel 2.32.2.", Reason: "The source names no fixed release."}}}
+	unavailable := errors.New("503 service unavailable")
+	nothing := groundingReport{}
+	for name, script := range map[string]correctionScript{
+		"the corrected brief is malformed": {answers(nothing), func(int) (string, error) { return noSummary, nil }, nil},
+		"nobody makes the correction":      {answers(nothing), func(int) (string, error) { return "", unavailable }, nil},
+		"the correction invents a fix":     {answers(nothing, invented), func(int) (string, error) { return after, nil }, nil},
+		"the second opinion refuses it":    {answers(nothing, invented), func(int) (string, error) { return after, nil }, func() groundingReport { return invented }},
+		"nobody checks the correction": {func(check int) (groundingReport, error) {
+			if check == 1 {
+				return nothing, nil
+			}
+			return nothing, unavailable
+		}, func(int) (string, error) { return after, nil }, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := runCorrectionScript(t, before, script)
+			if run.draft == nil || run.quarantined != "" {
+				t.Fatalf("the accepted brief is lost: quarantine=%q %+v", run.quarantined, run)
+			}
+			if run.publishes != 0 || !strings.Contains(run.draft.ValidationNotes, storage.EditorialHoldNotePrefix) {
+				t.Fatalf("a brief without a recommendation was published: %s", run.draft.ValidationNotes)
+			}
+			if strings.Contains(run.draft.BriefYAML, "Upgrade to Easypanel 2.32.2") {
+				t.Fatalf("text that failed its check was kept:\n%s", run.draft.BriefYAML)
+			}
+		})
+	}
+}
+
+// With only a hint to follow, the brief is ready as it is.
+func TestBriefIsPublishedWhenTheHintLeadsNowhere(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	run := runCorrectionScript(t, brief, correctionScript{check: answers(unprovenOmission), repair: func(int) (string, error) {
+		return strings.Replace(brief, "summary:", "summarised:", 1), nil
+	}})
+	if run.draft == nil || run.publishes != 1 {
+		t.Fatalf("a brief the fact check accepted was not published: %+v", run)
+	}
+}
+
+// An omission the first model cannot show left the whole answer in doubt, and
+// the second opinion read the brief. It still does, and its word counts.
+func TestSecondOpinionReadsABriefWithAnUnprovenOmission(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	same := func(int) (string, error) { return brief, nil }
+	run := runCorrectionScript(t, brief, correctionScript{answers(unprovenOmission), same, noFindingsReview})
+	if run.reviews != 1 || run.repairs != 0 || run.publishes != 1 {
+		t.Fatalf("want one second opinion that clears the brief: %+v", run)
+	}
+	unsupported := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Upgrade to Easypanel 2.32.2.", Reason: "The source names no fixed release."}}}
+	run = runCorrectionScript(t, brief, correctionScript{answers(unprovenOmission), same, func() groundingReport { return unsupported }})
+	if run.reviews == 0 || run.publishes != 0 {
+		t.Fatalf("a claim that only the second opinion refused was published: %+v", run)
+	}
+}
+
+func noFindingsReview() groundingReport { return groundingReport{} }
+
+// The hint carries the model's own words, which change from answer to answer.
+func TestRewordedHintBuysNoSecondCorrection(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	checked := &GroundingResult{Grounded: true, Unproven: []string{"hint, reworded"}}
+	if got := withCorrectionRequests(checked, brief, []string{groundingIssueIdentity("hint")}); !got.Grounded {
+		t.Fatalf("a brief that was corrected once goes back to the writer: %v", got.Issues)
+	}
+}
+
+// A correction without a summary cannot be stored, whatever its check says.
+func TestMalformedCorrectionIsNotChecked(t *testing.T) {
+	_, brief := shelvedBrief(t)
+	unsupported := groundingReport{Issues: []groundingIssue{{Kind: groundingKindUnsupported, Field: "content", BriefQuote: "Upgrade to Easypanel 2.32.2.", Reason: "The source names no fixed release."}}}
+	run := runCorrectionScript(t, brief, correctionScript{check: answers(unsupported, groundingReport{}), repair: func(int) (string, error) {
+		return strings.Replace(brief, "summary:", "summarised:", 1), nil
+	}})
+	if run.checks != 1 || run.publishes != 0 || !strings.Contains(run.quarantined, "summary") {
+		t.Fatalf("want it refused before the recheck: %+v", run)
 	}
 }

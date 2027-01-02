@@ -38,6 +38,11 @@ type shelvedReport struct {
 	why string
 }
 
+// EnableRestarts makes Run start reports again that were set aside (see
+// restartShelved). It needs EnableReplay, and a bot that publishes by itself:
+// otherwise a brief set aside waits for a person anyway.
+func (m *UnbriefedCVEMonitor) EnableRestarts() { m.restarts = true }
+
 // restartShelved starts the reports of recent vulnerabilities again that ended
 // without being published, the latest first. Nobody is told about them one by
 // one, and nothing else takes them up again. Their sources have not changed, so
@@ -45,7 +50,7 @@ type shelvedReport struct {
 // A later version of its source, if queued, starts the report over by itself
 // (see discardShelvedDrafts).
 func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time) error {
-	if m.runner == nil || m.build == "" {
+	if !m.restarts || m.runner == nil || m.build == "" {
 		return nil
 	}
 	news := now.Add(-editorialHoldReleaseWindow)
@@ -87,11 +92,11 @@ func (m *UnbriefedCVEMonitor) restartShelved(ctx context.Context, now time.Time)
 
 func (m *UnbriefedCVEMonitor) shelvedReports(since time.Time) ([]shelvedReport, error) {
 	var reports []shelvedReport
-	for draft, err := range m.db.HeldDraftsSince(since) {
+	for draft, err := range m.db.UntouchedHeldDraftsSince(since) {
 		if err != nil {
 			return nil, err
 		}
-		if id := ownSourceID(draft); id != "" && draft.UpdateCount == 0 && hasEditorialHold(draft.ValidationNotes) {
+		if id := ownSourceID(draft); id != "" {
 			reports = append(reports, shelvedReport{storage.ShelvedItem{SourceID: id, Source: draft.Source, Since: draft.CreatedAt}, shelvedHeld})
 		}
 	}
@@ -114,7 +119,8 @@ func (m *UnbriefedCVEMonitor) shelvedReports(since time.Time) ([]shelvedReport, 
 }
 
 // restartDue reports whether the running build has still to start the report
-// again and can: a version of its source that is queued is on its way already.
+// again and may: a version of its source that is queued is on its way already,
+// and a report that a person rejected is not wanted.
 func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, error) {
 	if r.Build == m.build {
 		return false, nil
@@ -125,6 +131,9 @@ func (m *UnbriefedCVEMonitor) restartDue(r shelvedReport, now time.Time) (bool, 
 	}
 	if last != nil && (last.Period == m.build || last.Period == shelvedUnreadPeriod && now.Sub(last.LastPublished) < shelvedUnreadPause) {
 		return false, nil
+	}
+	if rejected, err := m.db.WasRejectedExcept(r.SourceID, shelvedReason); err != nil || rejected {
+		return false, err
 	}
 	queued, err := m.db.HasUnfinishedRevision(r.SourceID)
 	return !queued, err
@@ -168,10 +177,7 @@ func (m *UnbriefedCVEMonitor) restart(ctx context.Context, r shelvedReport, news
 		if err != nil {
 			return false, err
 		}
-		if err := m.db.QueueReplay(item.Source, item.SourceID, string(itemJSON)); err != nil {
-			return false, err
-		}
-		return true, nil
+		return m.db.QueueRestart(item.Source, item.SourceID, string(itemJSON))
 	}
 	return false, nil
 }

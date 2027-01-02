@@ -8,7 +8,6 @@ import (
 
 	"github.com/craftedsignal/threat-bot/internal/scraper"
 	"github.com/craftedsignal/threat-bot/internal/storage"
-	"gopkg.in/yaml.v3"
 )
 
 // shelvedReason is why a brief that was set aside is rejected.
@@ -22,8 +21,9 @@ const shelvedReason = "set aside before publication; its source came again and s
 // before the round is planned, so that the planning sees new work, too.
 //
 // A brief stays when it is or may become public, when a person or a correction
-// works on it, and when its vulnerability is older than what still counts as
-// news: a report of it would reach subscribers now.
+// works on it, when only the metadata of its source changed, and when its
+// vulnerability is older than what still counts as news: a report of it would
+// reach subscribers now.
 func (p *Pipeline) discardShelvedDrafts(items []scraper.RawItem, now time.Time) error {
 	feed, ok := p.publisher.(interface {
 		PublishedBriefs() (map[string][]string, error)
@@ -38,11 +38,11 @@ func (p *Pipeline) discardShelvedDrafts(items []scraper.RawItem, now time.Time) 
 	news := now.Add(-editorialHoldReleaseWindow)
 	// Read first: rejecting writes, and must not do so under the open read.
 	var shelved []*storage.Draft
-	for draft, err := range p.db.HeldDraftsSince(news) {
+	for draft, err := range p.db.UntouchedHeldDraftsSince(news) {
 		if err != nil {
 			return err
 		}
-		if item, comes := round[ownSourceID(draft)]; comes && hasEditorialHold(draft.ValidationNotes) && (item.PublishedAt.IsZero() || !item.PublishedAt.Before(news)) {
+		if item, comes := round[ownSourceID(draft)]; comes && (item.PublishedAt.IsZero() || !item.PublishedAt.Before(news)) {
 			shelved = append(shelved, draft)
 		}
 	}
@@ -58,11 +58,13 @@ func (p *Pipeline) discardShelvedDrafts(items []scraper.RawItem, now time.Time) 
 			continue
 		}
 		sourceID := ownSourceID(draft)
-		hold, err := p.revisionHold(sourceID, draft.ID)
-		if err != nil {
+		// A replay has removed the mark that the source was seen.
+		if seen, err := p.db.HasSeen(sourceID); err != nil {
 			return err
+		} else if seen && p.sourceRevisionUnchanged(round[sourceID], storage.ContentIndexEntry{DraftID: draft.ID}) {
+			continue
 		}
-		discarded, err := p.db.DiscardHeldDraft(draft, shelvedReason, hold)
+		discarded, err := p.db.DiscardHeldDraft(draft, shelvedReason)
 		if err != nil {
 			return fmt.Errorf("rejecting a brief set aside: %w", err)
 		}
@@ -88,19 +90,12 @@ func ownSourceID(draft *storage.Draft) string {
 	return ""
 }
 
-// revisionHold returns the saved hold of a changed source that refers to the
-// draft, or nil.
-func (p *Pipeline) revisionHold(sourceID, draftID string) (*storage.ProcessingCheckpoint, error) {
-	cp, err := p.db.GetProcessingCheckpoint(sourceID)
-	if err != nil || cp == nil {
-		return nil, err
+// holdEnded reports whether a saved state waits for a person to decide about a
+// brief that has been thrown away since (see discardShelvedDrafts).
+func (p *Pipeline) holdEnded(state processingCandidate) (bool, error) {
+	if !state.ReviewHold || state.RebuildDraftID == "" {
+		return false, nil
 	}
-	var state processingCandidate
-	if err := yaml.Unmarshal([]byte(cp.Payload), &state); err != nil {
-		return nil, fmt.Errorf("decoding processing checkpoint: %w", err)
-	}
-	if !state.ReviewHold || state.RebuildDraftID != draftID {
-		return nil, nil
-	}
-	return cp, nil
+	draft, err := p.db.GetDraft(state.RebuildDraftID)
+	return draft != nil && draft.Status == storage.StatusRejected && draft.RejectReason == shelvedReason, err
 }

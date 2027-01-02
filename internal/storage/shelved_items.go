@@ -51,3 +51,51 @@ func (d *DB) UncheckedItemsSince(since time.Time) ([]ShelvedItem, error) {
 		})
 	return items, err
 }
+
+// WasRejectedExcept reports whether a draft that names the source item was
+// rejected for another reason than the given one.
+func (d *DB) WasRejectedExcept(sourceID, reason string) (bool, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM content_index c JOIN drafts d ON d.id = c.draft_id
+		 WHERE c.source_id = ? AND d.status = ? AND COALESCE(d.reject_reason, '') <> ?`, sourceID, StatusRejected, reason).Scan(&n)
+	return n > 0, err
+}
+
+// QueueRestart is QueueReplay for an item that nobody asked for. It reports
+// false and writes nothing when a revision of the item is queued that the
+// pipeline has not finished: a replay would throw its work away.
+func (d *DB) QueueRestart(source, sourceID, itemJSON string) (bool, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if unfinished, err := hasUnfinishedRevision(tx, sourceID); err != nil || unfinished {
+		return false, err
+	}
+	if err := queueReplay(tx, source, sourceID, itemJSON); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// DropHold deletes the exact saved state that was read and the quarantine
+// record of its source item, so that the pipeline takes the item up as new.
+func (d *DB) DropHold(cp ProcessingCheckpoint) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	deleted, err := tx.Exec("DELETE FROM processing_checkpoints WHERE source_id = ? AND payload = ?", cp.SourceID, cp.Payload)
+	if err != nil {
+		return err
+	}
+	if n, err := deleted.RowsAffected(); err != nil || n != 1 {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM pipeline_quarantine WHERE source_id = ?", cp.SourceID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

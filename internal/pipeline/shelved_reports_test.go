@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -217,40 +218,44 @@ func TestDowngradedSourceOfANeverPublishedBriefGetsNoReport(t *testing.T) {
 	}
 }
 
+// briefInUse lists what keeps a brief from being thrown away.
+var briefInUse = map[string]func(f *shelvedFixture, item *scraper.RawItem){
+	"an update published it": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.sqlite(`UPDATE drafts SET update_count = 1 WHERE id = 'held'`)
+	},
+	"its publication is queued": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.pub.fail = true
+		f.sqlite(`INSERT INTO publication_intents (draft_id, brief_yaml, created_at) VALUES ('held', ?, ?)`, recoveryBase, time.Now())
+	},
+	"nothing holds it": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.sqlite(`UPDATE drafts SET validation_notes = '[]' WHERE id = 'held'`)
+	},
+	"a person decided on it": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.sqlite(`UPDATE drafts SET reviewed_at = ? WHERE id = 'held'`, time.Now())
+	},
+	"a person corrected it": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.sqlite(`INSERT INTO draft_editorial_corrections (draft_id, draft_status, brief_id, operator, reason, previous_yaml, revised_yaml, previous_update_count, revised_update_count, backup_path, corrected_at)
+			VALUES ('held', 'pending', 'brief-canonical-widget', 'operator', 'typo', 'a', 'b', 0, 0, '-', ?)`, time.Now())
+	},
+	"a correction of it is under way": func(f *shelvedFixture, _ *scraper.RawItem) {
+		sum := strings.Repeat("a", 64)
+		f.sqlite(`INSERT INTO held_corrections (id, draft_id, brief_id, snapshot_sha256, evidence_sha256, source_id, subjects, payload, state, created_ms, updated_ms)
+			VALUES ('c', 'held', 'brief-canonical-widget', ?, ?, 'nvd:CVE-2026-4242', '[]', '{}', 'waiting', 1, 1)`, sum, sum)
+	},
+	"the vulnerability is no news": func(f *shelvedFixture, item *scraper.RawItem) {
+		item.PublishedAt = time.Now().Add(-editorialHoldReleaseWindow - time.Hour)
+	},
+	"the bot does not publish": func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.p.autoPublish = false
+	},
+}
+
 func TestBriefIsKeptWhenItsSourceChanges(t *testing.T) {
-	for name, prepare := range map[string]func(f *shelvedFixture, item *scraper.RawItem){
-		"its brief is public": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.pub.public = []string{"brief-canonical-widget"}
-		},
-		"an update published it": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.sqlite(`UPDATE drafts SET update_count = 1 WHERE id = 'held'`)
-		},
-		"its publication is queued": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.pub.fail = true
-			f.sqlite(`INSERT INTO publication_intents (draft_id, brief_yaml, created_at) VALUES ('held', ?, ?)`, recoveryBase, time.Now())
-		},
-		"nothing holds it": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.sqlite(`UPDATE drafts SET validation_notes = '[]' WHERE id = 'held'`)
-		},
-		"a person decided on it": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.sqlite(`UPDATE drafts SET reviewed_at = ? WHERE id = 'held'`, time.Now())
-		},
-		"a person corrected it": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.sqlite(`INSERT INTO draft_editorial_corrections (draft_id, draft_status, brief_id, operator, reason, previous_yaml, revised_yaml, previous_update_count, revised_update_count, backup_path, corrected_at)
-				VALUES ('held', 'pending', 'brief-canonical-widget', 'operator', 'typo', 'a', 'b', 0, 0, '-', ?)`, time.Now())
-		},
-		"a correction of it is under way": func(f *shelvedFixture, _ *scraper.RawItem) {
-			sum := strings.Repeat("a", 64)
-			f.sqlite(`INSERT INTO held_corrections (id, draft_id, brief_id, snapshot_sha256, evidence_sha256, source_id, subjects, payload, state, created_ms, updated_ms)
-				VALUES ('c', 'held', 'brief-canonical-widget', ?, ?, 'nvd:CVE-2026-4242', '[]', '{}', 'waiting', 1, 1)`, sum, sum)
-		},
-		"the vulnerability is no news": func(f *shelvedFixture, item *scraper.RawItem) {
-			item.PublishedAt = time.Now().Add(-editorialHoldReleaseWindow - time.Hour)
-		},
-		"the bot does not publish": func(f *shelvedFixture, _ *scraper.RawItem) {
-			f.p.autoPublish = false
-		},
-	} {
+	cases := maps.Clone(briefInUse)
+	cases["its brief is public"] = func(f *shelvedFixture, _ *scraper.RawItem) {
+		f.pub.public = []string{"brief-canonical-widget"}
+	}
+	for name, prepare := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newShelvedFixture(t)
 			item := f.revised()
@@ -265,6 +270,91 @@ func TestBriefIsKeptWhenItsSourceChanges(t *testing.T) {
 				t.Fatalf("the changed source is not held: %v", err)
 			}
 		})
+	}
+}
+
+// A restart asks the source for the same text. Where the brief would stay, it
+// would only end as a duplicate of it.
+func TestBriefInUseDoesNotStartAgain(t *testing.T) {
+	for name, prepare := range briefInUse {
+		t.Run(name, func(t *testing.T) {
+			f := newShelvedFixture(t)
+			nvd := f.nvd()
+			item := f.source
+			prepare(f, &item)
+			nvd.items[shelvedSourceID] = item
+			f.wantCheck("build-1", nvd, time.Now())
+		})
+	}
+}
+
+// NVD revises records for their status and references alone. Such a revision
+// is finished without work, also for a brief that was set aside.
+func TestBriefIsKeptWhenOnlyTheRecordsStatusChanges(t *testing.T) {
+	f := newShelvedFixture(t)
+	item := f.source
+	item.UpdatedAt = time.Now()
+	item.Metadata = map[string]string{"cve": "CVE-2026-4242", "cvss": "8.1", "vuln_status": "Modified", "reference_url_1": "https://vendor.example/advisory"}
+	if item.ContentRevision() == f.source.ContentRevision() {
+		t.Fatal("the fixture is no new revision")
+	}
+	f.round(item)
+	if got := f.status("held"); got != storage.StatusPending || len(f.asked) != 0 {
+		t.Fatalf("draft=%s model calls=%v: want the brief kept and no work", got, f.asked)
+	}
+	if seen, err := f.db.HasSeenRevision(shelvedSourceID, item.ContentRevision()); err != nil || !seen {
+		t.Fatalf("the revision is not finished: seen=%v err=%v", seen, err)
+	}
+}
+
+// heldRebuild saves the hold of another source that wanted to rewrite the brief.
+func (f *shelvedFixture) heldRebuild() scraper.RawItem {
+	f.t.Helper()
+	other := f.revised()
+	other.SourceID, other.Source, other.URL = "ghsa:GHSA-aaaa-bbbb-cccc", "ghsa", "https://github.com/advisories/GHSA-aaaa-bbbb-cccc"
+	other.Revision = other.ContentRevision()
+	state := processingCandidate{Item: other, AttemptID: "attempt", RebuildDraftID: "held"}
+	if err := f.p.holdDraftRebuild(f.p.processingInputKey(other), state, "candidate", "needs a person"); err != nil {
+		f.t.Fatal(err)
+	}
+	return other
+}
+
+func (f *shelvedFixture) isHeld(sourceID string) bool {
+	f.t.Helper()
+	_, held, err := f.db.PipelineQuarantineReason(sourceID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return held
+}
+
+// What another source wanted to change in the brief waits for a person. With
+// the brief gone, nobody can decide it any more, and it waited for good.
+func TestHoldOfAnotherSourceEndsWithTheBrief(t *testing.T) {
+	f := newShelvedFixture(t)
+	other := f.heldRebuild()
+	f.round(other)
+	if !f.isHeld(other.SourceID) || len(f.asked) != 0 {
+		t.Fatalf("the fixture does not hold the other source: asked=%v", f.asked)
+	}
+	f.round(f.revised())
+	f.asked = nil
+	f.round(other)
+	if f.isHeld(other.SourceID) || len(f.asked) == 0 || !strings.HasSuffix(f.asked[0], other.SourceID) {
+		t.Fatalf("held=%v asked=%v: want the other source processed as new", f.isHeld(other.SourceID), f.asked)
+	}
+}
+
+func TestHoldOfAnotherSourceStaysWhenAPersonRejectsTheBrief(t *testing.T) {
+	f := newShelvedFixture(t)
+	other := f.heldRebuild()
+	if err := f.db.UpdateDraftStatus("held", storage.StatusRejected, "not relevant"); err != nil {
+		t.Fatal(err)
+	}
+	f.round(other)
+	if !f.isHeld(other.SourceID) || len(f.asked) != 0 {
+		t.Fatalf("held=%v asked=%v: want a person's decision kept", f.isHeld(other.SourceID), f.asked)
 	}
 }
 
@@ -285,12 +375,17 @@ type shelvedNVD struct {
 	items map[string]scraper.RawItem
 	down  map[string]bool
 	asked []string
+	// onFetch is what happens while the source is read.
+	onFetch func()
 }
 
 func (s *shelvedNVD) FetchItems(_ context.Context, ids []string) ([]scraper.RawItem, error) {
 	var found []scraper.RawItem
 	for _, id := range ids {
 		s.asked = append(s.asked, id)
+		if s.onFetch != nil {
+			s.onFetch()
+		}
 		if s.down[id] {
 			return nil, errors.New("503 service unavailable")
 		}
@@ -332,6 +427,9 @@ func (f *shelvedFixture) check(build string, nvd *shelvedNVD, at time.Time) (que
 	runner.RegisterWithInterval(nvd, time.Hour)
 	m := NewUnbriefedCVEMonitor(f.db, config.UnbriefedCVEConfig{}, slog.New(slog.NewJSONHandler(&f.log, nil)))
 	m.EnableReplay(runner, build, replayPickup)
+	if f.p.autoPublish {
+		m.EnableRestarts()
+	}
 	m.nextRun = at
 	m.Run(context.Background(), at)
 	for m.running.Load() {
@@ -437,17 +535,58 @@ func TestUnreachableSourceDoesNotStopTheOtherRestarts(t *testing.T) {
 // A later version that is queued is handled by the round that reaches it.
 func TestReportWithAQueuedVersionIsNotReplayed(t *testing.T) {
 	f := newShelvedFixture(t)
-	nvd, revised := f.nvd(), f.revised()
-	payload, err := json.Marshal(revised)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.CommitIngestion("nvd", time.Time{}, []storage.IngestionCandidate{{SourceID: shelvedSourceID, Source: "nvd", Revision: revised.ContentRevision(), Payload: string(payload)}}); err != nil {
-		t.Fatal(err)
-	}
+	nvd := f.nvd()
+	f.arrives(f.revised())
 	f.wantCheck("build-1", nvd, time.Now())
 	if len(nvd.asked) != 0 {
 		t.Fatalf("NVD was asked for a queued version: %v", nvd.asked)
+	}
+}
+
+// arrives queues a version of a source, as a poll does.
+func (f *shelvedFixture) arrives(item scraper.RawItem) {
+	f.t.Helper()
+	payload, err := json.Marshal(item)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.db.CommitIngestion(item.Source, time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: item.Source, Revision: item.ContentRevision(), Payload: string(payload)}}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Reading a source can take a minute, and the main loop works meanwhile. A
+// replay would throw away what it has done for a version that came in.
+func TestVersionThatArrivesWhileItsSourceIsReadIsNotReplaced(t *testing.T) {
+	f := newShelvedFixture(t)
+	nvd, revised := f.nvd(), f.revised()
+	revised.Revision = revised.ContentRevision()
+	nvd.onFetch = func() {
+		f.arrives(revised)
+		if err := f.p.saveCandidate(f.p.processingInputKey(revised), processingCandidate{Item: revised, AttemptID: "paid"}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.wantCheck("build-1", nvd, time.Now())
+	if cp, err := f.db.GetProcessingCheckpoint(shelvedSourceID); err != nil || cp == nil {
+		t.Fatalf("the work on the new version is lost: %v", err)
+	}
+}
+
+// A person has decided that the report is not wanted.
+func TestReportAPersonRejectedDoesNotStartAgain(t *testing.T) {
+	for name, prepare := range map[string]func(f *shelvedFixture){
+		"its check could not be completed": func(f *shelvedFixture) { f.openReview() },
+		"its check gave up":                func(f *shelvedFixture) { f.giveUp("build-0") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newShelvedFixture(t)
+			prepare(f)
+			if err := f.db.UpdateDraftStatus("held", storage.StatusRejected, "not relevant"); err != nil {
+				t.Fatal(err)
+			}
+			f.wantCheck("build-1", f.nvd(), time.Now())
+		})
 	}
 }
 
@@ -455,40 +594,53 @@ func TestReportWithAQueuedVersionIsNotReplayed(t *testing.T) {
 // when a single source reports the vulnerability.
 func TestGivenUpItemStartsAgainWithAnotherBuild(t *testing.T) {
 	f := newShelvedFixture(t)
-	f.sqlite(`DELETE FROM drafts`)
-	item := f.source
-	item.SourceID, item.Title, item.Metadata = "nvd:CVE-2026-5001", strings.ReplaceAll(item.Title, "CVE-2026-4242", "CVE-2026-5001"), map[string]string{"cve": "CVE-2026-5001", "cvss": "9.9"}
-	payload, err := json.Marshal(item)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.CommitIngestion("nvd", time.Time{}, []storage.IngestionCandidate{{SourceID: item.SourceID, Source: "nvd", Revision: item.ContentRevision(), Payload: string(payload)}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.QuarantineGivenUpItem(item.SourceID, "nvd", item.Title, "", "held by grounding", "build-1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.MarkSeenRevision(item.SourceID, "nvd", item.Title, item.ContentRevision()); err != nil {
-		t.Fatal(err)
-	}
+	f.discarded()
+	f.giveUp("build-1")
 	f.wantCheck("build-1", f.nvd(), time.Now())
-	f.wantCheck("build-2", f.nvd(), time.Now(), item.SourceID)
+	f.wantCheck("build-2", f.nvd(), time.Now(), shelvedSourceID)
+}
+
+// discarded rejects the brief as a round does when its source comes again.
+func (f *shelvedFixture) discarded() {
+	f.t.Helper()
+	if err := f.db.UpdateDraftStatus("held", storage.StatusRejected, shelvedReason); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// giveUp ends the source as the fact check of a build does that refuses every
+// brief of it.
+func (f *shelvedFixture) giveUp(build string) {
+	f.t.Helper()
+	f.arrives(f.source)
+	if err := f.db.QuarantineGivenUpItem(shelvedSourceID, "nvd", f.source.Title, "", "held by grounding", build); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.db.MarkSeenRevision(shelvedSourceID, "nvd", f.source.Title, f.source.ContentRevision()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// openReview ends the source as a fact check does that could not be completed.
+func (f *shelvedFixture) openReview() {
+	f.t.Helper()
+	key := f.p.processingInputKey(f.source)
+	state := processingCandidate{Item: f.source, AttemptID: "attempt", BriefYAML: recoveryBase, Extraction: &ExtractionResult{},
+		GroundingFailure: &processingGroundingFailure{Kind: "omission_evidence_contract", Detail: "the evidence is not in the source"}}
+	if err := f.p.saveCandidate(key, state, time.Time{}); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.p.completeCandidateSourceReview(key, state, storage.SourceReviewGrounding, storage.SourceReviewOpen); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // The fact check could not be completed, and the item ended as a case for a
 // person.
 func TestUncheckedReportStartsAgain(t *testing.T) {
 	f := newShelvedFixture(t)
-	f.sqlite(`DELETE FROM drafts`)
-	key := f.p.processingInputKey(f.source)
-	state := processingCandidate{Item: f.source, AttemptID: "attempt", BriefYAML: recoveryBase, Extraction: &ExtractionResult{},
-		GroundingFailure: &processingGroundingFailure{Kind: "omission_evidence_contract", Detail: "the evidence is not in the source"}}
-	if err := f.p.saveCandidate(key, state, time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.p.completeCandidateSourceReview(key, state, storage.SourceReviewGrounding, storage.SourceReviewOpen); err != nil {
-		t.Fatal(err)
-	}
+	f.discarded()
+	f.openReview()
 	nvd := f.nvd()
 	f.wantCheck("build-1", nvd, time.Now(), shelvedSourceID)
 	// It has a brief now.

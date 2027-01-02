@@ -52,7 +52,9 @@ The writer hears of an objection it can settle before the brief is finished: a
 missing recommendation, or an impact section that only repeats a score, goes
 into the correction that follows the first fact check, also when that check found
 nothing. The request asks for what the source states and forbids inventing a
-fix. There is one such correction, and the corrected brief is checked again.
+fix. There is one such correction, and the corrected brief is checked again. If
+the fact check had accepted the brief before, a correction that fails or is
+refused changes nothing: the accepted brief goes on as it was.
 
 A new brief these checks still object to is stored as a pending draft with an
 `editorial review: ...` note. Each processing cycle reads the held drafts of the
@@ -69,11 +71,12 @@ about one CVE that are only held, the older is released.
 A held draft that was never public does not protect its text. When its own source
 comes again, because it changed or is replayed, the draft is rejected and the
 source is processed as new; a source that was downgraded or withdrawn meanwhile
-ends there without a report. The draft stays, and a changed source is kept for an
+ends there without a report. What another source wanted to change in the draft
+is processed as new, too. The draft stays, and a changed source is kept for an
 editor, when the brief is public or its publication is queued, when an operator
 corrected or decided the draft, while a correction of it is under way, and when
 the vulnerability was published more than seven days ago: a report would reach
-subscribers as news.
+subscribers as news. A revision of the record's metadata alone leaves it, too.
 
 Each build also starts recent reports again by itself that ended without being
 published: held drafts as above, items whose fact check gave up, and items whose
@@ -81,7 +84,8 @@ fact check could not be completed. Their sources have not changed, so a build
 does this once per source item, the latest first and at most five every five
 minutes. Items come from the copy kept with their quarantine or from a source
 that answers by ID, and again only if the vulnerability was published within
-seven days. `report set aside starts again` logs each, and `reports set aside in
+seven days. A report whose draft an operator rejected is never started again, and
+with `auto_publish` off none is. `report set aside starts again` logs each, and `reports set aside in
 the last seven days` counts them once a day.
 
 A separate bounded correction path can revisit an untouched, never-published
@@ -218,8 +222,9 @@ The grounding checker's contract is enforced in code: a material omission that
 demands versions its cited source passage does not state, or a release range the
 brief already records as unmappable, is dropped and logged. An omission whose
 quote is not in the source, also after the checker was asked once to correct it,
-does not block either: it goes to the writer as a hint, to be used only if the
-source states it, and a recheck drops it. A repair that keeps
+does not block either. The review model, if configured, then reads the brief, and
+its verdict counts; what it cannot show in the source itself goes to the writer
+as a hint, to be used only if the source states it. A repair that keeps
 a flagged claim verbatim is quarantined without paying for the recheck.
 
 Incoming merge claims are grounded against their own source, with deterministic

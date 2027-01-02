@@ -57,6 +57,8 @@ type UnbriefedCVEMonitor struct {
 	runner *scraper.Runner
 	build  string
 	pickup time.Duration
+	// restarts is set by EnableRestarts.
+	restarts bool
 	// nextCount is when the reports set aside are counted in the log again.
 	nextCount time.Time
 }

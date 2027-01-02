@@ -306,6 +306,9 @@ func runScraper() {
 	feedFreshness := newFeedFreshnessMonitor(cfg.Monitoring, newestPublic, logger)
 	unbriefedCVE := pipeline.NewUnbriefedCVEMonitor(db, cfg.Monitoring.UnbriefedCVE, logger)
 	unbriefedCVE.EnableReplay(runner, build, replayPickupMargin)
+	if cfg.Pipeline.AutoPublish {
+		unbriefedCVE.EnableRestarts()
+	}
 	pipe.EnableHeldCorrections(unbriefedCVE)
 
 	// Until this load succeeds every CVE's kev_status stays unknown, never

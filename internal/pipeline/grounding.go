@@ -251,11 +251,13 @@ func (g *GroundingChecker) Recheck(ctx context.Context, sourceTitle, sourceConte
 // checkWithReview lets the review model decide where the first model leaves the
 // brief undecided. A correction costs a fraction of a review and settles most
 // disputes, so only a dispute that outlives one counts. An answer that breaks
-// the evidence contract always does: it leaves nothing to correct.
+// the evidence contract always does: it leaves nothing to correct. So does one
+// whose only finding is an omission it cannot show.
 func (g *GroundingChecker) checkWithReview(ctx context.Context, sourceTitle, sourceContent, briefYAML string, corrected bool) (*GroundingResult, error) {
 	result, err := g.check(ctx, sourceTitle, sourceContent, briefYAML, true)
 	var contract *omissionEvidenceContractError
-	undecided := corrected && err == nil && result != nil && !result.Grounded || errors.As(err, &contract)
+	undecided := errors.As(err, &contract) ||
+		err == nil && result != nil && (corrected && !result.Grounded || result.Grounded && len(result.Unproven) > 0)
 	// API, transport and pending errors do not authorize a competing inference.
 	if !g.hasReview() || !undecided {
 		return result, err

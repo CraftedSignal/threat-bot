@@ -596,28 +596,35 @@ func (p *Publisher) fetchSegment(path string) (*SegmentContent, string, error) {
 // fetchManifestSegment requires a manifest-listed segment to exist and match
 // its exact byte checksum and decrypted brief count.
 func (p *Publisher) fetchManifestSegment(entry SegmentEntry) (*SegmentContent, string, error) {
+	content, sha, _, err := p.fetchStoredSegment(entry)
+	return content, sha, err
+}
+
+// fetchStoredSegment is fetchManifestSegment that also says which object holds
+// the payload, nil when it is in Git.
+func (p *Publisher) fetchStoredSegment(entry SegmentEntry) (*SegmentContent, string, *ObjectReference, error) {
 	if _, err := feedsegment.Parse(entry.Path); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	path := "output/" + entry.Path
-	raw, sha, err := p.fetchJSONFile(path)
+	raw, sha, object, err := p.fetchStoredFile(path)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if raw == nil {
-		return nil, "", fmt.Errorf("manifest-listed segment %s is missing", entry.Path)
+		return nil, "", nil, fmt.Errorf("manifest-listed segment %s is missing", entry.Path)
 	}
 	if entry.Checksum != "" && ComputeChecksum(raw) != strings.TrimPrefix(entry.Checksum, "sha256:") {
-		return nil, "", fmt.Errorf("manifest checksum mismatch for %s", entry.Path)
+		return nil, "", nil, fmt.Errorf("manifest checksum mismatch for %s", entry.Path)
 	}
 	content, err := decodeSegment(raw, p.publicKey)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if len(content.Briefs) != entry.BriefCount {
-		return nil, "", fmt.Errorf("manifest brief_count for %s is %d, decrypted segment has %d", entry.Path, entry.BriefCount, len(content.Briefs))
+		return nil, "", nil, fmt.Errorf("manifest brief_count for %s is %d, decrypted segment has %d", entry.Path, entry.BriefCount, len(content.Briefs))
 	}
-	return content, sha, nil
+	return content, sha, object, nil
 }
 
 func decodeSegment(raw []byte, publicKey string) (*SegmentContent, error) {
@@ -640,15 +647,25 @@ func decodeSegment(raw []byte, publicKey string) (*SegmentContent, error) {
 // fetchJSONFile fetches a file from GitHub and returns the raw bytes and SHA.
 // Returns (nil, "", nil) on 404.
 func (p *Publisher) fetchJSONFile(path string) ([]byte, string, error) {
+	raw, sha, _, err := p.fetchStoredFile(path)
+	return raw, sha, err
+}
+
+// fetchStoredFile is fetchJSONFile that also says which object holds the
+// payload, nil when it is in Git.
+func (p *Publisher) fetchStoredFile(path string) ([]byte, string, *ObjectReference, error) {
 	raw, sha, err := p.fetchGitJSONFile(path)
 	if err != nil || raw == nil {
-		return raw, sha, err
+		return raw, sha, nil, err
 	}
-	raw, err = p.resolveObjectReference(raw)
+	object, err := objectReference(raw)
+	if err == nil && object != nil {
+		raw, err = p.fetchObject(*object)
+	}
 	if err != nil {
-		return nil, "", fmt.Errorf("resolving %s: %w", path, err)
+		return nil, "", nil, fmt.Errorf("resolving %s: %w", path, err)
 	}
-	return raw, sha, nil
+	return raw, sha, object, nil
 }
 
 func (p *Publisher) fetchGitJSONFile(path string) ([]byte, string, error) {

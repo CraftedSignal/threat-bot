@@ -428,6 +428,29 @@ func TestReleaseSplitsAMonthThatOutgrowsOneFile(t *testing.T) {
 	w.public()
 }
 
+// A release does not download a known part, but it must not publish a manifest
+// that names a part the bucket has lost or holds only in pieces.
+func TestReleaseFailsWhenTheBucketLostAPart(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for _, key := range []string{"2026-06", "2026-10"} {
+		for damage, do := range map[string]func(*releaseWorld, string){
+			"lost":      func(w *releaseWorld, name string) { delete(w.gcs.objects, name) },
+			"cut short": func(w *releaseWorld, name string) { w.gcs.objects[name].data = w.gcs.objects[name].data[:20] },
+		} {
+			t.Run(key+" "+damage, func(t *testing.T) {
+				w := newReleaseWorld(t, now)
+				w.mustRelease(releaseBrief("june", time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC)), releaseBrief("october", time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)))
+				w.mustRelease(releaseBrief("december", now.Add(-time.Hour)))
+				before := w.repo.refUpdates
+				do(w, w.object("output/briefs/"+key+".json"))
+				if err := w.release(releaseBrief("second", now)); err == nil || !strings.Contains(err.Error(), "feed object") || w.repo.refUpdates != before {
+					t.Fatalf("release error = %v, %d releases published", err, w.repo.refUpdates-before)
+				}
+			})
+		}
+	}
+}
+
 // The index must never name a file that the bucket has lost.
 func TestReleaseStoresALostSTIXFileAgain(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
@@ -440,6 +463,25 @@ func TestReleaseStoresALostSTIXFileAgain(t *testing.T) {
 		t.Fatal("the lost STIX file of October was not stored again")
 	}
 	w.public()
+}
+
+// A file at the path of a STIX release that is not that release stays a
+// collision, also when its object is gone.
+func TestReleaseRefusesAForeignPointerAtASTIXPath(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	w := newReleaseWorld(t, now)
+	w.mustRelease(releaseBrief("october", time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)))
+	var index stixIndex
+	if err := json.Unmarshal(w.repo.files["site/static/stix/index.json"], &index); err != nil {
+		t.Fatal(err)
+	}
+	foreign := strings.Repeat("0", 64)
+	w.repo.putJSON(t, "site/static"+index.Months[0].Path, &ObjectReference{Type: "craftedsignal.feed-object", Version: 1,
+		URL: "https://storage.googleapis.com/" + pruneBucket + "/" + prunePrefix + "/" + foreign + ".json", SHA256: foreign, Size: 10})
+	w.repo.head += "'"
+	if err := w.release(releaseBrief("second", now)); err == nil || !strings.Contains(err.Error(), "immutable STIX path collision") {
+		t.Fatalf("release error = %v, want a collision", err)
+	}
 }
 
 func encryptedPart(t *testing.T, content *SegmentContent) []byte {

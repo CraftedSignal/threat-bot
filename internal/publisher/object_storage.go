@@ -67,8 +67,8 @@ func (p *Publisher) fetchObject(ref ObjectReference) ([]byte, error) {
 	return raw, nil
 }
 
-// objectStored reports whether the bucket still has the object. Its name is the
-// hash of its bytes and it is never overwritten, so its presence is enough.
+// objectStored reports whether the bucket still has the whole object, without
+// downloading it. Its name is the hash of its bytes and it is never overwritten.
 func (p *Publisher) objectStored(ref ObjectReference) (bool, error) {
 	if err := ref.Validate(); err != nil {
 		return false, err
@@ -88,7 +88,7 @@ func (p *Publisher) objectStored(ref ObjectReference) (bool, error) {
 	discardClose(resp.Body)
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return true, nil
+		return resp.ContentLength == ref.Size, nil
 	case http.StatusNotFound:
 		return false, nil
 	}

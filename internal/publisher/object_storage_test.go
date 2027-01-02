@@ -16,7 +16,7 @@ type objectTransport func(*http.Request) (*http.Response, error)
 func (f objectTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func objectResponse(status int, body []byte) *http.Response {
-	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Header: make(http.Header)}
 }
 
 func TestObjectStoragePublishesOnlyImmutableReferenceAndReadsEncryptedBytes(t *testing.T) {

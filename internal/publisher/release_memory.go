@@ -17,7 +17,8 @@ type releaseMemory struct {
 // partFacts is what a release has to know about the briefs of one part.
 type partFacts struct {
 	blob     string
-	checksum string // as the manifest had it when the part was read
+	checksum string           // as the manifest had it when the part was read
+	object   *ObjectReference // where the payload is, nil when it is in Git
 	briefs   []briefFacts
 }
 
@@ -46,10 +47,20 @@ func factsOf(raw BundleBrief) briefFacts {
 // on the whole directory: if another writer changes a part now, the release
 // starts again, whether it read the part or not. A part that this release
 // rewrites can differ from its manifest entry or not exist yet, so only the
-// others are checked against the manifest.
+// others are checked against the manifest. A known part that the bucket has lost
+// is read as well, which fails the release.
 func (p *Publisher) learnPart(entry SegmentEntry, blob string, rewritten bool) (partFacts, *SegmentContent, error) {
 	if facts, ok := p.known.parts[blob]; ok && (rewritten || facts.checksum == entry.Checksum && len(facts.briefs) == entry.BriefCount) {
-		return facts, nil, nil
+		stored := facts.object == nil
+		if !stored {
+			var err error
+			if stored, err = p.objectStored(*facts.object); err != nil {
+				return partFacts{}, nil, fmt.Errorf("checking segment %s: %w", entry.Path, err)
+			}
+		}
+		if stored {
+			return facts, nil, nil
+		}
 	}
 	var content *SegmentContent
 	var err error
@@ -58,7 +69,7 @@ func (p *Publisher) learnPart(entry SegmentEntry, blob string, rewritten bool) (
 		content, facts.blob, err = p.fetchSegment("output/" + entry.Path)
 	} else {
 		facts.checksum = entry.Checksum
-		content, facts.blob, err = p.fetchManifestSegment(entry)
+		content, facts.blob, facts.object, err = p.fetchStoredSegment(entry)
 	}
 	if err != nil {
 		return partFacts{}, nil, err
@@ -110,7 +121,7 @@ func (m *releaseMemory) keepSTIX(month stixMonth, entry stixIndexEntry) {
 
 // holdsSTIX reports whether path exists and holds exactly the bytes of entry. A
 // pointer names them by hash, so they are not downloaded, but the bucket must
-// still have them: a pointer to a lost object counts as missing.
+// still have them: the right pointer to a lost object counts as missing.
 func (p *Publisher) holdsSTIX(path string, entry stixIndexEntry) (exists, same bool, err error) {
 	raw, _, err := p.fetchGitJSONFile(path)
 	if err != nil || raw == nil {
@@ -120,12 +131,15 @@ func (p *Publisher) holdsSTIX(path string, entry stixIndexEntry) (exists, same b
 	if err != nil {
 		return false, false, err
 	}
+	if !entry.describes(raw, ref) {
+		return true, false, nil
+	}
 	if ref != nil {
 		if stored, err := p.objectStored(*ref); err != nil || !stored {
 			return false, false, err
 		}
 	}
-	return true, entry.describes(raw, ref), nil
+	return true, true, nil
 }
 
 // describes reports whether a file in Git is the payload of the entry, or the

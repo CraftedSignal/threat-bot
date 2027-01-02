@@ -154,7 +154,9 @@ func (g *fakeGCS) roundTrip(req *http.Request) (*http.Response, error) {
 			return objectResponse(http.StatusNotFound, nil), nil
 		}
 		if req.Method == http.MethodHead {
-			return objectResponse(http.StatusOK, nil), nil
+			response := objectResponse(http.StatusOK, nil)
+			response.ContentLength = int64(len(o.data))
+			return response, nil
 		}
 		return objectResponse(http.StatusOK, o.data), nil
 	}

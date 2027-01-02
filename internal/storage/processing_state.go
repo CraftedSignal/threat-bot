@@ -270,11 +270,16 @@ func (d *DB) DeletePublicationIntent(id, payload string) error {
 	}
 	return tx.Commit()
 }
+
+// insertPublicationIntent queues a publication of the draft. The publication of
+// a waiting draft always finishes it, also when an update causes it: a public
+// brief whose draft waits on counts as missing in every step that reads the
+// status.
 func insertPublicationIntent(tx *sql.Tx, id, payload, claim string, complete bool) error {
 	if err := manualIntentGuard(tx, id); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`INSERT INTO publication_intents(draft_id,brief_yaml,claim_key,complete_draft,created_at) VALUES(?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET brief_yaml=excluded.brief_yaml,claim_key=CASE WHEN excluded.claim_key<>'' THEN excluded.claim_key ELSE publication_intents.claim_key END,complete_draft=MAX(publication_intents.complete_draft,excluded.complete_draft),created_at=excluded.created_at`, id, payload, claim, complete, time.Now().UTC().Format(time.RFC3339Nano))
+	_, err := tx.Exec(`INSERT INTO publication_intents(draft_id,brief_yaml,claim_key,complete_draft,created_at) VALUES(?,?,?,MAX(?,EXISTS(SELECT 1 FROM drafts WHERE id=? AND status=?)),?) ON CONFLICT(draft_id) DO UPDATE SET brief_yaml=excluded.brief_yaml,claim_key=CASE WHEN excluded.claim_key<>'' THEN excluded.claim_key ELSE publication_intents.claim_key END,complete_draft=MAX(publication_intents.complete_draft,excluded.complete_draft),created_at=excluded.created_at`, id, payload, claim, complete, id, StatusPending, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 func (d *DB) CreateDraftWithPublication(draft *Draft, claim string) error {

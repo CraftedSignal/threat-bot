@@ -94,6 +94,12 @@ func briefCVEIDs(fm map[string]any) map[string]bool {
 	return ids
 }
 
+// BriefIdentity returns the ID of a brief and the CVE IDs it lists.
+func BriefIdentity(briefYAML string) (string, map[string]bool) {
+	fm := parseBriefFrontmatter(briefYAML)
+	return publicationString(fm["id"]), briefCVEIDs(fm)
+}
+
 func parseBriefFrontmatter(briefYAML string) map[string]any {
 	var fm map[string]any
 	if err := yaml.Unmarshal([]byte(briefYAML), &fm); err != nil {

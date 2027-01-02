@@ -325,8 +325,18 @@ func runScraper() {
 	}
 
 	lastArtifactPrune := time.Now()
+	draftsFinished := pub == nil
 	for {
 		drainServiceNotifications(ctx, pipe.DrainNotifications, logger)
+		if !draftsFinished {
+			// Before the first check for missing briefs, and again until it works.
+			if err := finishPublishedDrafts(db, pub, logger); err != nil {
+				repeated.Log(publishedDrafts, "finishing the drafts of public briefs failed", err)
+			} else {
+				repeated.Succeeded(publishedDrafts)
+				draftsFinished = true
+			}
+		}
 		// Refresh accepted risk before polling or paid processing can occupy the loop.
 		if pub != nil {
 			// EPSS refresh: periodically re-score CVEs across all segments.
@@ -531,9 +541,10 @@ func (s *kevReconcileSchedule) completed(now time.Time, result pipeline.Exploita
 
 // Operations of the service loop that run again by themselves.
 const (
-	epssRefresh  = "epss refresh"
-	dailyDigest  = "daily digest"
-	weeklyDigest = "weekly digest"
+	epssRefresh     = "epss refresh"
+	dailyDigest     = "daily digest"
+	publishedDrafts = "published drafts"
+	weeklyDigest    = "weekly digest"
 )
 
 // failingCalls is the number of failed calls in a row that says something about

@@ -130,6 +130,55 @@ func finishCommittedDraft(db draftPublicationStore, draft publisher.DraftPublica
 	return nil
 }
 
+// finishPublishedDrafts approves the waiting drafts whose brief is public
+// already. Before an update finished the waiting draft it publishes, such
+// drafts waited for good: an alert reported their briefs as missing, and no
+// later exploitation listing reached them. A draft that was approved before
+// and waits again holds a refused update for the operator, so it stays. So
+// does one that names a CVE its public brief lacks: that CVE is missing.
+func finishPublishedDrafts(db *storage.DB, pub interface {
+	PublishedBriefs() (map[string][]string, error)
+}, logger *slog.Logger) error {
+	type waitingBrief struct {
+		id   string
+		cves map[string]bool
+	}
+	// Collect first, write after: updates must not run under an open cursor.
+	waiting := map[string]waitingBrief{}
+	for draft, err := range db.DraftsWithStatus(storage.StatusPending) {
+		if err != nil {
+			return err
+		}
+		if draft.ReviewedAt == nil {
+			id, cves := pipeline.BriefIdentity(draft.BriefYAML)
+			waiting[draft.ID] = waitingBrief{id, cves}
+		}
+	}
+	if len(waiting) == 0 {
+		return nil
+	}
+	public, err := pub.PublishedBriefs()
+	if err != nil {
+		return err
+	}
+	finished := 0
+	for draftID, brief := range waiting {
+		listed, ok := public[brief.id]
+		for _, cve := range listed {
+			delete(brief.cves, cve)
+		}
+		if !ok || len(brief.cves) > 0 {
+			continue
+		}
+		if err := finishCommittedDraft(db, publisher.DraftPublication{DraftID: draftID}); err != nil {
+			return err
+		}
+		finished++
+	}
+	logger.Info("waiting drafts of public briefs finished", "finished", finished, "still_waiting", len(waiting)-finished)
+	return nil
+}
+
 // draftConsolidator is the part of storage that finishes a retirement.
 type draftConsolidator interface {
 	GetDraft(id string) (*storage.Draft, error)
